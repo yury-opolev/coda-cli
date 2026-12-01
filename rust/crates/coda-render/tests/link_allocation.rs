@@ -116,4 +116,20 @@ fn a_wrapped_url_shares_one_destination_and_allocates_far_below_one_copy_per_row
          render_bound={} gutter_bytes={gutter_bytes} gutter_bound={bound}",
         40 * len
     );
+
+    // A preformatted line with no URL costs what a plain preformatted wrap
+    // does: no per-row source pieces are built just to find nothing to link.
+    let line = "let value = compute(alpha, beta, gamma); // no links on this line ".repeat(300);
+    let (plain, plain_bytes) = measure(|| coda_render::text::wrap_preformatted(&line, 40));
+    let (linked, linked_bytes) = measure(|| coda_render::links::preformatted_rows(&line, 40));
+    assert_eq!(linked.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>(), plain);
+    // Row strings, the wrapper's Vec<String> (at most doubled) and the result vector.
+    let strings: usize = linked.iter().map(|(t, _)| t.capacity()).sum();
+    let outer = linked.len() * std::mem::size_of::<(String, Vec<coda_render::LinkSpan>)>();
+    let bound = strings + 2 * outer;
+    eprintln!("link_allocation: plain_bytes={plain_bytes} linked_bytes={linked_bytes} bound={bound}");
+    assert!(
+        plain_bytes <= bound && linked_bytes <= bound,
+        "URL-free preformatted line: plain {plain_bytes}, linked {linked_bytes} bytes (bound {bound})"
+    );
 }

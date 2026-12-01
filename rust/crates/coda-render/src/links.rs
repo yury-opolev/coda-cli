@@ -22,6 +22,12 @@ use crate::theme::Role;
 /// kept, never crossing whitespace) are `linkify`'s; this only narrows its
 /// matches to fully-qualified `http://` / `https://` URLs with something after
 /// the `://`. Bare domains, emails and other schemes are never links.
+///
+/// `linkify` only stops at ASCII whitespace, so a match is additionally cut at
+/// the first Unicode whitespace, invisible/bidi formatting character or
+/// CJK/typographic terminator (see [`ends_url`]); the cut slice is re-matched
+/// so the trailing-punctuation and bracket-balancing rules apply to it, and
+/// scanning resumes at the cut so a URL after it is still found.
 pub fn find_urls(text: &str) -> Vec<Range<usize>> {
     if !text.contains("://") {
         return Vec::new();
@@ -29,11 +35,53 @@ pub fn find_urls(text: &str) -> Vec<Range<usize>> {
     let mut finder = LinkFinder::new();
     finder.kinds(&[LinkKind::Url]);
     finder.url_must_have_scheme(true);
-    finder
-        .links(text)
-        .filter(|link| is_http_url(link.as_str()))
-        .map(|link| link.start()..link.end())
-        .collect()
+
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < text.len() {
+        let Some(link) = finder.links(&text[pos..]).next() else { break };
+        let start = pos + link.start();
+        let candidate = link.as_str();
+        let Some(cut) = candidate.find(ends_url) else {
+            if is_http_url(candidate) {
+                out.push(start..pos + link.end());
+            }
+            pos += link.end();
+            continue;
+        };
+        let shortened = &candidate[..cut];
+        if let Some(inner) = finder.links(shortened).next() {
+            if inner.start() == 0 && is_http_url(inner.as_str()) {
+                out.push(start..start + inner.end());
+            }
+        }
+        // `cut > 0` (a match starts with its scheme), so this always advances.
+        pos = start + cut.max(1);
+        while !text.is_char_boundary(pos) {
+            pos += 1;
+        }
+    }
+    out
+}
+
+/// Characters a URL never runs past, beyond linkify's own ASCII rules:
+/// Unicode whitespace, invisible/bidi formatting characters (which could hide
+/// or reorder part of a destination) and CJK/fullwidth/typographic punctuation
+/// that conventionally ends a URL in prose.
+fn ends_url(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '。' | '、' | '，' | '．' | '：' | '；' | '！' | '？'
+                | '（' | '）' | '「' | '」' | '『' | '』' | '【' | '】'
+                | '〈' | '〉' | '《' | '》' | '…' | '—'
+        )
 }
 
 fn is_http_url(candidate: &str) -> bool {
@@ -123,14 +171,17 @@ pub(crate) fn preformatted_rows_with_targets(
     width: usize,
 ) -> (Vec<(String, Vec<LinkSpan>)>, Vec<LinkTarget>) {
     let targets = merge_bare(sanitized_line, Vec::new(), None);
+    if targets.is_empty() {
+        let rows = text::wrap_preformatted(sanitized_line, width)
+            .into_iter()
+            .map(|row| (row, Vec::new()))
+            .collect();
+        return (rows, targets);
+    }
     let rows = text::wrap_preformatted_mapped(sanitized_line, width)
         .into_iter()
         .map(|row| {
-            let links = if targets.is_empty() {
-                Vec::new()
-            } else {
-                row_links(&row, &targets, 0).1
-            };
+            let links = row_links(&row, &targets, 0).1;
             (row.text, links)
         })
         .collect();
@@ -211,6 +262,51 @@ mod tests {
         assert_eq!(ranges.len(), 1);
         assert!(text.is_char_boundary(ranges[0].start) && text.is_char_boundary(ranges[0].end));
         assert_eq!(&text[ranges[0].clone()], "https://e.com/パス");
+    }
+
+    #[test]
+    fn stops_at_unicode_whitespace_and_cjk_or_typographic_punctuation() {
+        for text in [
+            "見る\u{3000}https://e.com/q\u{3000}x",
+            "https://e.com/q。次",
+            "（https://e.com/q）",
+            "「https://e.com/q」",
+            "https://e.com/q\u{2003}x",
+            "https://e.com/q\u{200A}x",
+            "https://e.com/q\u{2028}x",
+            "https://e.com/q…",
+            "https://e.com/q—x",
+            "『https://e.com/q』、【https://e.com/q】",
+        ] {
+            let found = urls(text);
+            assert!(!found.is_empty(), "{text:?}");
+            assert!(found.iter().all(|u| *u == "https://e.com/q"), "{text:?} -> {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_url_after_a_cut_point_is_still_found() {
+        assert_eq!(
+            urls("https://a.com/x\u{3000}https://b.com/y。"),
+            vec!["https://a.com/x", "https://b.com/y"]
+        );
+    }
+
+    #[test]
+    fn invisible_and_bidi_characters_end_a_url() {
+        assert_eq!(urls("https://e.com/\u{200B}x"), vec!["https://e.com/"]);
+        assert_eq!(urls("https://e.com/q\u{202E}gpj.exe"), vec!["https://e.com/q"]);
+        for invisible in ['\u{200D}', '\u{2066}', '\u{2060}', '\u{FEFF}', '\u{00AD}'] {
+            let text = format!("https://e.com/q{invisible}z");
+            assert_eq!(urls(&text), vec!["https://e.com/q"], "{text:?}");
+        }
+    }
+
+    #[test]
+    fn re_applies_trailing_punctuation_rules_after_a_cut() {
+        assert_eq!(urls("https://e.com/q.\u{3000}x"), vec!["https://e.com/q"]);
+        assert_eq!(urls("(https://e.com/q)\u{3000}x"), vec!["https://e.com/q"]);
+        assert!(find_urls("https://\u{200B}e.com").is_empty());
     }
 
     fn target(text: &str, needle: &str, url: &str, role: Role) -> LinkTarget {

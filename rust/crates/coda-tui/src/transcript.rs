@@ -472,19 +472,13 @@ impl Block {
                     "main" => "main",
                     other => other,
                 };
-                let mut lines: Vec<RenderLine> = text::wrap(
+                let mut lines = linked_wrap(
                     &format!("[{source_word}: {label}] {text}"),
                     width,
-                )
-                .into_iter()
-                .map(|chunk| RenderLine::new(chunk, Role::CalloutNote))
-                .collect();
+                    Role::CalloutNote,
+                );
                 if let Some(ctx) = context {
-                    lines.extend(
-                        text::wrap(ctx, width)
-                            .into_iter()
-                            .map(|chunk| RenderLine::new(chunk, Role::Notification)),
-                    );
+                    lines.extend(linked_wrap(ctx, width, Role::Notification));
                 }
                 lines
             }
@@ -580,6 +574,18 @@ fn render_report(task_id: Option<&str>, text: &str, width: usize, expanded: bool
     out
 }
 
+/// [`text::wrap`] rows in `role`, with plain URLs coloured and linked.
+fn linked_wrap(source: &str, width: usize, role: Role) -> Vec<RenderLine> {
+    let targets = links::merge_bare(source, Vec::new(), Some(Role::Link));
+    text::wrap_mapped(source, width)
+        .into_iter()
+        .map(|row| {
+            let (spans, row_links) = links::row_links(&row, &targets, 0);
+            RenderLine::new(row.text, role).with_spans(spans).with_links(row_links)
+        })
+        .collect()
+}
+
 fn render_user(text: &str, timestamp: &str, pending: bool, width: usize) -> Vec<RenderLine> {
     let role = if pending { Role::PendingUser } else { Role::User };
     let content = width.saturating_sub(MARKER_CELLS).max(1);
@@ -595,10 +601,13 @@ fn render_user(text: &str, timestamp: &str, pending: bool, width: usize) -> Vec<
     };
     let first_budget = content.saturating_sub(stamp_width).max(1);
 
+    // Sanitized first, so the URLs found are exactly the text displayed and no
+    // control sequence ever reaches the draw layer.
+    let text = text::sanitize(text);
     let body = if pending {
         format!("[pending] {text}")
     } else {
-        text.to_string()
+        text
     };
 
     // Wrap the first line narrower, then the remainder at full width. The
@@ -1620,6 +1629,60 @@ mod tests {
         assert!(rows.iter().filter(|r| !r.links.is_empty()).count() >= 3);
         assert_eq!(linked_text(&rows, LONG_URL), LONG_URL);
         assert!(rows.iter().all(|r| r.role == Role::Code && r.spans.is_empty()));
+    }
+
+    #[test]
+    fn agent_message_text_and_context_link_plain_urls_with_unchanged_rows() {
+        let text = format!("report at {LONG_URL} ready");
+        let context = format!("from {LONG_URL}");
+        let block = Block::AgentMessage {
+            id: "m1".into(),
+            label: "nightly".into(),
+            text: text.clone(),
+            context: Some(context.clone()),
+            source: "scheduledTask".into(),
+            task_id: None,
+            schedule_definition_id: None,
+        };
+        for width in [30usize, 50, 120] {
+            let rows = block.render(width, ToolDisplayMode::Summary);
+            let mut expected = text::wrap(&format!("[scheduled: nightly] {text}"), width);
+            let head = expected.len();
+            expected.extend(text::wrap(&context, width));
+            let actual: Vec<_> = rows.iter().map(|r| r.text.clone()).collect();
+            assert_eq!(actual, expected, "width {width}");
+            assert_eq!(linked_text(&rows[..head], LONG_URL), LONG_URL, "text at {width}");
+            assert_eq!(linked_text(&rows[head..], LONG_URL), LONG_URL, "context at {width}");
+            assert!(rows[..head].iter().all(|r| r.role == Role::CalloutNote));
+            assert!(rows[head..].iter().all(|r| r.role == Role::Notification));
+            assert!(rows.iter().flat_map(|r| &r.spans).any(|s| s.role == Role::Link));
+        }
+    }
+
+    #[test]
+    fn user_message_is_sanitized_before_url_detection() {
+        let url = "https://e.com/x";
+        let rows = render_user("\u{1b}[31mhttps://e.com/x\u{1b}[0m", "", false, 80);
+        assert_eq!(rows.len(), 1);
+        let gutter = rows[0].gutter.cells();
+        assert!(!rows[0].text.contains('\u{1b}'), "{:?}", rows[0].text);
+        assert_eq!(rows[0].links, vec![coda_render::LinkSpan::new(gutter, gutter + url.len(), url)]);
+        assert_eq!(linked_text(&rows, url), url);
+    }
+
+    #[test]
+    fn user_message_rows_never_duplicate_text_after_a_space_run() {
+        for width in 4usize..=24 {
+            for stamp in ["", "12:34"] {
+                let rows = render_user("a   b c", stamp, false, width);
+                let content: String = rows
+                    .iter()
+                    .flat_map(|r| r.text.chars().skip(r.gutter.cells()))
+                    .filter(|c| *c != ' ')
+                    .collect();
+                assert_eq!(content, "abc", "width {width}, stamp {stamp:?}: {rows:#?}");
+            }
+        }
     }
 
     #[test]

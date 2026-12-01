@@ -24,6 +24,15 @@ request warns about. We configure `LinkFinder` for `LinkKind::Url` with
 `http`/`https` (ASCII case-insensitive) with a non-empty remainder after `://`.
 No bare domains, paths, emails or other schemes.
 
+`linkify` only stops at ASCII whitespace, so each match is also cut at the
+first Unicode whitespace (`char::is_whitespace`: U+3000, U+2003, U+2028, ...),
+invisible/bidi formatting character (U+00AD, U+200B–U+200F, U+202A–U+202E,
+U+2060–U+2064, U+2066–U+2069, U+FEFF — a destination can never hide or reorder
+characters) or CJK/fullwidth/typographic terminator
+(`。、，．：；！？（）「」『』【】〈〉《》…—`). The cut slice is re-matched with the
+same finder so trailing punctuation and bracket balancing apply again, and
+scanning resumes at the cut, so a URL after it is still found.
+
 One policy, one function: `coda_render::links::find_urls(&str) -> Vec<Range<usize>>`
 over **sanitized logical text** (a whole paragraph / table cell / source line),
 called once per block render. Never in `RenderLine::new`, draw, or pointer move.
@@ -41,8 +50,9 @@ acts.
 
 `text::wrap_mapped` / `text::wrap_preformatted_mapped` return `WrappedRow { text,
 pieces }`, where each piece records a verbatim run copied from the source
-(`display byte`, `source byte`, `len`). `wrap` / `wrap_preformatted` become thin
-wrappers, so existing output is byte-identical. A source byte range maps to a
+(`display byte`, `source byte`, `len`). `wrap` is a thin wrapper and
+`wrap_preformatted` a piece-free twin (used when a line has no URL), so
+existing output is byte-identical. A source byte range maps to a
 display byte range through the pieces (first and last intersecting piece, so
 an explicit link spanning a collapsed space stays one span), then to cells with
 `text::width` of the row prefix. This replaces the `chunk.chars().count() + 1`
@@ -70,12 +80,21 @@ its logical text and no rows were emitted after it: its `LinkSpan`s (and colour
 spans) are removed. The next delta re-renders the block (the transcript
 re-renders on content change already), so no stale partial target survives;
 completion attaches the final destination. Assistant and thinking blocks pass
-their `complete` flag.
+their `complete` flag. A fenced code body ending in a newline (closed fence, or
+more lines follow) never has a provisional URL.
+
+### Agent messages and user messages
+
+`Block::AgentMessage` text (with its `[source: label]` badge) and its context
+line are message content: they are wrapped with `wrap_mapped` and linked like
+user messages (`Role::Link` colour), with row texts identical to `text::wrap`.
+User message bodies are sanitized before wrapping, so detection and display
+agree and no control sequence reaches the draw layer.
 
 ### Out of scope
 
-Diff rendering, notices, task cards, bare domains, per-block render caching
-(the separate responsiveness request).
+Diff rendering, notices, task cards, tool header JSON, bare domains,
+per-block render caching (the separate responsiveness request).
 
 ## Testing (acceptance criteria → tests)
 

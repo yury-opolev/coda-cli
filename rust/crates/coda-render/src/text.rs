@@ -318,10 +318,26 @@ pub fn wrap_mapped(text: &str, max_width: usize) -> Vec<WrappedRow> {
 /// Used for preformatted content (code blocks, command output) where collapsing
 /// runs of spaces or breaking at spaces would corrupt the layout.
 pub fn wrap_preformatted(text: &str, max_width: usize) -> Vec<String> {
-    wrap_preformatted_mapped(text, max_width)
-        .into_iter()
-        .map(|row| row.text)
-        .collect()
+    if max_width == 0 {
+        return vec![String::new()];
+    }
+
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0usize;
+
+    for grapheme in text.graphemes(true) {
+        let w = grapheme_width(grapheme);
+        if current_width + w > max_width {
+            lines.push(std::mem::take(&mut current));
+            current_width = 0;
+        }
+        current.push_str(grapheme);
+        current_width += w;
+    }
+
+    lines.push(current);
+    lines
 }
 
 /// [`wrap_preformatted`], also recording each row's source bytes.

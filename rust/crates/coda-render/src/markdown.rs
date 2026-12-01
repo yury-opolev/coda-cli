@@ -708,6 +708,11 @@ impl Renderer {
             }
             self.note_trailing_url(&sanitized, targets.last().map(|t| (t, true)), rows_start);
         }
+        // A body ending in a newline was terminated (the fence closed, or more
+        // lines follow), so its last URL cannot still be growing.
+        if body.ends_with('\n') {
+            self.trailing_url = None;
+        }
     }
 
     fn push_row(&mut self, text: String, role: Role, spans: Vec<Span>) {
@@ -1758,6 +1763,15 @@ mod tests {
         let rows = render_streaming("```\nhttps://example.com\n", 80, false);
         assert_eq!(fragments(&rows).len(), 1);
         let rows = render_streaming("```\nhttps://exa", 80, true);
+        assert_eq!(fragments(&rows).len(), 1);
+    }
+
+    #[test]
+    fn a_url_ending_a_closed_streaming_code_block_is_linked() {
+        let rows = render_streaming("```\nhttps://e.com/x\n```", 80, false);
+        let found: Vec<_> = fragments(&rows).into_iter().map(|(_, l)| l.url.to_string()).collect();
+        assert_eq!(found, vec!["https://e.com/x"]);
+        let rows = render_streaming("```\nhttps://e.com/x\n```\n", 80, false);
         assert_eq!(fragments(&rows).len(), 1);
     }
 }
