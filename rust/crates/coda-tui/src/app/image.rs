@@ -97,6 +97,13 @@ pub(super) fn images_for_draft(images: &[StagedImage], text: &str) -> Vec<messag
     ordered.into_iter().map(|(_, image)| image.to_wire()).collect()
 }
 
+/// Whether `text` names an image by marker that is no longer staged — one
+/// cleared or sent since the draft was written — so sending it now would
+/// silently drop that image.
+pub(super) fn references_unstaged(images: &[StagedImage], text: &str) -> bool {
+    marker_ids(text).iter().any(|id| !images.iter().any(|image| image.id == *id))
+}
+
 /// The attachment ids of the image markers in `text`, distinct, in order of
 /// first appearance — the same order [`images_for_draft`] sends them in.
 fn marker_ids(text: &str) -> Vec<String> {

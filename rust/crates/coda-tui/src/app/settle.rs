@@ -30,8 +30,9 @@ use coda_proto::responses::PendingMessagesResult;
 use coda_proto::state::StateSnapshot;
 
 use super::serve::ReadFailure;
-use super::App;
+use super::{image, shell, App};
 use crate::api;
+use crate::commands;
 use crate::surface::SurfaceAction;
 use crate::transcript::NoticeLevel;
 
@@ -373,6 +374,14 @@ impl App {
         );
     }
 
+    /// Puts a held draft back into the input, ahead of whatever was typed
+    /// since, which is kept rather than replaced.
+    fn give_back(&mut self, text: String, pastes: u32) {
+        let newer = self.composer.text().to_owned();
+        self.composer.set_text(if newer.is_empty() { text } else { format!("{text}\n{newer}") });
+        self.pastes_since_submit += pastes;
+    }
+
     fn hold(&mut self, action: Deferred) {
         self.deferred.push_back(action);
         self.hint(WAITING);
@@ -395,19 +404,27 @@ impl App {
             let Some(action) = self.deferred.pop_front() else { break };
             match action {
                 Deferred::Submit { text, pastes } => {
+                    if commands::parse(&text).is_none()
+                        && shell::parse(&text).is_none()
+                        && image::references_unstaged(&self.staged_images, &text)
+                    {
+                        self.give_back(text, pastes);
+                        self.notice(
+                            "A message that was waiting for the engine refers to an image that was \
+                             removed meanwhile, so it was not sent; it is back in the input.",
+                            NoticeLevel::Warning,
+                        );
+                        continue;
+                    }
                     // Typed while the submission waited: kept, never replaced
                     // by a draft a failed send puts back.
                     let newer = self.composer.text().to_owned();
                     self.composer.clear();
                     self.submit_text(text, pastes).await;
-                    if !newer.is_empty() {
-                        let restored = self.composer.text().to_owned();
-                        let merged = if restored.is_empty() {
-                            newer
-                        } else {
-                            format!("{restored}\n{newer}")
-                        };
-                        self.composer.set_text(merged);
+                    let restored = self.composer.text().to_owned();
+                    self.composer.set_text(newer);
+                    if !restored.is_empty() {
+                        self.give_back(restored, 0);
                     }
                 }
                 Deferred::Surface(action) => self.apply_surface_action(action).await,

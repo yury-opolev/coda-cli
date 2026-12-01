@@ -596,3 +596,23 @@ async fn a_deliberate_disconnect_mid_snapshot_reports_no_lost_events() {
         "a disconnect the user asked for was reported as lost events: {warnings:?}"
     );
 }
+
+#[tokio::test]
+async fn a_held_message_whose_images_were_removed_is_given_back() {
+    let mut harness = silent_on("session/getHistory");
+    harness.app.metadata_timeout = Duration::from_millis(300);
+    only(&mut harness.app, "history");
+    harness.app.start_settle(Instant::now()).await;
+    harness.app.composer.set_text("look at");
+    let marker = harness.app.stage_image_bytes("image/png", b"not really a png");
+    harness.app.apply_input(key(KeyCode::Enter)).await;
+    assert_eq!(harness.app.deferred.len(), 1);
+    harness.app.staged_images.clear();
+
+    settle_fully(&mut harness.app).await;
+    harness.settle_wire().await;
+    assert!(prompts(&harness).is_empty(), "sent without the images it referenced");
+    assert!(harness.app.composer.text().contains(&marker), "the message was lost");
+    let warnings = warnings(&harness.app);
+    assert!(warnings.iter().any(|w| w.contains("image")), "{warnings:?}");
+}
