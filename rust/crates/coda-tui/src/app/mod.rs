@@ -550,20 +550,8 @@ impl App {
             }
 
             // A restart stages a new engine; swap it in between iterations so
-            // the inbound stream is never replaced mid-await. A turn still
-            // finishing stops at the staged restart first: its backlog belongs
-            // to the stream being replaced.
-            if self.restarted.is_some() {
-                self.continue_finish(&mut inbound);
-            }
-            if let Some((engine, next_inbound)) = self.restarted.take() {
-                self.abandon_settle();
-                let previous = std::mem::replace(&mut self.owned_engine, Some(engine));
-                inbound = next_inbound;
-                if let Some(previous) = previous {
-                    let _ = previous.shutdown(SHUTDOWN_GRACE).await;
-                }
-            }
+            // the inbound stream is never replaced mid-await.
+            self.swap_in_restarted(&mut inbound).await;
 
             if self.state.should_quit {
                 break;
@@ -576,6 +564,8 @@ impl App {
             // select above completes it, so a silent engine costs no input.
             if self.pending_finish.is_none() {
                 self.settle_step(std::time::Instant::now()).await;
+                // A held `/model` or `/resume` may have staged a restart.
+                self.swap_in_restarted(&mut inbound).await;
             }
             self.tick_spinner();
             // A tick that moves the displayed second changes the transcript's

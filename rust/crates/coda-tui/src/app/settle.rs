@@ -144,7 +144,9 @@ impl App {
     /// did while the last one was in flight runs first, in order, and then
     /// the next owed read is issued.
     pub(in crate::app) async fn settle_step(&mut self, now: Instant) {
-        if self.settle_op.is_some() {
+        // A staged restart is swapped in first: everything after it belongs
+        // to the new connection, and the old engine's frames may still fire.
+        if self.settle_op.is_some() || self.restarted.is_some() {
             return;
         }
         self.run_deferred().await;
@@ -154,8 +156,10 @@ impl App {
     /// Issues the first owed and due read — in the order, and under the
     /// gates, of [`Self::settle_with_engine_at`] — and keeps it in flight.
     /// When none is owed, the catalogue refreshes run as they always have.
+    /// Nothing is issued while a restart is staged: the connection it would
+    /// go out on is about to be replaced.
     pub(in crate::app) async fn start_settle(&mut self, now: Instant) {
-        if self.settle_op.is_some() || !self.engine_connected {
+        if self.settle_op.is_some() || !self.engine_connected || self.restarted.is_some() {
             return;
         }
         let op = if self.resync_owed(now) {
@@ -265,8 +269,10 @@ impl App {
     }
 
     /// Runs what was held, first in first out, each awaited as it always is.
+    /// Stops at a staged restart: what is left runs on the new engine, once
+    /// the loop has swapped it in.
     async fn run_deferred(&mut self) {
-        while self.settle_op.is_none() {
+        while self.settle_op.is_none() && self.restarted.is_none() {
             let Some(action) = self.deferred.pop_front() else { break };
             match action {
                 Deferred::Submit { text, pastes } => {

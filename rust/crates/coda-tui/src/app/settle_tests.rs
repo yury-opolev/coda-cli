@@ -258,3 +258,34 @@ async fn a_failed_deferred_submission_never_overwrites_a_newer_draft() {
     assert!(text.contains("first message"), "the failed submission was lost: {text:?}");
     assert!(text.contains("newer draft"), "the newer draft was overwritten: {text:?}");
 }
+
+#[tokio::test]
+async fn a_staged_restart_holds_reads_and_deferred_actions() {
+    let command = if cfg!(windows) {
+        coda_client::EngineCommand::new("powershell.exe").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ])
+    } else {
+        coda_client::EngineCommand::new("sleep").arg("30")
+    };
+    let (staged, staged_inbound) = coda_client::Engine::spawn(command).expect("staged engine");
+    let mut harness = silent_on("session/getHistory");
+    let app = &mut harness.app;
+    only(app, "state");
+    app.defer_submission("after the restart".into(), 0);
+    app.restarted = Some((staged, staged_inbound));
+
+    app.settle_step(Instant::now()).await;
+    assert!(app.settle_op.is_none(), "a read was issued on the connection being replaced");
+    assert_eq!(app.deferred.len(), 1, "a held action ran before the restart was swapped in");
+
+    let (_old_tx, mut inbound) = tokio::sync::mpsc::unbounded_channel();
+    app.swap_in_restarted(&mut inbound).await;
+    assert!(app.restarted.is_none(), "the restart was swapped in");
+    if let Some(engine) = app.owned_engine.take() {
+        let _ = engine.shutdown(Duration::from_millis(100)).await;
+    }
+}
