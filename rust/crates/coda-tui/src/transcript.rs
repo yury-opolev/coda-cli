@@ -991,6 +991,7 @@ impl Transcript {
         self.touch();
     }
 
+    #[cfg(test)]
     fn touch_all(&mut self) {
         for rev in &mut self.revs {
             *rev = fresh_revision();
