@@ -52,11 +52,16 @@ fn assistant_markdown(index: usize) -> String {
     let code: String = (1..=20)
         .map(|line| format!("    let value_{line} = compute({line}, \"argument number {line}\");\n"))
         .collect();
+    // Wide CJK and emoji, spelled as code points: raw glyphs are kept out of source.
+    let wide: String = [0x6DF7, 0x5408, 0x6587, 0x5B57, 0x306E, 0x30C6, 0x30B9, 0x30C8, 0x3067, 0x3059, 0x20, 0x6F22, 0x5B57, 0x3068, 0x304B, 0x306A, 0x20, 0x1F680, 0x2728, 0x1F389, 0x20, 0x7ED8, 0x5236, 0x5BBD, 0x5B57, 0x7B26]
+        .into_iter()
+        .filter_map(char::from_u32)
+        .collect();
     let url = format!("https://example.com/{}", "segment/".repeat(23));
     format!(
         "## Section {index}\n\n{prose}\n\n{prose}\n\n{bullets}\n{table}\n```rust\n{code}```\n\n\
          See [the reference documentation]({url}) for details.\n\n\
-         混合文字のテストです 漢字とかな 🚀✨🎉 绘制宽字符\n"
+         {wide}\n"
     )
 }
 
