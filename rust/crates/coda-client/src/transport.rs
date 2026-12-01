@@ -185,7 +185,9 @@ impl Shared {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Pending> {
-        self.pending.lock().expect("pending map poisoned")
+        // The map is consistent wherever the lock can be released, and this
+        // is also called from a guard's `Drop`: a panic here would abort.
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn is_closed(&self) -> bool {
@@ -197,17 +199,31 @@ impl Shared {
     /// Returning `None` is what stops a request from being registered into a
     /// map that will never be drained again.
     fn register(&self, id: RequestId) -> Option<oneshot::Receiver<Result<Value, ResponseError>>> {
+        let mut swept = Vec::new();
         let mut pending = self.lock();
         if pending.closed {
             return None;
         }
         if pending.waiters.len() >= pending.sweep_at {
             // A sender whose receiver was dropped can never deliver anything.
-            pending.waiters.retain(|_, waiter| !waiter.is_closed());
+            // Dropped after unlocking, like the waiters `close` fails.
+            let abandoned: Vec<RequestId> = pending
+                .waiters
+                .iter()
+                .filter(|(_, waiter)| waiter.is_closed())
+                .map(|(id, _)| id.clone())
+                .collect();
+            swept.extend(abandoned.iter().filter_map(|id| pending.waiters.remove(id)));
             pending.sweep_at = MIN_SWEEP.max(2 * pending.waiters.len());
+            if pending.waiters.capacity() > 4 * pending.sweep_at {
+                let keep = pending.sweep_at;
+                pending.waiters.shrink_to(keep);
+            }
         }
         let (tx, rx) = oneshot::channel();
         pending.waiters.insert(id, tx);
+        drop(pending);
+        drop(swept);
         Some(rx)
     }
 
@@ -384,7 +400,7 @@ impl Connection {
     /// How many requests are still registered for a response. Diagnostics
     /// and tests only.
     #[doc(hidden)]
-    pub fn pending_requests(&self) -> usize {
+    pub fn registered_waiters(&self) -> usize {
         self.shared.lock().waiters.len()
     }
 }
@@ -1148,7 +1164,7 @@ mod tests {
             assert!(outcome.is_err(), "a silent peer answered");
         }
 
-        assert_eq!(connection.pending_requests(), 0);
+        assert_eq!(connection.registered_waiters(), 0);
     }
 
     #[tokio::test]
@@ -1159,7 +1175,7 @@ mod tests {
             drop(connection.send_request("x", None).expect("send"));
         }
 
-        let pending = connection.pending_requests();
+        let pending = connection.registered_waiters();
         assert!(pending <= 128, "{pending} abandoned receivers are still registered");
     }
 
@@ -1188,7 +1204,7 @@ mod tests {
 
         abandon_after_one_poll(connection.request("a", None)).await;
         let sent_a = engine_in.read_frame().await;
-        assert_eq!(connection.pending_requests(), 0, "the abandoned waiter was kept");
+        assert_eq!(connection.registered_waiters(), 0, "the abandoned waiter was kept");
 
         let call_b = tokio::spawn({
             let connection = connection.clone();
@@ -1210,7 +1226,7 @@ mod tests {
 
         let result = within("request b", call_b).await.expect("join").expect("b");
         assert_eq!(result, json!("B"));
-        assert_eq!(connection.pending_requests(), 0);
+        assert_eq!(connection.registered_waiters(), 0);
     }
 
     #[tokio::test]
@@ -1243,7 +1259,7 @@ mod tests {
             matches!(&call, Err(ClientError::Rpc(e)) if e.message.contains("closed before responding")),
             "{call:?}"
         );
-        assert_eq!(connection.pending_requests(), 0);
+        assert_eq!(connection.registered_waiters(), 0);
     }
 
     #[tokio::test]
@@ -1265,14 +1281,14 @@ mod tests {
         // The response is in the channel once dispatch has taken the waiter;
         // the future has not observed it yet.
         within("the response dispatch", async {
-            while connection.pending_requests() != 0 {
+            while connection.registered_waiters() != 0 {
                 tokio::task::yield_now().await;
             }
         })
         .await;
 
         drop(call);
-        assert_eq!(connection.pending_requests(), 0);
+        assert_eq!(connection.registered_waiters(), 0);
 
         // The connection is still usable afterwards.
         let next = tokio::spawn({
