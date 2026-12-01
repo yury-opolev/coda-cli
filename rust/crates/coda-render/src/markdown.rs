@@ -938,14 +938,31 @@ fn row_link_spans(
     let row_len_char = chunk.chars().count();
     let row_end_char = row_start_char + row_len_char;
 
+    // Most rows carry no link; skip the width table entirely for them.
+    if !links
+        .iter()
+        .any(|link| link.end.min(row_end_char) > link.start.max(row_start_char))
+    {
+        return (Vec::new(), Vec::new());
+    }
+
     // Cell offset at each char boundary of the chunk: `cells[i]` is the display
-    // width of the first `i` chars. Measured on growing prefixes rather than by
-    // summing per-char widths, so a zero-width combining mark stays attached to
-    // the base glyph it modifies instead of being miscounted on its own.
+    // width of the first `i` chars, measured per grapheme cluster (never by
+    // summing per-char widths) so a zero-width combining mark stays attached to
+    // the base glyph it modifies instead of being miscounted on its own. A
+    // prefix ending on a cluster boundary segments into the same clusters as
+    // the whole chunk, so its width is the running total `acc`; one ending
+    // inside a cluster adds the width of that partial cluster. This keeps the
+    // table linear in the row length.
     let mut cells = Vec::with_capacity(row_len_char + 1);
     cells.push(0usize);
-    for (byte, ch) in chunk.char_indices() {
-        cells.push(text::width(&chunk[..byte + ch.len_utf8()]));
+    let mut acc = 0usize;
+    for grapheme in chunk.graphemes(true) {
+        for (byte, _) in grapheme.char_indices().skip(1) {
+            cells.push(acc + text::width(&grapheme[..byte]));
+        }
+        acc += text::grapheme_width(grapheme);
+        cells.push(acc);
     }
 
     let mut color = Vec::new();
@@ -967,6 +984,87 @@ fn row_link_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The original quadratic definition of `row_link_spans`, kept as an oracle.
+    fn reference_row_link_spans(
+        chunk: &str,
+        links: &[InlineLink],
+        row_start_char: usize,
+        offset_cells: usize,
+    ) -> (Vec<Span>, Vec<LinkSpan>) {
+        let row_end_char = row_start_char + chunk.chars().count();
+        let mut cells = vec![0usize];
+        for (byte, ch) in chunk.char_indices() {
+            cells.push(text::width(&chunk[..byte + ch.len_utf8()]));
+        }
+        let mut color = Vec::new();
+        let mut clickable = Vec::new();
+        for link in links {
+            let clipped_start = link.start.max(row_start_char);
+            let clipped_end = link.end.min(row_end_char);
+            if clipped_end <= clipped_start {
+                continue;
+            }
+            let start = cells[clipped_start - row_start_char] + offset_cells;
+            let end = cells[clipped_end - row_start_char] + offset_cells;
+            color.push(Span::new(start, end, link.role));
+            clickable.push(LinkSpan::new(start, end, link.url.clone()));
+        }
+        (color, clickable)
+    }
+
+    fn inline_link(start: usize, end: usize) -> InlineLink {
+        InlineLink { start, end, role: Role::Link, url: format!("u{start}-{end}") }
+    }
+
+    #[test]
+    fn row_link_spans_matches_reference_for_every_sub_range() {
+        let chunks = [
+            "plain ascii text",
+            "漢字かな交じり文 and ascii",
+            "family 👨‍👩‍👧 here",
+            "thumbs 👍🏽 up 👋🏿",
+            "cafe\u{0301} and nai\u{0308}ve",
+            "flags 🇺🇸🇬🇧 end",
+            "zero\u{200B}width soft\u{AD}hyphen",
+            "\u{0301}leading mark 🇺 lone",
+            "",
+        ];
+        for chunk in chunks {
+            let len = chunk.chars().count();
+            for row_start in [0usize, 3] {
+                for offset in [0usize, 4] {
+                    // Every link range, including ones reaching in from the
+                    // previous row and out to the next.
+                    for start in 0..=row_start + len + 1 {
+                        for end in start..=row_start + len + 2 {
+                            let links = [inline_link(start, end)];
+                            assert_eq!(
+                                row_link_spans(chunk, &links, row_start, offset),
+                                reference_row_link_spans(chunk, &links, row_start, offset),
+                                "chunk {chunk:?} link {start}..{end} row_start {row_start}"
+                            );
+                        }
+                    }
+                }
+            }
+            let many = [inline_link(0, 2), inline_link(row_start_mid(len), len + 3), inline_link(1, 1)];
+            assert_eq!(
+                row_link_spans(chunk, &many, 3, 2),
+                reference_row_link_spans(chunk, &many, 3, 2)
+            );
+        }
+    }
+
+    fn row_start_mid(len: usize) -> usize {
+        3 + len / 2
+    }
+
+    #[test]
+    fn row_link_spans_is_empty_when_no_link_touches_the_row() {
+        let links = [inline_link(0, 5), inline_link(30, 40), inline_link(12, 12)];
+        assert_eq!(row_link_spans("some row text", &links, 10, 2), (Vec::new(), Vec::new()));
+    }
 
     fn texts(markdown: &str, width: usize) -> Vec<String> {
         render(markdown, width)
