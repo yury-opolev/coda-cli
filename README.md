@@ -362,6 +362,14 @@ dragging, and is inert when mouse input is disabled. User timestamps use local `
 reserves one cell before the timestamp and one trailing cell before the scrollbar. Resumed messages
 without a timestamp omit the annotation.
 
+The transcript is laid out only when its content, the tool display mode or the width changes: a usage,
+activity or spinner update redraws from the rows already laid out. Each block (or completed tool group)
+is rendered once per width and reused until it changes, so streaming re-renders only the growing reply.
+The render cache keeps the two widths a frame needs (full width, and without the scrollbar column);
+`Ctrl+L` discards it. To measure layout cost on a synthetic history (no private data), run
+`cargo test --release -p coda-tui --lib perf_bench -- --ignored --nocapture` from `rust\`
+(`CODA_BENCH_PAIRS` sets the size, default 200 exchanges).
+
 Inside the REPL:
 
 ```

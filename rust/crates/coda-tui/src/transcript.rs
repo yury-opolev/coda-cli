@@ -4,6 +4,8 @@
 //! of tool calls). Blocks are rendered to rows on demand, because the row count
 //! depends on the viewport width and must be recomputed on resize.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use coda_proto::Correlation;
 use coda_render::text;
 use coda_render::theme::Role;
@@ -674,6 +676,12 @@ fn render_assistant(text: &str, complete: bool, width: usize) -> Vec<RenderLine>
 }
 
 /// Formats a whole number of seconds as `Ns` under a minute, else `M:SS`.
+/// The whole seconds a live reasoning header shows; the tick compares the
+/// same value, so the row is re-rendered exactly when its text changes.
+pub(crate) fn live_thinking_seconds(elapsed_ms: i64) -> i64 {
+    elapsed_ms.max(0) / 1000
+}
+
 pub(crate) fn format_duration(seconds: i64) -> String {
     if seconds < 60 {
         format!("{seconds}s")
@@ -742,7 +750,7 @@ fn render_thinking(
             seconds => format!("Thought for {}{suffix}", format_duration(seconds)),
         }
     } else {
-        let seconds = elapsed_ms.max(0) / 1000;
+        let seconds = live_thinking_seconds(elapsed_ms);
         let duration = format_duration(seconds);
         match tokens {
             Some(tokens) => format!("Thinking... {duration} · {tokens} tok"),
@@ -840,6 +848,70 @@ pub struct Transcript {
     /// Expanded task cards by `(session id, task id)`, not by index, so the
     /// state survives streaming, rehydration and duplicate titles.
     expanded_task_cards: std::collections::BTreeSet<(String, String)>,
+    /// Content revision of each block, parallel to `blocks`: a fresh value
+    /// whenever that block may have changed.
+    revs: Vec<u64>,
+    /// Changes on every mutation that can change the rendered rows or the
+    /// block starts. See [`Transcript::revision`].
+    revision: u64,
+    /// Rows of recently rendered segments, reused while their blocks are
+    /// unchanged.
+    cache: std::cell::RefCell<RenderCache>,
+    #[cfg(test)]
+    rendered: std::cell::Cell<usize>,
+}
+
+/// What one segment of a pass is drawn as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentKind {
+    /// A run of completed tool batches drawn as one summary.
+    ToolGroup,
+    TaskCard,
+    Block,
+}
+
+/// A unit the pass renders in one go: one block, or one tool group.
+struct Segment {
+    kind: SegmentKind,
+    range: std::ops::Range<usize>,
+    /// Expanded, for a tool group or a task card.
+    flag: bool,
+}
+
+struct CacheEntry {
+    /// The revision of every block in the segment.
+    revs: Vec<u64>,
+    mode: ToolDisplayMode,
+    flag: bool,
+    kind: SegmentKind,
+    rows: Vec<RenderLine>,
+    /// The generation of the last pass that used it.
+    used: u64,
+}
+
+/// Rendered segment rows keyed by the segment's first block revision and the
+/// width; an entry is reused only when every input of its rendering matches.
+#[derive(Default)]
+struct RenderCache {
+    generation: u64,
+    entries: std::collections::HashMap<(u64, usize), CacheEntry>,
+}
+
+impl std::fmt::Debug for RenderCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenderCache")
+            .field("generation", &self.generation)
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
+
+/// Process-wide, so a transcript assigned over another never reuses one of
+/// its revisions.
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_revision() -> u64 {
+    NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
 }
 
 fn completed_tools(block: &Block) -> bool {
@@ -891,6 +963,40 @@ impl Transcript {
         let placement = self.classify(&block);
         self.blocks.push(block);
         self.meta.push(placement);
+        self.revs.push(fresh_revision());
+        self.touch();
+    }
+
+    /// Identifies what the transcript would render: equal revisions render
+    /// equal rows and block starts at the same width and display mode.
+    ///
+    /// Every mutation that can change a row or a block start moves it to a
+    /// process-wide fresh value, so it also differs from the revision of any
+    /// other transcript ever mutated in this process. Two transcripts that
+    /// were never mutated share the default `0`, and render identically.
+    /// Moving the fence does not change it: placements are not drawn.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn touch(&mut self) {
+        self.revision = fresh_revision();
+    }
+
+    /// Marks the block at `index` as changed.
+    fn touch_block(&mut self, index: usize) {
+        if let Some(rev) = self.revs.get_mut(index) {
+            *rev = fresh_revision();
+        }
+        self.touch();
+    }
+
+    #[cfg(test)]
+    fn touch_all(&mut self) {
+        for rev in &mut self.revs {
+            *rev = fresh_revision();
+        }
+        self.touch();
     }
 
     /// Where each block belongs; parallel to [`Self::blocks`].
@@ -1038,12 +1144,15 @@ impl Transcript {
             record.order = existing.order;
             self.blocks[index] = block;
             self.meta[index] = Placement::Record(record);
+            self.touch_block(index);
             return true;
         }
         record.order = self.next_order();
         let index = self.blocks.len() - usize::from(self.blocks.last().is_some_and(Block::is_open));
         self.blocks.insert(index, block);
         self.meta.insert(index, Placement::Record(record));
+        self.revs.insert(index, fresh_revision());
+        self.touch();
         true
     }
 
@@ -1057,6 +1166,8 @@ impl Transcript {
         let placement = self.classify(&block);
         self.blocks.insert(index, block);
         self.meta.insert(index, placement);
+        self.revs.insert(index, fresh_revision());
+        self.touch();
     }
 
     /// Shows a task card, replacing the card for the same session and task
@@ -1064,7 +1175,10 @@ impl Transcript {
     pub fn upsert_task_card(&mut self, block: Block) {
         let Some(key) = block.task_card_key() else { return };
         match self.blocks.iter().position(|b| b.task_card_key().as_ref() == Some(&key)) {
-            Some(index) => self.blocks[index] = block,
+            Some(index) => {
+                self.blocks[index] = block;
+                self.touch_block(index);
+            }
             None => self.insert_before_open_tail(block),
         }
     }
@@ -1097,25 +1211,42 @@ impl Transcript {
         if !self.expanded_task_cards.remove(&key) {
             self.expanded_task_cards.insert(key);
         }
+        self.touch();
         true
     }
 
+    /// The last block, marked as changed before it is handed out.
     pub fn last_mut(&mut self) -> Option<&mut Block> {
+        let last = self.blocks.len().checked_sub(1)?;
+        self.touch_block(last);
         self.blocks.last_mut()
     }
 
-    /// Mutable access to every block, used when a delivery notification
-    /// retroactively changes earlier rows.
+    /// The block at `index`, marked as changed before it is handed out.
+    pub fn block_mut(&mut self, index: usize) -> Option<&mut Block> {
+        if index >= self.blocks.len() {
+            return None;
+        }
+        self.touch_block(index);
+        self.blocks.get_mut(index)
+    }
+
+    /// Mutable access to every block, all marked as changed. Prefer
+    /// [`Self::block_mut`], which re-renders only the block it hands out.
+    #[cfg(test)]
     pub fn blocks_mut(&mut self) -> &mut [Block] {
+        self.touch_all();
         &mut self.blocks
     }
 
     pub fn clear(&mut self) {
         self.blocks.clear();
         self.meta.clear();
+        self.revs.clear();
         self.expanded_tool_groups.clear();
         self.tool_group_boundaries.clear();
         self.expanded_task_cards.clear();
+        self.touch();
     }
 
     /// Replaces the conversation with the engine's authoritative version,
@@ -1246,15 +1377,46 @@ impl Transcript {
 
         self.blocks = blocks;
         self.meta = meta;
+        self.revs = self.blocks.iter().map(|_| fresh_revision()).collect();
         self.expanded_tool_groups.clear();
         self.tool_group_boundaries.clear();
+        self.touch();
         stats
     }
 
     /// The trailing block if it is still open, so streamed content can be
-    /// appended to it rather than starting a new block per delta.
+    /// appended to it rather than starting a new block per delta. Marked as
+    /// changed when there is one; use [`Self::open_tail_ref`] to only look.
     pub fn open_tail(&mut self) -> Option<&mut Block> {
-        self.blocks.last_mut().filter(|b| b.is_open())
+        if !self.blocks.last().is_some_and(Block::is_open) {
+            return None;
+        }
+        self.last_mut()
+    }
+
+    /// The trailing block if it is still open, without marking it changed.
+    pub fn open_tail_ref(&self) -> Option<&Block> {
+        self.blocks.last().filter(|b| b.is_open())
+    }
+
+    /// Advances the live reasoning clock on an open reasoning tail, and
+    /// reports whether its displayed second changed (`None` without one).
+    ///
+    /// The live header shows whole seconds only, so the block is marked
+    /// changed only when that second moves: the clock ticks far more often
+    /// than the row can change, and each tick would otherwise lay out the
+    /// whole transcript again.
+    pub fn tick_open_thinking(&mut self, elapsed: i64) -> Option<bool> {
+        let last = self.blocks.len().checked_sub(1)?;
+        let Some(Block::Thinking { elapsed_ms, complete: false, .. }) = self.blocks.get_mut(last) else {
+            return None;
+        };
+        let changed = live_thinking_seconds(*elapsed_ms) != live_thinking_seconds(elapsed);
+        *elapsed_ms = elapsed;
+        if changed {
+            self.touch_block(last);
+        }
+        Some(changed)
     }
 
     /// Closes any open block, used when a turn ends or is interrupted.
@@ -1263,8 +1425,13 @@ impl Transcript {
     /// result: a queued call becomes skipped and a running one cancelled, so
     /// an interrupted turn never leaves tools apparently still running.
     pub fn close_open(&mut self) {
-        if let Some(block) = self.blocks.last_mut() {
+        let Some(last) = self.blocks.len().checked_sub(1) else { return };
+        let block = &mut self.blocks[last];
+        let unsettled = matches!(block, Block::Tools { activity, .. }
+            if activity.calls.iter().any(|call| !call.status.is_terminal()));
+        if block.is_open() || unsettled {
             close_block(block);
+            self.touch_block(last);
         }
     }
 
@@ -1273,15 +1440,20 @@ impl Transcript {
     /// A turn can leave several batches open when assistant text interleaves
     /// with tool calls, and all of them end together.
     pub fn finalize_activities(&mut self, root_turn_id: Option<&str>) {
-        for block in &mut self.blocks {
+        let mut changed = Vec::new();
+        for (index, block) in self.blocks.iter_mut().enumerate() {
             if let Block::Tools { activity, key, .. } = block {
                 let ours = root_turn_id.is_none()
                     || key.root_turn_id.is_none()
                     || key.root_turn_id.as_deref() == root_turn_id;
                 if ours && !activity.complete {
                     finalize_activity(activity);
+                    changed.push(index);
                 }
             }
+        }
+        for index in changed {
+            self.touch_block(index);
         }
     }
 
@@ -1298,6 +1470,11 @@ impl Transcript {
             self.blocks.iter().map(|block| !matches!(block, Block::User { pending: true, .. })).collect();
         let mut flags = keep.iter();
         self.meta.retain(|_| flags.next().copied().unwrap_or(true));
+        let mut flags = keep.iter();
+        self.revs.retain(|_| flags.next().copied().unwrap_or(true));
+        if keep.contains(&false) {
+            self.touch();
+        }
         self.blocks.retain(|block| {
             if self.tool_group_boundaries.contains(&old_index) {
                 boundaries.insert(new_index);
@@ -1323,8 +1500,8 @@ impl Transcript {
     ///
     /// Returns how many blocks were promoted.
     pub fn mark_delivered(&mut self, ids: &[String]) -> usize {
-        let mut promoted = 0;
-        for block in &mut self.blocks {
+        let mut promoted = Vec::new();
+        for (index, block) in self.blocks.iter_mut().enumerate() {
             if let Block::User {
                 pending, queue_id, ..
             } = block
@@ -1334,11 +1511,14 @@ impl Transcript {
                     .is_some_and(|id| ids.iter().any(|candidate| candidate == id));
                 if *pending && matched {
                     *pending = false;
-                    promoted += 1;
+                    promoted.push(index);
                 }
             }
         }
-        promoted
+        for &index in &promoted {
+            self.touch_block(index);
+        }
+        promoted.len()
     }
 
     /// Toggles the fold on the block at `index`, reporting whether it moved.
@@ -1350,6 +1530,7 @@ impl Transcript {
         match self.blocks.get_mut(index) {
             Some(Block::Thinking { expanded, .. }) => {
                 *expanded = !*expanded;
+                self.touch_block(index);
                 true
             }
             _ => false,
@@ -1377,7 +1558,9 @@ impl Transcript {
     /// Batch/root/source IDs describe engine activity, not UI turn ownership.
     /// Explicit boundaries prevent a later turn's adjacent tools joining this one.
     pub fn end_tool_group(&mut self) {
-        self.tool_group_boundaries.insert(self.blocks.len());
+        if self.tool_group_boundaries.insert(self.blocks.len()) {
+            self.touch();
+        }
     }
 
     pub fn toggle_tool_group(&mut self, index: usize) -> bool {
@@ -1385,6 +1568,7 @@ impl Transcript {
         if !self.expanded_tool_groups.remove(&range.start) {
             self.expanded_tool_groups.insert(range.start);
         }
+        self.touch();
         true
     }
 
@@ -1451,6 +1635,131 @@ impl Transcript {
         mode: ToolDisplayMode,
         style: TranscriptStyle,
     ) -> (Vec<RenderLine>, Vec<usize>) {
+        debug_assert_eq!(self.revs.len(), self.blocks.len(), "revisions must stay parallel to blocks");
+        let mut cache = self.cache.borrow_mut();
+        cache.generation += 1;
+        let generation = cache.generation;
+        let pass = self.layout_pass(style, mode, |segment, rows| {
+            let key = (self.revs[segment.range.start], width);
+            let revs = &self.revs[segment.range.clone()];
+            match cache.entries.get_mut(&key) {
+                Some(entry)
+                    if entry.kind == segment.kind
+                        && entry.mode == mode
+                        && entry.flag == segment.flag
+                        && entry.revs == revs =>
+                {
+                    entry.used = generation;
+                    rows.extend(entry.rows.iter().cloned());
+                }
+                _ => {
+                    #[cfg(test)]
+                    self.rendered.set(self.rendered.get() + 1);
+                    let rendered = self.render_segment(&segment, width, mode);
+                    rows.extend(rendered.iter().cloned());
+                    cache.entries.insert(
+                        key,
+                        CacheEntry {
+                            revs: revs.to_vec(),
+                            mode,
+                            flag: segment.flag,
+                            kind: segment.kind,
+                            rows: rendered,
+                            used: generation,
+                        },
+                    );
+                }
+            }
+        });
+        // Only what the two most recent passes used survives: a frame lays
+        // out at most twice (full width, then without the scrollbar column),
+        // and keeping every width ever visited would grow without bound.
+        cache.entries.retain(|_, entry| entry.used + 1 >= generation);
+        drop(cache);
+        #[cfg(test)]
+        debug_assert_eq!(
+            pass,
+            self.render_pass_uncached(width, mode, style),
+            "the render cache must never change what is drawn"
+        );
+        pass
+    }
+
+    /// The same pass with every segment rendered afresh.
+    #[cfg(test)]
+    fn render_pass_uncached(
+        &self,
+        width: usize,
+        mode: ToolDisplayMode,
+        style: TranscriptStyle,
+    ) -> (Vec<RenderLine>, Vec<usize>) {
+        self.layout_pass(style, mode, |segment, rows| {
+            rows.extend(self.render_segment(&segment, width, mode));
+        })
+    }
+
+    /// Forgets every cached segment, so the next pass renders afresh.
+    ///
+    /// Ctrl+L promises a real repaint; this keeps it one even for the rows.
+    pub fn clear_render_cache(&self) {
+        self.cache.borrow_mut().entries.clear();
+    }
+
+    /// Segments rendered by cache misses so far.
+    #[cfg(test)]
+    pub(crate) fn rendered_segments(&self) -> usize {
+        self.rendered.get()
+    }
+
+    /// Cached render passes run so far.
+    #[cfg(test)]
+    pub(crate) fn render_passes(&self) -> u64 {
+        self.cache.borrow().generation
+    }
+
+    /// The widths the render cache holds rows for, ascending.
+    #[cfg(test)]
+    fn cached_widths(&self) -> Vec<usize> {
+        let widths: std::collections::BTreeSet<usize> =
+            self.cache.borrow().entries.keys().map(|&(_, width)| width).collect();
+        widths.into_iter().collect()
+    }
+
+    /// Renders one segment's own rows: no chrome, no separator.
+    fn render_segment(&self, segment: &Segment, width: usize, mode: ToolDisplayMode) -> Vec<RenderLine> {
+        let blocks = &self.blocks[segment.range.clone()];
+        match segment.kind {
+            SegmentKind::ToolGroup => {
+                let calls = blocks.iter().filter_map(|block| {
+                    if let Block::Tools { activity, .. } = block {
+                        Some(activity.calls.iter())
+                    } else {
+                        None
+                    }
+                }).flatten();
+                let fold = if segment.flag { glyphs::FOLD_EXPANDED } else { glyphs::FOLD_COLLAPSED };
+                let mut rows = ToolSummary::from_calls(calls).render(width, Some(fold));
+                if segment.flag {
+                    for block in blocks {
+                        rows.extend(block.render(width, ToolDisplayMode::Full));
+                    }
+                }
+                rows
+            }
+            SegmentKind::TaskCard => blocks[0].render_card(width, segment.flag),
+            SegmentKind::Block => blocks[0].render(width, mode),
+        }
+    }
+
+    /// Walks the blocks as segments, producing the chrome, separators and
+    /// block starts itself and asking `render` for each segment's own rows,
+    /// so cached and uncached passes share every bit of geometry.
+    fn layout_pass(
+        &self,
+        style: TranscriptStyle,
+        mode: ToolDisplayMode,
+        mut render: impl FnMut(Segment, &mut Vec<RenderLine>),
+    ) -> (Vec<RenderLine>, Vec<usize>) {
         let mut rows: Vec<RenderLine> = Vec::new();
         let mut starts: Vec<usize> = Vec::with_capacity(self.blocks.len() + 1);
         // Whether a card is currently open, so the transcript's very last
@@ -1480,32 +1789,25 @@ impl Transcript {
                 if let Some(group) = self.tool_group_range(index) {
                     let header_row = rows.len();
                     starts.extend(std::iter::repeat(header_row).take(group.end - index - 1));
-                    let calls = self.blocks[group.clone()].iter().filter_map(|block| {
-                        if let Block::Tools { activity, .. } = block {
-                            Some(activity.calls.iter())
-                        } else {
-                            None
-                        }
-                    }).flatten();
-                    let expanded = self.expanded_tool_groups.contains(&group.start);
-                    let fold = if expanded { glyphs::FOLD_EXPANDED } else { glyphs::FOLD_COLLAPSED };
-                    rows.extend(ToolSummary::from_calls(calls).render(width, Some(fold)));
-                    if expanded {
-                        for block in &self.blocks[group.clone()] {
-                            rows.extend(block.render(width, ToolDisplayMode::Full));
-                        }
-                    }
+                    let flag = self.expanded_tool_groups.contains(&group.start);
+                    let end = group.end;
+                    render(Segment { kind: SegmentKind::ToolGroup, range: group, flag }, &mut rows);
                     rows.push(RenderLine::separator());
-                    index = group.end;
+                    index = end;
                     continue;
                 }
             }
-            let block_rows = match self.card_key(index) {
-                Some(key) => block.render_card(width, self.expanded_task_cards.contains(&key)),
-                None => block.render(width, mode),
+            let segment = match self.card_key(index) {
+                Some(key) => Segment {
+                    kind: SegmentKind::TaskCard,
+                    range: index..index + 1,
+                    flag: self.expanded_task_cards.contains(&key),
+                },
+                None => Segment { kind: SegmentKind::Block, range: index..index + 1, flag: false },
             };
-            if !block_rows.is_empty() {
-                rows.extend(block_rows);
+            let before = rows.len();
+            render(segment, &mut rows);
+            if rows.len() > before {
                 rows.push(RenderLine::separator());
             }
             index += 1;
@@ -3383,5 +3685,256 @@ mod tests {
             assert!(!copied.contains(glyphs::FOLD_COLLAPSED), "{copied}");
             assert!(copied.contains("Task completed: Review auth"), "{copied}");
         }
+    }
+}
+
+#[cfg(test)]
+mod render_cache_tests {
+    use super::*;
+    use coda_render::tool::ToolCall;
+
+    fn user(text: &str, pending: bool, queue_id: Option<&str>) -> Block {
+        Block::User {
+            text: text.into(),
+            timestamp: "09:41".into(),
+            pending,
+            queue_id: queue_id.map(str::to_owned),
+        }
+    }
+
+    fn tools(name: &str, root: &str) -> Block {
+        let mut call = ToolCall::new(name, "{\"path\":\"src/main.rs\"}");
+        call.status = CallStatus::Succeeded;
+        call.result = Some(format!("{name} result\nsecond line"));
+        Block::Tools {
+            activity: ToolActivity { calls: vec![call], complete: true },
+            key: ActivityKey { root_turn_id: Some(root.into()), activity_id: Some(name.into()) },
+            calls: vec![Correlation { root_turn_id: Some(root.into()), ..Default::default() }],
+        }
+    }
+
+    fn running_tools(name: &str, root: &str) -> Block {
+        let mut block = tools(name, root);
+        if let Block::Tools { activity, .. } = &mut block {
+            activity.complete = false;
+            activity.calls[0].status = CallStatus::Running;
+            activity.calls[0].result = None;
+        }
+        block
+    }
+
+    fn task_card(task_id: &str) -> Block {
+        Block::TaskCompletion {
+            session_id: Some("s1".into()),
+            task_id: task_id.into(),
+            status: "completed".into(),
+            kind: None,
+            title: Some(format!("Task {task_id}")),
+            instructions: "Do the thing\nand then the other thing".into(),
+        }
+    }
+
+    fn markdown() -> String {
+        "## Heading\n\nSome prose that is long enough to wrap across a narrow viewport, twice over \
+         so the width matters.\n\n| A | B |\n|---|---|\n| one | two |\n\n```rust\nfn main() {}\n```\n\n\
+         See [docs](https://example.com/a/very/long/path/that/wraps)."
+            .into()
+    }
+
+    fn thinking(complete: bool) -> Block {
+        Block::Thinking {
+            text: "First thought.\nSecond thought.".into(),
+            elapsed_ms: 2500,
+            tokens: Some(12),
+            complete,
+            expanded: false,
+            done_at: complete.then(|| "09:42".into()),
+        }
+    }
+
+    /// Index 0 user, 1 thinking, 2..=4 a completed tool group, 5 assistant,
+    /// 6 notice, 7 task card, 8 delivered-to-be user, 9 open assistant tail.
+    fn varied() -> Transcript {
+        let mut t = Transcript::new();
+        t.push(user("hello", false, None));
+        t.push(thinking(true));
+        t.push(tools("read_file", "turn-1"));
+        t.push(tools("grep", "turn-1"));
+        t.push(tools("glob", "turn-1"));
+        t.push(Block::Assistant { text: markdown(), complete: true });
+        t.push(Block::Notice { text: "a notice".into(), level: NoticeLevel::Warning });
+        t.upsert_task_card(task_card("t1"));
+        t.push(user("queued", true, Some("q1")));
+        t.push(Block::Assistant { text: "streaming ".into(), complete: false });
+        t
+    }
+
+    const MODES: [ToolDisplayMode; 3] =
+        [ToolDisplayMode::Summary, ToolDisplayMode::Full, ToolDisplayMode::Compact];
+
+    fn assert_agrees(t: &Transcript, mode: ToolDisplayMode, label: &str) {
+        for width in [80, 79] {
+            let cached = t.render_with_block_starts_styled(width, mode, TranscriptStyle::Cards);
+            let uncached = t.render_pass_uncached(width, mode, TranscriptStyle::Cards);
+            assert_eq!(cached.0, uncached.0, "rows differ after {label} ({mode:?}, width {width})");
+            assert_eq!(cached.1, uncached.1, "starts differ after {label} ({mode:?}, width {width})");
+        }
+    }
+
+    type Step = (&'static str, fn(&mut Transcript));
+
+    fn steps() -> Vec<Step> {
+        vec![
+            ("open_tail delta", |t| {
+                if let Some(Block::Assistant { text, .. }) = t.open_tail() {
+                    text.push_str("more tokens");
+                }
+            }),
+            ("toggle_fold", |t| assert!(t.toggle_fold(1))),
+            ("toggle_tool_group", |t| assert!(t.toggle_tool_group(3))),
+            ("toggle_task_card", |t| assert!(t.toggle_task_card(7))),
+            ("block_mut", |t| {
+                if let Some(Block::Tools { activity, .. }) = t.block_mut(3) {
+                    activity.calls[0].result = Some("changed result".into());
+                }
+            }),
+            ("end_tool_group", |t| t.end_tool_group()),
+            ("close_open", |t| t.close_open()),
+            ("push after boundary", |t| t.push(tools("after_boundary", "turn-1"))),
+            ("mark_delivered", |t| assert_eq!(t.mark_delivered(&["q1".into()]), 1)),
+            ("push pending user", |t| t.push(user("never sent", true, Some("q2")))),
+            ("remove_pending_user", |t| t.remove_pending_user()),
+            ("open running tools", |t| t.push(running_tools("bash", "turn-2"))),
+            ("push_notice before open tail", |t| t.push_notice("parked".into(), NoticeLevel::Info)),
+            ("upsert_task_card insert", |t| t.upsert_task_card(task_card("t2"))),
+            ("upsert_task_card replace", |t| {
+                let mut card = task_card("t2");
+                if let Block::TaskCompletion { status, .. } = &mut card {
+                    *status = "failed".into();
+                }
+                t.upsert_task_card(card);
+            }),
+            ("upsert_record insert", |t| {
+                let record = RecordPlacement {
+                    item_id: "record-1".into(),
+                    position_seq: Some(1),
+                    revision: 1,
+                    relation: coda_proto::presentation::PresentationRelation::Active,
+                    anchor: Anchor::Start,
+                    order: Order { seq: 0, seen: 0 },
+                };
+                assert!(t.upsert_record(task_card("t3"), record));
+            }),
+            ("finalize_activities", |t| t.finalize_activities(None)),
+            ("last_mut", |t| {
+                if let Some(Block::Tools { activity, .. }) = t.last_mut() {
+                    activity.calls[0].result = Some("late".into());
+                }
+            }),
+            ("blocks_mut", |t| {
+                if let Some(Block::Assistant { text, .. }) = t.blocks_mut().get_mut(5) {
+                    text.push_str("\n\nappended paragraph");
+                }
+            }),
+            ("replace_conversation", |t| {
+                t.replace_conversation(
+                    vec![user("q", false, None), tools("a", "r"), tools("b", "r"),
+                        Block::Assistant { text: markdown(), complete: true }],
+                    None,
+                    None,
+                );
+            }),
+            ("toggle after replace", |t| {
+                let tools = t.blocks().iter().position(|b| matches!(b, Block::Tools { .. }));
+                assert!(t.toggle_tool_group(tools.expect("a rebuilt tool batch")));
+            }),
+            ("clear", |t| t.clear()),
+            ("push after clear", |t| t.push(Block::Assistant { text: markdown(), complete: true })),
+        ]
+    }
+
+    #[test]
+    fn revision_changes_for_every_render_affecting_mutation() {
+        let mut t = varied();
+        for (label, step) in steps() {
+            let before = t.revision();
+            step(&mut t);
+            assert_ne!(t.revision(), before, "{label} must change the revision");
+        }
+
+        let mut t = varied();
+        let before = t.revision();
+        let _ = t.render_with_block_starts_styled(80, ToolDisplayMode::Summary, TranscriptStyle::Cards);
+        let _ = (t.blocks(), t.len(), t.placements(), t.is_foldable(1), t.open_tail_ref());
+        // The fence only resolves anchors: nothing it changes is drawn.
+        t.set_fence(Fence { turn_running: false, ..Fence::default() });
+        assert_eq!(t.revision(), before, "reads and the fence leave the revision alone");
+
+        // Refused mutations change nothing on screen either.
+        assert!(!t.toggle_fold(0) && !t.toggle_tool_group(0) && !t.toggle_task_card(0));
+        assert_eq!(t.mark_delivered(&["unknown".into()]), 0);
+        assert_eq!(t.revision(), before, "no-op mutations leave the revision alone");
+    }
+
+    #[test]
+    fn a_fresh_transcript_never_shares_a_revision_with_a_mutated_one() {
+        let mut t = Transcript::new();
+        t.push(user("hello", false, None));
+        assert_ne!(t.revision(), Transcript::default().revision());
+    }
+
+    #[test]
+    fn cached_render_matches_uncached_after_each_mutation() {
+        for mode in MODES {
+            let mut t = varied();
+            assert_agrees(&t, mode, "building");
+            assert_agrees(&t, mode, "an identical pass");
+            for (label, step) in steps() {
+                step(&mut t);
+                assert_agrees(&t, mode, label);
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_segments_are_not_rerendered() {
+        let mut t = varied();
+        let render = |t: &Transcript| {
+            let before = t.rendered_segments();
+            t.render_with_block_starts_styled(80, ToolDisplayMode::Summary, TranscriptStyle::Cards);
+            t.rendered_segments() - before
+        };
+        assert!(render(&t) > 0, "a cold pass renders");
+        assert_eq!(render(&t), 0, "an identical pass renders nothing");
+
+        if let Some(Block::Assistant { text, .. }) = t.open_tail() {
+            text.push_str("delta");
+        }
+        assert_eq!(render(&t), 1, "a streamed delta re-renders only the tail");
+
+        assert!(t.toggle_tool_group(3));
+        assert_eq!(render(&t), 1, "a group toggle re-renders only that group");
+
+        assert!(t.toggle_fold(1));
+        assert_eq!(render(&t), 1, "a fold re-renders only that block");
+    }
+
+    #[test]
+    fn cache_retains_only_the_two_most_recent_widths() {
+        let t = varied();
+        let pass = |width| {
+            t.render_with_block_starts_styled(width, ToolDisplayMode::Summary, TranscriptStyle::Cards);
+        };
+        for width in [80, 79, 78, 77, 76] {
+            pass(width);
+        }
+        assert_eq!(t.cached_widths(), vec![76, 77]);
+        let before = t.rendered_segments();
+        pass(77);
+        pass(76);
+        assert_eq!(t.rendered_segments(), before, "the two most recent widths are hits");
+        pass(80);
+        assert!(t.rendered_segments() > before, "an evicted width renders again");
+        assert_eq!(t.cached_widths(), vec![76, 80]);
     }
 }
