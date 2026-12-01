@@ -64,8 +64,8 @@ pub(in crate::app) enum Deferred {
 
 /// The answer to one reconciliation read, already bounded and classified.
 pub(in crate::app) enum SettleReply {
-    State(Result<StateSnapshot, ReadFailure>),
-    History(Result<GetHistoryResult, ReadFailure>),
+    State(Box<Result<StateSnapshot, ReadFailure>>),
+    History(Box<Result<GetHistoryResult, ReadFailure>>),
     PendingMessages(Result<PendingMessagesResult, ReadFailure>),
 }
 
@@ -120,10 +120,10 @@ impl App {
     fn complete_settle(&mut self, now: Instant, context: SettleContext, reply: SettleReply) {
         match (context, reply) {
             (SettleContext::State { received_before }, SettleReply::State(read)) => {
-                self.complete_resync(received_before, now, read)
+                self.complete_resync(received_before, now, *read)
             }
             (SettleContext::History { window }, SettleReply::History(read)) => {
-                self.complete_rehydrate(window, now, read)
+                self.complete_rehydrate(window, now, *read)
             }
             (SettleContext::PendingMessages, SettleReply::PendingMessages(read)) => {
                 self.complete_pending_messages(now, read)

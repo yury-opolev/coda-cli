@@ -584,7 +584,7 @@ impl App {
         let connection = self.connection.clone();
         let timeout = self.metadata_timeout;
         SettleOp::new(now, SettleContext::State { received_before }, async move {
-            SettleReply::State(bounded(timeout, api::get_state(&connection)).await)
+            SettleReply::State(Box::new(bounded(timeout, api::get_state(&connection)).await))
         })
     }
 
@@ -737,7 +737,8 @@ impl App {
         let timeout = self.metadata_timeout;
         let asked = window.clone();
         SettleOp::new(now, SettleContext::History { window }, async move {
-            SettleReply::History(bounded(timeout, api::get_history(&connection, &asked)).await)
+            let read = bounded(timeout, api::get_history(&connection, &asked)).await;
+            SettleReply::History(Box::new(read))
         })
     }
 
