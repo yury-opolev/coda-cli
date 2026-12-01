@@ -47,8 +47,8 @@ impl App {
         let width = regions.transcript.width as usize;
         let height = regions.transcript.height as usize;
 
+        let reanchor = std::mem::take(&mut self.reanchor_pending);
         if invalid || width != self.laid_out_width {
-            let was_following = self.viewport.is_following();
             let (rows, starts) = full_render
                 .filter(|_| width == full_width)
                 .unwrap_or_else(|| {
@@ -61,18 +61,9 @@ impl App {
             self.rows = rows;
             self.block_starts = starts;
             self.laid_out_width = width;
-
-            if was_following {
-                self.viewport.update(self.rows.len(), height);
-            } else {
-                let anchor_row = self.detached_anchor.and_then(|anchor| {
-                    self.block_starts
-                        .get(anchor.block_index)
-                        .map(|&start| start + anchor.row_within_block)
-                });
-                self.viewport
-                    .update_with_anchor(self.rows.len(), height, anchor_row.unwrap_or(0));
-            }
+            self.place_viewport(height);
+        } else if reanchor {
+            self.place_viewport(height);
         } else {
             self.viewport.update(self.rows.len(), height);
         }
@@ -89,5 +80,20 @@ impl App {
         self.composer_text_width = draw::composer_text_width(frame_width);
         self.header_id_rect = regions.header.and_then(|h| draw::header_id_rect(h, &self.state));
         self.scrollbar.area = regions.scrollbar;
+    }
+
+    /// Follows the tail, or keeps a detached reader on the row they anchored.
+    fn place_viewport(&mut self, height: usize) {
+        if self.viewport.is_following() {
+            self.viewport.update(self.rows.len(), height);
+        } else {
+            let anchor_row = self.detached_anchor.and_then(|anchor| {
+                self.block_starts
+                    .get(anchor.block_index)
+                    .map(|&start| start + anchor.row_within_block)
+            });
+            self.viewport
+                .update_with_anchor(self.rows.len(), height, anchor_row.unwrap_or(0));
+        }
     }
 }

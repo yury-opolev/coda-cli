@@ -86,3 +86,40 @@ async fn thinking_tick_still_updates_elapsed_row() {
     assert!(rows.iter().any(|row| row.contains("Thinking... 2s")), "the live clock froze: {rows:?}");
     assert!(!rows.iter().any(|row| row.contains("Thinking... 0s")), "a stale row survived: {rows:?}");
 }
+
+#[tokio::test]
+async fn a_status_only_event_keeps_a_detached_reader_on_their_anchor() {
+    let mut harness = harness();
+    for index in 0..40 {
+        harness.app.state.transcript.push(Block::Assistant {
+            text: format!("Paragraph {index} with enough words to stand on its own row."),
+            complete: true,
+        });
+    }
+    harness.app.layout_frame(AREA);
+    harness.app.viewport.scroll_up(20);
+    let anchor = crate::viewport::ViewportAnchor { block_index: 10, row_within_block: 0 };
+    harness.app.detached_anchor = Some(anchor);
+    let anchored = harness.app.block_starts[10];
+    assert_ne!(harness.app.viewport.offset(), anchored, "the fixture must start away from the anchor");
+
+    harness.app.apply(UiEvent::UsageTotals(UsageState::default()));
+    harness.app.layout_frame(AREA);
+
+    assert_eq!(harness.app.viewport.offset(), anchored, "a detached reader drifted off their anchor");
+}
+
+#[tokio::test]
+async fn ctrl_l_renders_every_segment_afresh() {
+    let mut harness = harness();
+    harness.app.layout_frame(AREA);
+    let rendered = harness.app.state.transcript.rendered_segments();
+
+    harness.app.request_repaint();
+    harness.app.layout_frame(AREA);
+
+    assert!(
+        harness.app.state.transcript.rendered_segments() >= rendered + 2,
+        "Ctrl+L replayed cached rows instead of rendering them again"
+    );
+}

@@ -676,6 +676,12 @@ fn render_assistant(text: &str, complete: bool, width: usize) -> Vec<RenderLine>
 }
 
 /// Formats a whole number of seconds as `Ns` under a minute, else `M:SS`.
+/// The whole seconds a live reasoning header shows; the tick compares the
+/// same value, so the row is re-rendered exactly when its text changes.
+pub(crate) fn live_thinking_seconds(elapsed_ms: i64) -> i64 {
+    elapsed_ms.max(0) / 1000
+}
+
 pub(crate) fn format_duration(seconds: i64) -> String {
     if seconds < 60 {
         format!("{seconds}s")
@@ -744,7 +750,7 @@ fn render_thinking(
             seconds => format!("Thought for {}{suffix}", format_duration(seconds)),
         }
     } else {
-        let seconds = elapsed_ms.max(0) / 1000;
+        let seconds = live_thinking_seconds(elapsed_ms);
         let duration = format_duration(seconds);
         match tokens {
             Some(tokens) => format!("Thinking... {duration} · {tokens} tok"),
@@ -1226,6 +1232,7 @@ impl Transcript {
 
     /// Mutable access to every block, all marked as changed. Prefer
     /// [`Self::block_mut`], which re-renders only the block it hands out.
+    #[cfg(test)]
     pub fn blocks_mut(&mut self) -> &mut [Block] {
         self.touch_all();
         &mut self.blocks
@@ -1403,7 +1410,7 @@ impl Transcript {
         let Some(Block::Thinking { elapsed_ms, complete: false, .. }) = self.blocks.get_mut(last) else {
             return None;
         };
-        let changed = *elapsed_ms / 1000 != elapsed / 1000;
+        let changed = live_thinking_seconds(*elapsed_ms) != live_thinking_seconds(elapsed);
         *elapsed_ms = elapsed;
         if changed {
             self.touch_block(last);
@@ -1627,6 +1634,7 @@ impl Transcript {
         mode: ToolDisplayMode,
         style: TranscriptStyle,
     ) -> (Vec<RenderLine>, Vec<usize>) {
+        debug_assert_eq!(self.revs.len(), self.blocks.len(), "revisions must stay parallel to blocks");
         let mut cache = self.cache.borrow_mut();
         cache.generation += 1;
         let generation = cache.generation;
@@ -1687,6 +1695,13 @@ impl Transcript {
         self.layout_pass(style, mode, |segment, rows| {
             rows.extend(self.render_segment(&segment, width, mode));
         })
+    }
+
+    /// Forgets every cached segment, so the next pass renders afresh.
+    ///
+    /// Ctrl+L promises a real repaint; this keeps it one even for the rows.
+    pub fn clear_render_cache(&self) {
+        self.cache.borrow_mut().entries.clear();
     }
 
     /// Segments rendered by cache misses so far.

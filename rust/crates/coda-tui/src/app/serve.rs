@@ -1531,6 +1531,7 @@ impl App {
             laid_out_width: 0,
             laid_out_revision: 0,
             laid_out_mode: Default::default(),
+            reanchor_pending: false,
             frame_width: 0,
             full_width_row_count: 0,
             dirty: true,

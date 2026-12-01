@@ -125,6 +125,10 @@ pub struct App {
     /// for: either changing lays the transcript out again.
     laid_out_revision: u64,
     laid_out_mode: coda_render::tool::ToolDisplayMode,
+    /// An event was applied since the last layout: a detached viewport is
+    /// re-pinned to its anchor even when the rows themselves are reused,
+    /// exactly as it was when every event relaid the transcript out.
+    reanchor_pending: bool,
     /// Full frame width and row count before reserving a scrollbar column.
     frame_width: usize,
     full_width_row_count: usize,
@@ -1035,6 +1039,7 @@ impl App {
         self.sync_timeline();
         self.state.apply(event);
         self.sync_timeline();
+        self.reanchor_pending = true;
 
         // Keep the prompt surface in lockstep with the reducer. The engine can
         // clear a prompt without it being answered — a turn ending or being
@@ -1202,6 +1207,7 @@ impl App {
     fn request_repaint(&mut self) {
         self.repaint_pending = true;
         self.laid_out_width = 0;
+        self.state.transcript.clear_render_cache();
         self.critical_dirty = true;
     }
 
