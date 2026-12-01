@@ -1014,7 +1014,7 @@ mod tests {
     }
 
     fn inline_link(start: usize, end: usize) -> InlineLink {
-        InlineLink { start, end, role: Role::Link, url: format!("u{start}-{end}") }
+        InlineLink { start, end, role: Role::Link, url: format!("u{start}-{end}").into(), bare: false }
     }
 
     #[test]
