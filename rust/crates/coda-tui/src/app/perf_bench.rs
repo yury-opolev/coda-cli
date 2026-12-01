@@ -1,6 +1,6 @@
 //! Opt-in timing of the transcript layout path and of the event loop's
-//! longest stalls (turn completion, `!` commands), for before/after
-//! comparisons.
+//! longest stalls (turn completion, `!` commands, engine reads), for
+//! before/after comparisons.
 //!
 //! Ignored by default; run in release:
 //! `cargo test --release -p coda-tui --lib perf_bench -- --ignored --nocapture`
@@ -281,4 +281,33 @@ async fn shell_escape_stall() {
     let blocked = start.elapsed();
 
     eprintln!("BENCH shell_escape_stall blocked_ms={}", blocked.as_millis());
+}
+
+/// The engine-read bound used by the settle stall benchmark.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long one loop step keeps the UI owner from reading input when the
+/// engine never answers `session/getHistory`: the reconciliation the loop
+/// runs at the end of every iteration, awaited in place.
+#[tokio::test]
+#[ignore = "benchmark; run in release with --ignored --nocapture"]
+async fn settle_stall() {
+    let mut harness = super::serve::tests::app_pump(AccessMode::TrustedLocal, |method, _| {
+        (method != "session/getHistory").then(|| Ok(json!({})))
+    });
+    let app = &mut harness.app;
+    app.metadata_timeout = SETTLE_TIMEOUT;
+    app.needs_resync = false;
+    app.needs_pending_messages = false;
+    app.needs_rehydrate = true;
+
+    let start = Instant::now();
+    app.settle_with_engine_at(Instant::now()).await;
+    let blocked = start.elapsed();
+
+    eprintln!(
+        "BENCH settle_stall blocked_ms={} timeout_ms={}",
+        blocked.as_millis(),
+        SETTLE_TIMEOUT.as_millis()
+    );
 }

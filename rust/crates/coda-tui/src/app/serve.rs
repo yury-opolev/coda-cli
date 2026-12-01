@@ -1693,7 +1693,7 @@ pub(in crate::app) mod tests {
 
     /// Builds an `App` over a fake engine that may answer, refuse, or stay
     /// silent (`None`) — a live connection with a peer that never replies.
-    fn app_pump(
+    pub(in crate::app) fn app_pump(
         access_mode: crate::local::AccessMode,
         answer: impl Fn(&str, &Value) -> Option<Result<Value, (i64, String)>> + Send + 'static,
     ) -> Harness {
