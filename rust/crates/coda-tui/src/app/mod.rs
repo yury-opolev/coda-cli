@@ -30,6 +30,8 @@ mod image;
 mod input;
 mod interrupt;
 mod layout;
+#[cfg(test)]
+mod layout_tests;
 mod link;
 mod mcp_auth;
 mod models;
@@ -119,6 +121,10 @@ pub struct App {
     block_starts: Vec<usize>,
     /// Width the cached rows were laid out for.
     laid_out_width: usize,
+    /// Transcript revision and display mode the cached rows were laid out
+    /// for: either changing lays the transcript out again.
+    laid_out_revision: u64,
+    laid_out_mode: coda_render::tool::ToolDisplayMode,
     /// Full frame width and row count before reserving a scrollbar column.
     frame_width: usize,
     full_width_row_count: usize,
@@ -517,8 +523,9 @@ impl App {
             // frame is half-processed.
             self.settle_with_engine().await;
             self.tick_spinner();
+            // A tick that moves the displayed second changes the transcript's
+            // revision, which is what lays it out again.
             if self.state.tick_thinking(std::time::Instant::now()) {
-                self.laid_out_width = 0;
                 self.dirty = true;
             }
             self.dirty |= self.state.hints.prune(std::time::Instant::now());
@@ -1028,7 +1035,6 @@ impl App {
         self.sync_timeline();
         self.state.apply(event);
         self.sync_timeline();
-        self.laid_out_width = 0;
 
         // Keep the prompt surface in lockstep with the reducer. The engine can
         // clear a prompt without it being answered — a turn ending or being

@@ -535,13 +535,19 @@ fn the_event_loop_drives_the_working_indicator() {
     let thinking_tick = run.split("if self.state.tick_thinking").nth(1)
         .expect("thinking clock must report when the displayed second changes");
     let update = thinking_tick.split('}').next().expect("thinking tick body");
-    assert!(update.contains("self.laid_out_width = 0"));
     assert!(update.contains("self.dirty = true"));
+    // The tick moves the transcript's revision, and that is what lays the
+    // transcript out again: no explicit invalidation is needed.
+    let layout = std::fs::read_to_string("src/app/layout.rs").expect("read app/layout.rs");
+    assert!(
+        without_comments(&layout).contains("self.state.transcript.revision() != self.laid_out_revision"),
+        "a transcript change (including a thinking tick) must lay the transcript out again"
+    );
 }
 
 /// A transcript change must pass through the reducer, or it will not be drawn.///
-/// `App::apply` is what invalidates the cached rows; `redraw` otherwise reuses
-/// them and only rebuilds on a width change. The fold was written as a direct
+/// The cached rows are rebuilt only when the transcript's revision, the
+/// display mode or the width changes. The fold was once written as a direct
 /// call on the transcript and so flipped the block internally while the screen
 /// stayed exactly as it was — a click did nothing at all on a finished turn,
 /// and appeared to work intermittently during one only because streaming

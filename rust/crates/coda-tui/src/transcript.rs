@@ -1695,6 +1695,12 @@ impl Transcript {
         self.rendered.get()
     }
 
+    /// Cached render passes run so far.
+    #[cfg(test)]
+    pub(crate) fn render_passes(&self) -> u64 {
+        self.cache.borrow().generation
+    }
+
     /// The widths the render cache holds rows for, ascending.
     #[cfg(test)]
     fn cached_widths(&self) -> Vec<usize> {
