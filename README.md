@@ -106,10 +106,12 @@ for limits, failure behavior, and compatibility with older logging flags.
     *work deadline* that kills the process tree after N seconds (no default).
   - **Commands are non-interactive.** stdin is closed and stdout/stderr are captured;
     on Windows the shell also runs without Coda's console (a hidden console of its own,
-    inherited by everything it starts), so no nested program can paint prompts over the
-    TUI or read your keystrokes. A command that waits for terminal input sees end-of-input
-    or fails with its own diagnostic; pipe the answer in or use the program's
-    non-interactive flags, or run it yourself in a separate terminal.
+    shared by the ordinary console programs it runs), so no nested program can paint
+    prompts over the TUI or read your keystrokes. A program that reads stdin for an answer
+    sees end-of-input; one that asks the console or terminal directly (a password prompt,
+    for example) may fail or wait until `timeoutSeconds` or `task_stop` ends it. Pipe the
+    answer in, use the program's non-interactive flags, or run it yourself in a separate
+    terminal. (On Unix the command still shares the terminal; only stdin is closed.)
   - **Messages you send while a tool runs do not interrupt it** — your message reaches the
     model at the next boundary: when the command finishes or yields at its budget (at most
     30 s). To stop waiting immediately, background it explicitly with `Ctrl+B`.

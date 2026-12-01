@@ -579,6 +579,8 @@ impl App {
         // exactly when stray output would be hiding something that matters.
         // No surface binds it, so nothing is taken away from them.
         if !self.surfaces.is_empty() && keymap::is_repaint(key) {
+            self.armed = None;
+            self.state.hints.clear_chord();
             self.request_repaint();
             return;
         }

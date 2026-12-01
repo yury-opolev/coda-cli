@@ -55,3 +55,18 @@ async fn ctrl_l_requests_a_full_clear_and_leaves_every_piece_of_state_alone() {
     harness.settle_wire().await;
     assert_eq!(harness.frames().len(), sent_before, "Ctrl+L sent something to the engine");
 }
+
+#[tokio::test]
+async fn ctrl_l_in_the_composer_requests_an_immediate_full_repaint() {
+    let mut harness = app_with(AccessMode::TrustedLocal, |_, _| json!({}));
+    harness.app.composer.set_text("draft");
+    harness.app.laid_out_width = 80;
+    harness.app.critical_dirty = false;
+
+    harness.app.apply_input(ctrl_l()).await;
+
+    assert!(harness.app.repaint_pending);
+    assert!(harness.app.critical_dirty, "the repaint is drawn at once, not throttled");
+    assert_eq!(harness.app.laid_out_width, 0, "the transcript is laid out again");
+    assert_eq!(harness.app.composer.text(), "draft");
+}

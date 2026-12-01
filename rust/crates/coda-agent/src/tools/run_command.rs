@@ -84,8 +84,8 @@ impl Tool for RunCommandTool {
                 "for known long jobs (builds, reviews, servers). Use task_stop to stop one. ",
                 "Non-interactive: stdin is closed and the command has no access to a ",
                 "terminal or console, so prompts (Read-Host, confirmations, passwords) ",
-                "cannot be answered - pipe the input in or use the program's ",
-                "non-interactive flags (e.g. -Force, --yes)."
+                "cannot be answered and may fail or wait until timeoutSeconds - pipe the ",
+                "input in or use the program's non-interactive flags (e.g. -Force, --yes)."
             )
         }
         #[cfg(not(windows))]
@@ -99,8 +99,8 @@ impl Tool for RunCommandTool {
                 "notified when it finishes - do not poll or sleep. Use waitSeconds: 0 ",
                 "for known long jobs (builds, reviews, servers). Use task_stop to stop one. ",
                 "Non-interactive: stdin is closed, so prompts (confirmations, passwords) ",
-                "cannot be answered - pipe the input in or use the program's ",
-                "non-interactive flags (e.g. --yes)."
+                "cannot be answered and may fail or wait until timeoutSeconds - pipe the ",
+                "input in or use the program's non-interactive flags (e.g. --yes)."
             )
         }
     }

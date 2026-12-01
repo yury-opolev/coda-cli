@@ -229,6 +229,13 @@ impl Drop for Pty {
         // SAFETY: handles owned by `self`, closed exactly once.
         unsafe {
             if WaitForSingleObject(self.process, 0) != 0 {
+                // The whole tree: an engine or shell the hosted process
+                // started would otherwise outlive a hard-killed parent.
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &self.pid.to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
                 TerminateProcess(self.process, 1);
                 WaitForSingleObject(self.process, 5_000);
             }

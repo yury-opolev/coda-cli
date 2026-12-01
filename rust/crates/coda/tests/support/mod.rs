@@ -63,16 +63,22 @@ pub fn serve_command(sandbox: &Sandbox, endpoint: &str) -> EngineCommand {
         .arg(endpoint)
         .working_dir(sandbox.cwd.path());
     command = command.env("CODA_HOME", sandbox.home.path());
-    for var in SENSITIVE_ENV_VARS {
-        command = command.env_remove(*var);
-    }
-    for (key, _) in std::env::vars_os() {
-        let name = key.to_string_lossy();
-        if name.starts_with("CODA_SERVE_") || name.starts_with("CODA_DIAG_") {
-            command = command.env_remove(key);
-        }
+    for var in scrubbed_env_vars() {
+        command = command.env_remove(var);
     }
     command
+}
+
+/// Every variable a hermetic engine child must not inherit: the sensitive
+/// ones, plus any `CODA_SERVE_*` / `CODA_DIAG_*` set in this environment.
+pub fn scrubbed_env_vars() -> Vec<String> {
+    SENSITIVE_ENV_VARS
+        .iter()
+        .map(|var| var.to_string())
+        .chain(std::env::vars_os().map(|(key, _)| key.to_string_lossy().into_owned()).filter(|name| {
+            name.starts_with("CODA_SERVE_") || name.starts_with("CODA_DIAG_")
+        }))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

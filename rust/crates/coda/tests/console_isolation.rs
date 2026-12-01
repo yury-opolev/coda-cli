@@ -235,13 +235,16 @@ fn hold_until_released(report: &Path) {
     }
 }
 
-fn wait_for_file(path: &Path, timeout: Duration) -> String {
+fn wait_for_file(pty: &Pty, path: &Path, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     loop {
         if let Ok(text) = std::fs::read_to_string(path) {
             if !text.is_empty() {
                 return text;
             }
+        }
+        if let Some(code) = pty.wait_exit(Duration::ZERO) {
+            panic!("the hosted child exited with {code:#x} before writing {}:\n{}", path.display(), pty.output());
         }
         assert!(Instant::now() < deadline, "{} was never written", path.display());
         std::thread::sleep(Duration::from_millis(100));
@@ -272,7 +275,7 @@ fn inline_and_managed_shell_commands_cannot_reach_the_hosting_console() {
         COLS,
         ROWS,
     );
-    let report = wait_for_file(&report_path, Duration::from_secs(180));
+    let report = wait_for_file(&pty, &report_path, Duration::from_secs(180));
     let screen = pty.screen();
     std::fs::write(report_path.with_extension("release"), "").unwrap();
     assert_eq!(pty.wait_exit(Duration::from_secs(30)), Some(0), "the hosted child failed:\n{}", pty.output());
@@ -394,7 +397,7 @@ async fn drive_serve() -> String {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    for var in support::SENSITIVE_ENV_VARS {
+    for var in support::scrubbed_env_vars() {
         command.env_remove(var);
     }
     let mut engine = command.spawn().expect("coda serve starts");
@@ -492,7 +495,7 @@ fn a_directly_launched_engine_keeps_shell_children_off_its_console() {
         COLS,
         ROWS,
     );
-    let report = wait_for_file(&report_path, Duration::from_secs(240));
+    let report = wait_for_file(&pty, &report_path, Duration::from_secs(240));
     let screen = pty.screen();
     std::fs::write(report_path.with_extension("release"), "").unwrap();
     assert_eq!(pty.wait_exit(Duration::from_secs(30)), Some(0), "the hosted child failed:\n{}", pty.output());
@@ -528,9 +531,10 @@ fn tui() -> Tui {
          --engine-arg=--endpoint --engine-arg={endpoint}",
         support::coda_exe().display()
     );
+    let removed = support::scrubbed_env_vars();
     let mut env: Vec<(&str, String)> = vec![("CODA_HOME", sandbox.home.path().display().to_string())];
-    for var in support::SENSITIVE_ENV_VARS {
-        env.push((var, String::new()));
+    for var in &removed {
+        env.push((var.as_str(), String::new()));
     }
     let pty = Pty::spawn(&command_line, &env, Some(sandbox.cwd.path()), COLS, ROWS);
     Tui { pty, _sandbox: sandbox, _runtime: runtime }
