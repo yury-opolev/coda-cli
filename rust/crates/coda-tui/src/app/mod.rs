@@ -489,8 +489,9 @@ impl App {
                 // A `/mcp login|logout` finished.
                 Some(reply) = mcp_auth_replies.recv(), if engine_input => self.on_mcp_auth_reply(reply),
 
-                // A `!` command finished.
-                Some(reply) = shell_replies.recv(), if engine_input => self.on_shell_reply(reply),
+                // A `!` command finished. Not engine-ordered, so never held
+                // behind a read: the slot frees as soon as the command ends.
+                Some(reply) = shell_replies.recv() => self.on_shell_reply(reply),
 
                 // The reconciliation read in flight has its answer (or its bound).
                 Some(reply) = OptionFuture::from(self.settle_op.as_mut().map(|op| op.future.as_mut())) => {

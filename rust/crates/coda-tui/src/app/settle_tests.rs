@@ -559,3 +559,18 @@ async fn only_harmless_repeats_are_held_once() {
     app.surface_action(delete).await;
     assert_eq!(app.deferred.len(), 5, "a repeated delete is held once");
 }
+
+#[tokio::test]
+async fn a_bang_command_runs_during_an_in_flight_read() {
+    let mut harness = silent_on("session/getHistory");
+    let app = &mut harness.app;
+    app.metadata_timeout = Duration::from_secs(5);
+    only(app, "history");
+    app.start_settle(Instant::now()).await;
+
+    app.composer.set_text("!echo hi");
+    promptly("a ! command", app.apply_input(key(KeyCode::Enter))).await;
+    assert!(app.deferred.is_empty(), "a ! command never touches the engine");
+    assert!(app.shell_jobs.is_running());
+    app.shell_jobs.abort();
+}

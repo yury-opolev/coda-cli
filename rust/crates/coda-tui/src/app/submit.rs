@@ -20,7 +20,10 @@ impl App {
             return;
         }
         let pastes = std::mem::take(&mut self.pastes_since_submit);
-        if self.must_hold() {
+        // A `!` command never touches the engine and no longer blocks this
+        // task, so it runs now even while engine-bound actions are held.
+        // Slash commands are all held: most of them talk to the engine.
+        if self.must_hold() && shell::parse(&text).is_none() {
             self.defer_submission(text, pastes);
             return;
         }
