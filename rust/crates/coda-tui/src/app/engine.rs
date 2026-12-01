@@ -451,7 +451,7 @@ impl App {
     pub(in crate::app) fn set_engine_connected(&mut self, connected: bool) {
         // Whatever was being read belongs to the connection this replaces or
         // closes; its answer must never land on what comes next.
-        self.abandon_settle();
+        self.abandon_settle(!connected);
         self.engine_connected = connected;
         self.apply(if connected {
             UiEvent::EngineAdopted
@@ -477,7 +477,7 @@ impl App {
         }
         self.continue_finish(inbound);
         let Some((engine, next_inbound)) = self.restarted.take() else { return };
-        self.abandon_settle();
+        self.abandon_settle(false);
         *inbound = next_inbound;
         if let Some(previous) = self.owned_engine.replace(engine) {
             let _ = previous.shutdown(super::SHUTDOWN_GRACE).await;

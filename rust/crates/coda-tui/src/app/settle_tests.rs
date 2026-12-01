@@ -574,3 +574,25 @@ async fn a_bang_command_runs_during_an_in_flight_read() {
     assert!(app.shell_jobs.is_running());
     app.shell_jobs.abort();
 }
+
+#[tokio::test]
+async fn a_deliberate_disconnect_mid_snapshot_reports_no_lost_events() {
+    let mut harness = silent_on("session/getState");
+    let app = &mut harness.app;
+    only(app, "state");
+    app.start_settle(Instant::now()).await;
+    for seq in [1, 3] {
+        app.on_inbound(coda_client::Inbound::Notification {
+            method: "event/assistantText".into(),
+            params: Some(json!({ "delta": "x", "seq": seq, "engineInstanceId": "e1" })),
+        });
+    }
+    assert!(app.view.is_resyncing());
+
+    app.set_engine_connected(false);
+    let warnings = warnings(app);
+    assert!(
+        !warnings.iter().any(|w| w.contains("never arrived")),
+        "a disconnect the user asked for was reported as lost events: {warnings:?}"
+    );
+}

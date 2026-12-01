@@ -228,7 +228,12 @@ impl App {
     /// Drops the read in flight without applying it: its answer belongs to a
     /// connection that is gone or about to be. The need it was serving is
     /// owed again, to whatever engine comes next.
-    pub(in crate::app) fn abandon_settle(&mut self) {
+    ///
+    /// `closing` is a connection being closed on purpose (a logout, a
+    /// disconnect): a hole in what the snapshot was holding is then no news
+    /// to the user — nothing more was coming from that engine — so it is
+    /// not reported as lost events; the reads are simply owed again.
+    pub(in crate::app) fn abandon_settle(&mut self, closing: bool) {
         let Some(op) = self.settle_op.take() else { return };
         match op.context {
             SettleContext::State { .. } => {
@@ -240,10 +245,15 @@ impl App {
                     for frame in replay.frames {
                         self.dispatch_frame(frame);
                     }
-                    if let Some((from, to)) = replay.gap {
-                        self.on_events_lost(&format!(
+                    match replay.gap {
+                        Some(_) if closing => {
+                            self.needs_rehydrate = true;
+                            self.needs_pending_messages = true;
+                        }
+                        Some((from, to)) => self.on_events_lost(&format!(
                             "The engine's events {from}-{to} never arrived"
-                        ));
+                        )),
+                        None => {}
                     }
                 }
             }
