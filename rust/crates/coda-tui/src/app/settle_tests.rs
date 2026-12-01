@@ -457,3 +457,82 @@ async fn a_message_sent_while_a_turn_finishes_starts_a_new_turn() {
     assert_eq!(sent[0]["params"]["text"], "next");
     assert!(position(&methods(&harness), "session/steer").is_none());
 }
+
+fn ctrl(c: char) -> InputAction {
+    InputAction::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+
+#[tokio::test]
+async fn an_interrupt_after_a_held_submission_runs_after_it() {
+    let mut harness = silent_on("session/getHistory");
+    harness.app.metadata_timeout = Duration::from_millis(300);
+    harness.app.apply(crate::state::UiEvent::Submitted { text: "go".into() });
+    only(&mut harness.app, "history");
+    harness.app.start_settle(Instant::now()).await;
+
+    harness.app.composer.set_text("more");
+    harness.app.apply_input(key(KeyCode::Enter)).await;
+    harness.app.apply_input(key(KeyCode::Esc)).await;
+    harness.app.apply_input(key(KeyCode::Esc)).await;
+    harness.settle_wire().await;
+    assert!(
+        position(&methods(&harness), "session/interrupt").is_none(),
+        "the interrupt overtook the held submission: {:?}",
+        methods(&harness)
+    );
+
+    settle_fully(&mut harness.app).await;
+    harness.settle_wire().await;
+    let calls = methods(&harness);
+    let steer = position(&calls, "session/steer").expect("the held message was steered");
+    let interrupt = position(&calls, "session/interrupt").expect("the interrupt was sent");
+    assert!(steer < interrupt, "{calls:?}");
+}
+
+#[tokio::test]
+async fn quitting_gives_held_messages_back_before_it_exits() {
+    let mut harness = silent_on("session/getHistory");
+    let app = &mut harness.app;
+    app.metadata_timeout = Duration::from_secs(5);
+    only(app, "history");
+    app.start_settle(Instant::now()).await;
+    app.composer.set_text("keep me");
+    app.apply_input(key(KeyCode::Enter)).await;
+    app.composer.set_text("draft");
+
+    app.apply_input(ctrl('c')).await;
+    app.apply_input(ctrl('c')).await;
+    assert!(!app.state.should_quit, "a held message was dropped by the quit");
+    assert_eq!(app.composer.text(), "keep me\ndraft");
+    assert!(app.deferred.is_empty());
+    let warnings = warnings(app);
+    assert!(
+        warnings.iter().any(|w| w.contains("1 message(s) were still waiting for the engine")),
+        "{warnings:?}"
+    );
+
+    app.apply_input(ctrl('c')).await;
+    app.apply_input(ctrl('c')).await;
+    assert!(app.state.should_quit, "the second quit exits");
+}
+
+#[tokio::test]
+async fn an_interrupt_while_a_turn_finishes_never_reaches_the_engine() {
+    let mut harness = silent_on("never");
+    harness.app.metadata_timeout = Duration::from_millis(300);
+    let mut inbound = finishing(&mut harness.app);
+
+    harness.app.apply_input(key(KeyCode::Esc)).await;
+    harness.app.apply_input(key(KeyCode::Esc)).await;
+    while harness.app.pending_finish.is_some() {
+        harness.app.continue_finish(&mut inbound);
+    }
+    settle_fully(&mut harness.app).await;
+    harness.settle_wire().await;
+    assert!(
+        position(&methods(&harness), "session/interrupt").is_none(),
+        "an interrupt went to a turn that had already ended: {:?}",
+        methods(&harness)
+    );
+    assert!(!harness.app.state.interrupting);
+}

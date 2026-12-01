@@ -773,7 +773,7 @@ impl App {
 
             Action::Interrupt => {
                 self.armed = None;
-                self.interrupt();
+                self.request_interrupt();
             }
             Action::BackgroundNow => self.request_background_now().await,
             Action::Arm(chord) => {
@@ -792,7 +792,7 @@ impl App {
                 );
                 self.dirty = true;
             }
-            Action::Quit => self.state.should_quit = true,
+            Action::Quit => self.request_quit(),
             Action::Repaint => self.request_repaint(),
             Action::Cancel => {
                 if self.composer.completion().is_active() {

@@ -56,6 +56,9 @@ pub(in crate::app) enum Deferred {
     Answer { key: Option<String>, allowed: bool, answer: Option<String> },
     /// Ctrl+B: send the running foreground work to the background.
     BackgroundNow,
+    /// Esc Esc / Ctrl+C Ctrl+C on a running turn, pressed after something
+    /// else was held: it stops what runs before it, not what came earlier.
+    Interrupt,
 }
 
 /// The answer to one reconciliation read, already bounded and classified.
@@ -310,6 +313,56 @@ impl App {
         }
     }
 
+    /// The user's stop control. Sent at once — a read in flight does not
+    /// delay it — unless something is held before it or a finished turn's
+    /// backlog is still being applied; then it is held too and runs in order,
+    /// so a message sent before it is not overtaken and then run anyway.
+    pub(in crate::app) fn request_interrupt(&mut self) {
+        if self.deferred.is_empty() && self.pending_finish.is_none() {
+            self.interrupt();
+        } else if self.deferred.contains(&Deferred::Interrupt) {
+            self.hint(WAITING);
+        } else {
+            // Never refused for want of room: the stop control must not be
+            // the action a full queue turns away.
+            self.hold(Deferred::Interrupt);
+        }
+    }
+
+    /// The final quit. Messages still held for the engine are not dropped
+    /// silently: they go back into the input, this quit is refused, and the
+    /// next one exits.
+    pub(in crate::app) fn request_quit(&mut self) {
+        let mut held = Vec::new();
+        let mut pastes = 0;
+        self.deferred.retain(|action| match action {
+            Deferred::Submit { text, pastes: count } => {
+                held.push(text.clone());
+                pastes += count;
+                false
+            }
+            _ => true,
+        });
+        if held.is_empty() {
+            self.state.should_quit = true;
+            return;
+        }
+        let count = held.len();
+        let newer = self.composer.text().to_owned();
+        if !newer.is_empty() {
+            held.push(newer);
+        }
+        self.composer.set_text(held.join("\n"));
+        self.pastes_since_submit += pastes;
+        self.notice(
+            format!(
+                "{count} message(s) were still waiting for the engine and were not sent; they are \
+                 back in the input. Press Ctrl+C twice again to quit."
+            ),
+            NoticeLevel::Warning,
+        );
+    }
+
     fn hold(&mut self, action: Deferred) {
         self.deferred.push_back(action);
         self.hint(WAITING);
@@ -352,6 +405,10 @@ impl App {
                     self.answer_if_still_open(key, allowed, answer).await
                 }
                 Deferred::BackgroundNow => self.background_now().await,
+                // A turn that ended meanwhile has nothing left to stop, and an
+                // interrupt sent now could only land on the next one.
+                Deferred::Interrupt if self.state.is_busy() => self.interrupt(),
+                Deferred::Interrupt => {}
             }
         }
     }
