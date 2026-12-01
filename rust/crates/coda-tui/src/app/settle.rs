@@ -289,7 +289,7 @@ impl App {
             }
             action => Deferred::Surface(action),
         };
-        if self.deferred.contains(&action) {
+        if repeat_is_harmless(&action) && self.deferred.contains(&action) {
             self.hint(WAITING);
             return;
         }
@@ -431,6 +431,25 @@ impl App {
             "That decision was taken down before your answer could be sent, so nothing was sent.",
             NoticeLevel::Warning,
         );
+    }
+}
+
+/// Whether pressing the same action twice while it waits means the same as
+/// pressing it once — a reload, a delete, a save — so it is held once.
+/// Anything else (an effort step, a toggle) is held for every press: two
+/// presses are two steps, and a double toggle is not one toggle.
+fn repeat_is_harmless(action: &Deferred) -> bool {
+    match action {
+        Deferred::BackgroundNow | Deferred::Interrupt => true,
+        Deferred::Surface(action) => matches!(
+            action,
+            SurfaceAction::SaveSettings
+                | SurfaceAction::SaveMcpServer
+                | SurfaceAction::DeleteMcpServer(_)
+                | SurfaceAction::DeleteSchedule(_)
+                | SurfaceAction::Browser { intent: crate::overlay::Intent::Reload, .. }
+        ),
+        Deferred::Submit { .. } | Deferred::Answer { .. } => false,
     }
 }
 

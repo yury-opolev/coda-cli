@@ -536,3 +536,26 @@ async fn an_interrupt_while_a_turn_finishes_never_reaches_the_engine() {
     );
     assert!(!harness.app.state.interrupting);
 }
+
+#[tokio::test]
+async fn only_harmless_repeats_are_held_once() {
+    use crate::surface::SurfaceAction;
+    let mut harness = silent_on("session/getHistory");
+    let app = &mut harness.app;
+    app.metadata_timeout = Duration::from_secs(5);
+    only(app, "history");
+    app.start_settle(Instant::now()).await;
+
+    let up = SurfaceAction::AdjustModelEffort { model: "m".into(), direction: 1 };
+    app.surface_action(up.clone()).await;
+    app.surface_action(up).await;
+    assert_eq!(app.deferred.len(), 2, "each effort step counts");
+    let toggle = SurfaceAction::TogglePlugin("p".into());
+    app.surface_action(toggle.clone()).await;
+    app.surface_action(toggle).await;
+    assert_eq!(app.deferred.len(), 4, "a double toggle is not one toggle");
+    let delete = SurfaceAction::DeleteSchedule("nightly".into());
+    app.surface_action(delete.clone()).await;
+    app.surface_action(delete).await;
+    assert_eq!(app.deferred.len(), 5, "a repeated delete is held once");
+}
