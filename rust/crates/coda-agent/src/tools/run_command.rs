@@ -81,7 +81,11 @@ impl Tool for RunCommandTool {
                 "waitSeconds (default 20, max 30; 0 = return immediately), you get ",
                 "its task id and output so far while it keeps running, and you are ",
                 "notified when it finishes - do not poll or sleep. Use waitSeconds: 0 ",
-                "for known long jobs (builds, reviews, servers). Use task_stop to stop one."
+                "for known long jobs (builds, reviews, servers). Use task_stop to stop one. ",
+                "Non-interactive: stdin is closed and the command has no access to a ",
+                "terminal or console, so prompts (Read-Host, confirmations, passwords) ",
+                "cannot be answered and may fail or wait until timeoutSeconds - pipe the ",
+                "input in or use the program's non-interactive flags (e.g. -Force, --yes)."
             )
         }
         #[cfg(not(windows))]
@@ -93,7 +97,10 @@ impl Tool for RunCommandTool {
                 "waitSeconds (default 20, max 30; 0 = return immediately), you get ",
                 "its task id and output so far while it keeps running, and you are ",
                 "notified when it finishes - do not poll or sleep. Use waitSeconds: 0 ",
-                "for known long jobs (builds, reviews, servers). Use task_stop to stop one."
+                "for known long jobs (builds, reviews, servers). Use task_stop to stop one. ",
+                "Non-interactive: stdin is closed, so prompts (confirmations, passwords) ",
+                "cannot be answered and may fail or wait until timeoutSeconds - pipe the ",
+                "input in or use the program's non-interactive flags (e.g. --yes)."
             )
         }
     }
@@ -275,6 +282,18 @@ fn shell_command(command: &str, working_dir: &str) -> tokio::process::Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true); // ensures the child is killed if its owner is dropped
+
+    // On Windows the shell must not share Coda's console. Redirecting the
+    // standard streams is not enough: a nested program can still write to the
+    // console directly (a PowerShell host's `Read-Host` prompt, `echo > CON`,
+    // anything opening `CONOUT$`), painting over the TUI behind the
+    // renderer's back, or read keystrokes meant for it. CREATE_NO_WINDOW
+    // gives the shell its own hidden console instead, which every nested
+    // console program then inherits. It is deliberately not
+    // DETACHED_PROCESS: a shell without any console would make each console
+    // program it starts allocate a new, visible one.
+    #[cfg(windows)]
+    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
 
     // On Unix, place the child in its own process group so that kill_tree can
     // signal every grandchild with a single kill(-pgid, SIGKILL).

@@ -1534,6 +1534,7 @@ impl App {
             dirty: true,
             critical_dirty: false,
             frame_deadline: None,
+            repaint_pending: false,
             last_frame_at: None,
             spinner_at: None,
             connected_provider: None,

@@ -262,6 +262,15 @@ impl TerminalGuard {
         &mut self.terminal
     }
 
+    /// Clears the physical screen and discards ratatui's record of what is
+    /// on it, so the next draw rewrites every cell rather than only the cells
+    /// ratatui believes changed. This is what repairs debris another program
+    /// wrote to the console behind the renderer's back; terminal modes are
+    /// not touched.
+    pub fn invalidate(&mut self) -> io::Result<()> {
+        self.terminal.clear()
+    }
+
     /// Temporarily leaves the alternate screen so an external program (an
     /// editor, a pager) can own the terminal, restoring it afterwards.
     pub fn suspended<T>(&mut self, body: impl FnOnce() -> io::Result<T>) -> io::Result<T> {

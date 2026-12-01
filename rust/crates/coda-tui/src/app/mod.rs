@@ -38,6 +38,8 @@ mod image_steering_tests;
 #[cfg(test)]
 mod paste_tests;
 #[cfg(test)]
+mod repaint_tests;
+#[cfg(test)]
 mod timeline_tests;
 mod queue;
 mod serve;
@@ -122,6 +124,10 @@ pub struct App {
     critical_dirty: bool,
     /// When `Some`, a non-critical frame is deferred until this instant.
     frame_deadline: Option<tokio::time::Instant>,
+    /// Ctrl+L asked for a real repaint: the next frame first clears the
+    /// terminal and forgets what ratatui believes is on it, so every cell is
+    /// rewritten — including cells something else wrote behind its back.
+    repaint_pending: bool,
     /// When the most recent frame was drawn (wall-clock monotonic).
     last_frame_at: Option<std::time::Instant>,
     /// When the working indicator last advanced a frame.
@@ -569,6 +575,16 @@ impl App {
     // -- Terminal input -----------------------------------------------------
 
     async fn on_key(&mut self, key: KeyEvent) {
+        // Ctrl+L repairs the screen whatever has focus: an open surface is
+        // exactly when stray output would be hiding something that matters.
+        // No surface binds it, so nothing is taken away from them.
+        if !self.surfaces.is_empty() && keymap::is_repaint(key) {
+            self.armed = None;
+            self.state.hints.clear_chord();
+            self.request_repaint();
+            return;
+        }
+
         // Open surfaces own the keyboard, topmost first. A key the top surface
         // declines falls through to the global keymap below, so opening a
         // surface never disables Ctrl+C. An engine prompt is a surface too,
@@ -747,10 +763,7 @@ impl App {
                 self.dirty = true;
             }
             Action::Quit => self.state.should_quit = true,
-            Action::Repaint => {
-                // Force a relayout without touching the transcript.
-                self.laid_out_width = 0;
-            }
+            Action::Repaint => self.request_repaint(),
             Action::Cancel => {
                 if self.composer.completion().is_active() {
                     self.composer.clear_completions();
@@ -1171,7 +1184,20 @@ impl App {
         }
     }
 
+    /// Ctrl+L: relay out and, before the next frame (drawn at once), clear
+    /// the terminal so every cell is rewritten. Nothing else changes — not
+    /// the draft, attachments, transcript, scroll position, surfaces or work.
+    fn request_repaint(&mut self) {
+        self.repaint_pending = true;
+        self.laid_out_width = 0;
+        self.critical_dirty = true;
+    }
+
     fn redraw(&mut self, guard: &mut TerminalGuard) -> Result<()> {
+        if self.repaint_pending {
+            guard.invalidate()?;
+            self.repaint_pending = false;
+        }
         let size = guard.terminal().size()?;
         let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
         let regions = self.layout_frame(area);

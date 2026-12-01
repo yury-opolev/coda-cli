@@ -47,9 +47,10 @@ time.workspace = true
 uuid.workspace = true
 
 # Console input on Windows: Coda reads console records itself so it can see
-# bracketed-paste framing (see src/input/windows.rs).
+# bracketed-paste framing (see src/input/windows.rs). Threading: the `!` shell
+# escape starts its shell without Coda's console (src/app/shell.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_Security"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_Threading"] }
 
 [dev-dependencies]
 insta.workspace = true

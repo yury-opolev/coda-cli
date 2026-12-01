@@ -211,7 +211,7 @@ The model can call these built-in tools (subject to the permission mode). MCP se
 |---|---|---|
 | `read_file`, `list_dir`, `glob`, `grep` | yes (auto-run) | inspect files/tree, find by glob, search content |
 | `edit_file`, `write_file` | no (gated) | modify / create files (sandboxed to the working dir) |
-| `run_command` | no (gated) | run a shell command as a task: returns its result if it finishes within `waitSeconds` (default 20, clamped 0–30), otherwise a task handle while it keeps running; the completion is pushed to the agent that started it (main or subagent). `timeoutSeconds` is an optional work deadline (kills the process tree). At most 32 commands run at once; another is refused with an explanatory error |
+| `run_command` | no (gated) | run a shell command as a task: returns its result if it finishes within `waitSeconds` (default 20, clamped 0–30), otherwise a task handle while it keeps running; the completion is pushed to the agent that started it (main or subagent). `timeoutSeconds` is an optional work deadline (kills the process tree). At most 32 commands run at once; another is refused with an explanatory error. Non-interactive: stdin is closed, output is captured, and on Windows the shell runs without the caller's console |
 | `web_fetch`, `web_search` | yes | fetch a URL as text; DuckDuckGo search |
 | `todo_write` | yes | maintain a live session checklist |
 | `ask_user_question`, `exit_plan_mode` | — | ask the host a question; submit a plan for approval |
