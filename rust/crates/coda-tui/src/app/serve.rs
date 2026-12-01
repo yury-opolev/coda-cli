@@ -15,6 +15,7 @@ use coda_proto::Event;
 use coda_render::Theme;
 use tokio::sync::mpsc;
 
+use super::settle::{SettleContext, SettleOp, SettleReply};
 use super::App;
 use crate::api::{self, requests::Delivery, view::Frame, Reception, StateFrame};
 use crate::composer::Composer;
@@ -112,7 +113,8 @@ impl std::fmt::Display for ReadFailure {
 
 /// Bounded, backed-off retry of one engine read.
 ///
-/// `settle_with_engine` runs once per loop iteration, so an unconditional
+/// The loop settles with the engine once per iteration (see `app/settle.rs`),
+/// so an unconditional
 /// retry turns a single broken RPC into a request per inbound frame and per
 /// keystroke — the engine is hammered exactly when it is least able to answer,
 /// and the terminal's own input loop is the thing paying for it. The schedule
@@ -176,24 +178,39 @@ fn quiet_from_now_on(failures: u32) -> &'static str {
     }
 }
 
+/// Awaits one engine read within `timeout`, classifying what went wrong.
+///
+/// A free function so a read can be bounded without borrowing the `App`:
+/// the loop's reconciliation reads are `'static` futures it keeps in flight
+/// while it goes on serving the keyboard, and [`App::bounded`] maps its
+/// in-place reads through exactly this, so the two cannot drift apart.
+pub(crate) async fn bounded<T>(
+    timeout: std::time::Duration,
+    read: impl std::future::Future<Output = Result<T, coda_client::ClientError>>,
+) -> Result<T, ReadFailure> {
+    match tokio::time::timeout(timeout, read).await {
+        Err(_) => Err(ReadFailure::Silent(timeout)),
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(coda_client::ClientError::Rpc(error))) => Err(ReadFailure::Refused(error)),
+        Ok(Err(other)) => Err(ReadFailure::Transport(other)),
+    }
+}
+
 impl App {
     /// Awaits one engine read within the UI's bound.
     ///
-    /// Every read the event loop awaits goes through here. Without a bound a
-    /// peer that is connected but silent stops the loop outright: no
-    /// keystroke is read, no frame is drawn and the session cannot even be
-    /// quit — and none of the existing retry machinery ever engages, because
-    /// nothing ever returns to engage it.
+    /// Without a bound a peer that is connected but silent never answers, and
+    /// whatever awaits it waits for ever; none of the existing retry
+    /// machinery ever engages, because nothing ever returns to engage it.
+    /// Reads awaited in place (commands, answers) still hold their caller for
+    /// up to [`Self::metadata_timeout`]; the loop's own reconciliation reads
+    /// are not awaited in place at all — they are tracked in flight by
+    /// `app/settle.rs` and bounded by the same [`bounded`].
     pub(crate) async fn bounded<T>(
         &self,
         read: impl std::future::Future<Output = Result<T, coda_client::ClientError>>,
     ) -> Result<T, ReadFailure> {
-        match tokio::time::timeout(self.metadata_timeout, read).await {
-            Err(_) => Err(ReadFailure::Silent(self.metadata_timeout)),
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(coda_client::ClientError::Rpc(error))) => Err(ReadFailure::Refused(error)),
-            Ok(Err(other)) => Err(ReadFailure::Transport(other)),
-        }
+        bounded(self.metadata_timeout, read).await
     }
 
     /// Routes one inbound notification through the event fence.
@@ -246,7 +263,7 @@ impl App {
 
     /// Events were genuinely missed: re-read the engine's state *and* rebuild
     /// the conversation, and tell the user that is what happened.
-    fn on_events_lost(&mut self, what: &str) {
+    pub(in crate::app) fn on_events_lost(&mut self, what: &str) {
         self.notice(
             format!("{what}; re-reading the engine's state and conversation."),
             NoticeLevel::Warning,
@@ -518,12 +535,19 @@ impl App {
     /// `now` is the instant the retry schedule is measured against, supplied
     /// by the caller so a test can drive the backoff deterministically rather
     /// than sleeping through it.
+    #[cfg(test)]
     pub(in crate::app) async fn resync_at(&mut self, now: std::time::Instant) {
+        let op = self.issue_resync(now);
+        self.run_settle(op).await;
+    }
+
+    /// The first half of [`resync_at`](Self::resync_at).
+    pub(in crate::app) fn issue_resync(&mut self, now: std::time::Instant) -> SettleOp {
         // Taken immediately before the read is enqueued, and carried with
         // *that* read rather than re-read when the answer lands: see
         // `resync_paired_at`.
         let received_before = self.pending.raw_watermark();
-        self.resync_paired_at(received_before, now).await;
+        self.issue_resync_paired(received_before, now)
     }
 
     /// [`resync_at`](Self::resync_at) with the read's watermark supplied by
@@ -537,14 +561,43 @@ impl App {
     /// raised after it was built — the exact failure the watermark exists to
     /// prevent. A caller (and a test) that supplies it explicitly can prove
     /// the pairing rather than assume it.
+    #[cfg(test)]
     pub(in crate::app) async fn resync_paired_at(
         &mut self,
         received_before: u64,
         now: std::time::Instant,
     ) {
+        let op = self.issue_resync_paired(received_before, now);
+        self.run_settle(op).await;
+    }
+
+    /// The first half of [`resync_paired_at`](Self::resync_paired_at): closes
+    /// the gate and puts the read on the wire. Nothing here waits on the
+    /// engine; the answer goes to [`Self::complete_resync`].
+    pub(in crate::app) fn issue_resync_paired(
+        &mut self,
+        received_before: u64,
+        now: std::time::Instant,
+    ) -> SettleOp {
         self.needs_resync = false;
         self.view.begin_resync();
-        let snapshot = match self.bounded(api::get_state(&self.connection)).await {
+        let connection = self.connection.clone();
+        let timeout = self.metadata_timeout;
+        SettleOp::new(now, SettleContext::State { received_before }, async move {
+            SettleReply::State(bounded(timeout, api::get_state(&connection)).await)
+        })
+    }
+
+    /// The second half of [`resync_paired_at`](Self::resync_paired_at): what
+    /// the engine's answer — or its failure — does to this client. `now` is
+    /// the instant the read was issued at.
+    pub(in crate::app) fn complete_resync(
+        &mut self,
+        received_before: u64,
+        now: std::time::Instant,
+        read: Result<coda_proto::state::StateSnapshot, ReadFailure>,
+    ) {
+        let snapshot = match read {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 // Release the gate before anything else. While it is held
@@ -668,10 +721,35 @@ impl App {
     ///
     /// `now` is the instant the retry schedule is measured against, supplied
     /// by the caller so a test can drive the backoff deterministically.
+    #[cfg(test)]
     pub(in crate::app) async fn rehydrate_at(&mut self, now: std::time::Instant) {
+        let op = self.issue_rehydrate(now);
+        self.run_settle(op).await;
+    }
+
+    /// The first half of [`rehydrate_at`](Self::rehydrate_at): fixes the
+    /// window and puts the read on the wire. The answer goes to
+    /// [`Self::complete_rehydrate`] together with the window it was asked for.
+    pub(in crate::app) fn issue_rehydrate(&mut self, now: std::time::Instant) -> SettleOp {
         self.needs_rehydrate = false;
         let window = self.history_window();
-        let history = match self.bounded(api::get_history(&self.connection, &window)).await {
+        let connection = self.connection.clone();
+        let timeout = self.metadata_timeout;
+        let asked = window.clone();
+        SettleOp::new(now, SettleContext::History { window }, async move {
+            SettleReply::History(bounded(timeout, api::get_history(&connection, &asked)).await)
+        })
+    }
+
+    /// The second half of [`rehydrate_at`](Self::rehydrate_at). `now` is the
+    /// instant the read was issued at.
+    pub(in crate::app) fn complete_rehydrate(
+        &mut self,
+        window: api::HistoryWindow,
+        now: std::time::Instant,
+        read: Result<coda_proto::history::GetHistoryResult, ReadFailure>,
+    ) {
+        let history = match read {
             Ok(history) => history,
             Err(error) => {
                 // The need survives the failure. Dropping it left the
@@ -855,7 +933,17 @@ impl App {
         }
     }
 
-    /// Runs whatever the fence has asked for. Called once per loop iteration.
+    /// Runs whatever the fence has asked for, awaiting each read in place.
+    ///
+    /// The event loop does **not** call this: a read awaited here holds the
+    /// caller for up to [`Self::metadata_timeout`] per read, which is exactly
+    /// the stall the loop must not have. The loop issues the same reads one
+    /// at a time as tracked in-flight operations instead
+    /// ([`Self::settle_step`] in `app/settle.rs`). This in-place form drives
+    /// exactly the same issue and completion halves, in the same order and
+    /// under the same gates, one after another — which is what lets a test
+    /// settle the client deterministically without running the loop.
+    #[cfg(test)]
     pub(in crate::app) async fn settle_with_engine(&mut self) {
         self.settle_with_engine_at(std::time::Instant::now()).await
     }
@@ -863,8 +951,8 @@ impl App {
     /// [`Self::settle_with_engine`] against a caller-supplied instant.
     ///
     /// Each read is gated by its own retry schedule, so a broken engine costs
-    /// a bounded number of requests rather than one per loop iteration — and
-    /// the loop keeps servicing the keyboard while the engine is unwell.
+    /// a bounded number of requests rather than one per loop iteration.
+    #[cfg(test)]
     pub(in crate::app) async fn settle_with_engine_at(&mut self, now: std::time::Instant) {
         // A deliberate disconnection is not an outage to recover from: the
         // engine is gone because the user asked for it to be, and retrying a
@@ -873,15 +961,38 @@ impl App {
         if !self.engine_connected {
             return;
         }
-        if (self.needs_resync || self.view.needs_snapshot()) && self.resync_recovery.ready(now) {
+        if self.resync_owed(now) {
             self.resync_at(now).await;
         }
-        if self.needs_rehydrate && self.rehydrate_recovery.ready(now) {
+        if self.rehydrate_owed(now) {
             self.rehydrate_at(now).await;
         }
-        if self.needs_pending_messages && self.pending_messages_recovery.ready(now) {
+        if self.pending_messages_owed(now) {
             self.pending_messages_at(now).await;
         }
+        self.refresh_catalogues().await;
+    }
+
+    /// Whether `session/getState` is owed and its retry schedule allows it now.
+    pub(in crate::app) fn resync_owed(&self, now: std::time::Instant) -> bool {
+        (self.needs_resync || self.view.needs_snapshot()) && self.resync_recovery.ready(now)
+    }
+
+    /// Whether `session/getHistory` is owed and its schedule allows it now.
+    pub(in crate::app) fn rehydrate_owed(&self, now: std::time::Instant) -> bool {
+        self.needs_rehydrate && self.rehydrate_recovery.ready(now)
+    }
+
+    /// Whether `session/pendingMessages` is owed and its schedule allows it now.
+    pub(in crate::app) fn pending_messages_owed(&self, now: std::time::Instant) -> bool {
+        self.needs_pending_messages && self.pending_messages_recovery.ready(now)
+    }
+
+    /// The best-effort catalogue re-reads that follow the fenced reads.
+    ///
+    /// Still awaited in place, by the loop too: they have no retry schedule
+    /// and no fence, and run only once the fenced reads owe nothing.
+    pub(in crate::app) async fn refresh_catalogues(&mut self) {
         if self.needs_model_refresh {
             // Best-effort and one-shot: a failed read here leaves the flag
             // cleared rather than retried on its own schedule, exactly like
@@ -1072,17 +1183,40 @@ impl App {
     /// `session/getHistory`'s: a cursor minted by a different process is not
     /// a position in this one's bus, so the engine refuses it rather than
     /// silently answering from the wrong ring.
+    #[cfg(test)]
     pub(in crate::app) async fn pending_messages_at(&mut self, now: std::time::Instant) {
+        let op = self.issue_pending_messages(now);
+        self.run_settle(op).await;
+    }
+
+    /// The first half of [`pending_messages_at`](Self::pending_messages_at):
+    /// puts the read on the wire from the cursor held now. The answer goes to
+    /// [`Self::complete_pending_messages`].
+    pub(in crate::app) fn issue_pending_messages(&mut self, now: std::time::Instant) -> SettleOp {
         self.needs_pending_messages = false;
         let fenced_instance = self.view.engine_instance_id().map(str::to_string);
-        let result = match self
-            .bounded(api::get_pending_messages(
-                &self.connection,
-                self.pending_messages_cursor,
-                fenced_instance.as_deref(),
-            ))
-            .await
-        {
+        let after_cursor = self.pending_messages_cursor;
+        let connection = self.connection.clone();
+        let timeout = self.metadata_timeout;
+        SettleOp::new(now, SettleContext::PendingMessages, async move {
+            SettleReply::PendingMessages(
+                bounded(
+                    timeout,
+                    api::get_pending_messages(&connection, after_cursor, fenced_instance.as_deref()),
+                )
+                .await,
+            )
+        })
+    }
+
+    /// The second half of [`pending_messages_at`](Self::pending_messages_at).
+    /// `now` is the instant the read was issued at.
+    pub(in crate::app) fn complete_pending_messages(
+        &mut self,
+        now: std::time::Instant,
+        read: Result<coda_proto::responses::PendingMessagesResult, ReadFailure>,
+    ) {
+        let result = match read {
             Ok(result) => result,
             Err(error) => {
                 // The need survives the failure, exactly like a failed
@@ -1560,6 +1694,7 @@ impl App {
             pending_messages_recovery: Default::default(),
             access_mode,
             metadata_timeout: DEFAULT_METADATA_TIMEOUT,
+            settle_op: None,
             config_catalog: None,
             shutdown_grace: super::SHUTDOWN_GRACE,
             armed: None,

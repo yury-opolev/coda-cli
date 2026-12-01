@@ -449,6 +449,9 @@ impl App {
     /// replacement while already connected is still a different process, with
     /// no turn of its own, and the screen has to say so.
     pub(in crate::app) fn set_engine_connected(&mut self, connected: bool) {
+        // Whatever was being read belongs to the connection this replaces or
+        // closes; its answer must never land on what comes next.
+        self.abandon_settle();
         self.engine_connected = connected;
         self.apply(if connected {
             UiEvent::EngineAdopted
