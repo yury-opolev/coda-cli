@@ -4,6 +4,10 @@
 //! deliberately *your* command, not the agent's:
 //!
 //! - It runs immediately, with no model round-trip and no tokens spent.
+//! - It runs on its own task, off the UI owner: you can keep typing, scrolling
+//!   and watching a turn while it runs, and its output appears when it ends.
+//!   One runs at a time; a second is kept in the composer. Leaving the session
+//!   stops a command that is still running.
 //! - It is not subject to the permission policy. Permission modes exist to
 //!   govern what the *agent* may do on your behalf; asking you to approve a
 //!   command you just typed yourself would be theatre, and training people to
@@ -23,11 +27,16 @@ use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::sync::mpsc;
+
+use crate::transcript::NoticeLevel;
 
 /// How long a `!` command may run before it is given up on.
 ///
-/// Bounded because this blocks the turn: an interactive command that waits for
-/// input it will never get would otherwise hang the front-end with no way out.
+/// Bounded because an interactive command that waits for input it will never
+/// get would otherwise run forever. The front-end stays responsive while it
+/// runs, but only one `!` command runs at a time, so a hung one would block
+/// every later one until the session ended.
 const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Output beyond this is truncated, with a note saying so.
@@ -171,17 +180,95 @@ fn shell_args(command: &str) -> Vec<String> {
     vec!["-c".into(), command.into()]
 }
 
-/// Runs a `!` command and puts the result in the transcript.
+/// A finished `!` command, on its way back to the event loop.
+pub(crate) struct ShellReply {
+    command: String,
+    output: Output,
+}
+
+/// Aborts the task it holds when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The running `!` command, if any, and the channel its result returns on.
 ///
-/// The echoed command line goes in first, so the output is never an orphaned
-/// block of text with nothing saying what produced it.
-pub(super) async fn run_and_report(app: &mut super::App, command: &str) {
-    let label = format!("! {command}");
-    let dir = app.paths.project_root.clone();
-    let outcome = run(command, &dir).await;
-    let body = outcome.text.trim_end().to_owned();
-    let body = if outcome.failed { format!("{body}\n\n(command failed)") } else { body };
-    app.output(format!("{label}\n{body}"));
+/// Dropping this aborts the running command's task, and with it the child
+/// process (`kill_on_drop`), so a command never outlives the session.
+pub(crate) struct ShellJobs {
+    tx: mpsc::UnboundedSender<ShellReply>,
+    rx: Option<mpsc::UnboundedReceiver<ShellReply>>,
+    running: Option<AbortOnDrop>,
+}
+
+impl Default for ShellJobs {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self { tx, rx: Some(rx), running: None }
+    }
+}
+
+impl ShellJobs {
+    /// The receiving end, for the event loop to select on. Taken once.
+    pub(crate) fn take_replies(&mut self) -> mpsc::UnboundedReceiver<ShellReply> {
+        self.rx.take().unwrap_or_else(|| mpsc::unbounded_channel().1)
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Starts `command` on its own task.
+    fn start(&mut self, command: String, working_dir: std::path::PathBuf) {
+        let tx = self.tx.clone();
+        let task = tokio::spawn(async move {
+            let output = run(&command, &working_dir).await;
+            let _ = tx.send(ShellReply { command, output });
+        });
+        self.running = Some(AbortOnDrop(task));
+    }
+
+    /// Stops the running command, if any. Used on teardown: a `!` command
+    /// still running is the user's, not the session's, so it is stopped
+    /// rather than waited for.
+    pub(crate) fn abort(&mut self) {
+        self.running = None;
+    }
+}
+
+impl super::App {
+    /// Starts a `!` command without waiting for it: the event loop keeps
+    /// reading input and drawing, and the result arrives as a [`ShellReply`].
+    ///
+    /// One at a time. A second command while one runs is put back in the
+    /// composer rather than queued or dropped.
+    pub(super) fn start_shell(&mut self, text: String, command: &str) {
+        if self.shell_jobs.is_running() {
+            self.composer.set_text(text);
+            self.notice(
+                "A ! command is still running, so this one was not started. Your draft is still here.",
+                NoticeLevel::Warning,
+            );
+            return;
+        }
+        self.shell_jobs.start(command.to_owned(), self.paths.project_root.clone());
+        self.hint(format!("Running: ! {command}"));
+    }
+
+    /// A `!` command finished: show what it printed.
+    ///
+    /// The echoed command line goes in first, so the output is never an
+    /// orphaned block of text with nothing saying what produced it.
+    pub(super) fn on_shell_reply(&mut self, reply: ShellReply) {
+        self.shell_jobs.running = None;
+        let body = reply.output.text.trim_end().to_owned();
+        let body = if reply.output.failed { format!("{body}\n\n(command failed)") } else { body };
+        self.output(format!("! {}\n{body}", reply.command));
+    }
 }
 
 #[cfg(test)]
@@ -256,5 +343,84 @@ mod tests {
         // Round-trips as valid UTF-8 by construction; the assertion is that
         // building it did not panic and the tail is intact.
         assert!(out.ends_with('é'));
+    }
+
+    fn sleeping_then(echo: &str) -> String {
+        if cfg!(windows) {
+            format!("Start-Sleep -Milliseconds 1500; echo {echo}")
+        } else {
+            format!("sleep 1.5; echo {echo}")
+        }
+    }
+
+    async fn next_reply(replies: &mut tokio::sync::mpsc::UnboundedReceiver<ShellReply>) -> ShellReply {
+        tokio::time::timeout(Duration::from_secs(30), replies.recv())
+            .await
+            .expect("the command reported back")
+            .expect("the reply channel is open")
+    }
+
+    #[tokio::test]
+    async fn a_bang_command_runs_without_holding_the_ui_owner() {
+        use crate::app::serve::tests::{app_with, outputs};
+        let mut harness = app_with(crate::local::AccessMode::TrustedLocal, |_, _| serde_json::json!({}));
+        let app = &mut harness.app;
+        let mut replies = app.shell_jobs.take_replies();
+        let command = sleeping_then("done");
+        app.composer.set_text(format!("!{command}"));
+
+        tokio::time::timeout(Duration::from_millis(200), app.submit())
+            .await
+            .expect("submitting a ! command returns while it runs");
+        app.composer.insert("still typing");
+        assert_eq!(app.composer.text(), "still typing");
+        assert!(outputs(app).is_empty(), "nothing is reported before the command ends");
+
+        let reply = next_reply(&mut replies).await;
+        app.on_shell_reply(reply);
+        assert_eq!(outputs(app), [format!("! {command}\ndone")]);
+        assert!(!app.shell_jobs.is_running());
+    }
+
+    #[tokio::test]
+    async fn a_second_bang_command_waits_in_the_composer() {
+        use crate::app::serve::tests::{app_with, warnings};
+        let mut harness = app_with(crate::local::AccessMode::TrustedLocal, |_, _| serde_json::json!({}));
+        let app = &mut harness.app;
+        let _replies = app.shell_jobs.take_replies();
+        app.composer.set_text(format!("!{}", sleeping_then("first")));
+        app.submit().await;
+
+        app.composer.set_text("!echo second");
+        app.submit().await;
+
+        assert_eq!(app.composer.text(), "!echo second", "the draft was kept");
+        let warned = warnings(app);
+        assert!(warned.iter().any(|w| w.contains("still running")), "{warned:?}");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_jobs_kills_a_running_command() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/shell-kill-test")
+            .join(std::process::id().to_string());
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let marker = dir.join("marker");
+        let _ = std::fs::remove_file(&marker);
+        let command = if cfg!(windows) {
+            format!("Start-Sleep -Seconds 2; New-Item -ItemType File -Path '{}'", marker.display())
+        } else {
+            format!("sleep 2; touch '{}'", marker.display())
+        };
+
+        let mut jobs = ShellJobs::default();
+        jobs.start(command, dir.clone());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(jobs);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        let survived = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!survived, "the command outlived the jobs that owned it");
     }
 }

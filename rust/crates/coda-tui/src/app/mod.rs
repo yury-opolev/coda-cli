@@ -340,6 +340,8 @@ pub struct App {
     auth_port: crate::local::auth::AuthPort,
     /// Side questions (`/btw`) in flight and the channel their answers return on.
     asides: aside::Asides,
+    /// The running `!` command and the channel its output returns on.
+    shell_jobs: shell::ShellJobs,
     /// `/mcp login|logout` requests in flight and the channel their outcomes return on.
     mcp_auth: mcp_auth::McpAuthRequests,
     /// Where opening and copying a link actually happen; replaced in tests.
@@ -399,6 +401,7 @@ impl App {
         started_at: std::time::Instant,
     ) -> crate::exit::InteractiveExit {
         let deadline = tokio::time::Instant::now() + self.shutdown_grace;
+        self.shell_jobs.abort();
         let close_result = self.close_out(deadline).await;
         let stop_result = self.stop_owned_engines(deadline).await;
         // Only a failed cleanup leaves the save unconfirmed; a run that failed
@@ -422,6 +425,7 @@ impl App {
         let mut auth_events = self.auth.take_events();
         let mut aside_replies = self.asides.take_replies();
         let mut mcp_auth_replies = self.mcp_auth.take_replies();
+        let mut shell_replies = self.shell_jobs.take_replies();
 
         // The screen first, before anything off this machine is awaited. The
         // model list is a round-trip and the preflight opens a credential
@@ -471,6 +475,9 @@ impl App {
 
                 // A `/mcp login|logout` finished.
                 Some(reply) = mcp_auth_replies.recv() => self.on_mcp_auth_reply(reply),
+
+                // A `!` command finished.
+                Some(reply) = shell_replies.recv() => self.on_shell_reply(reply),
 
                 // Terminal input.
                 action = crate::terminal::read_input() => match action {
@@ -835,12 +842,13 @@ impl App {
             return;
         }
 
-        // `!cmd` is the user's own shell escape: it runs here, now, without a
-        // model round-trip. Checked after slash commands only because the two
-        // prefixes cannot collide; neither order would change behaviour.
+        // `!cmd` is the user's own shell escape: it runs on its own task,
+        // without a model round-trip, and reports back through the event
+        // loop. Checked after slash commands only because the two prefixes
+        // cannot collide; neither order would change behaviour.
         if let Some(command) = shell::parse(&text) {
             record_paste("shell");
-            shell::run_and_report(self, command).await;
+            self.start_shell(text.clone(), command);
             return;
         }
 

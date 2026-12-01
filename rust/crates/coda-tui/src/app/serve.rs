@@ -1587,6 +1587,7 @@ impl App {
             auth: super::auth::AuthState::new(),
             auth_port: crate::local::auth::AuthPort::profile(),
             asides: Default::default(),
+            shell_jobs: Default::default(),
             mcp_auth: Default::default(),
             link_effects: Box::new(super::link::SystemLinkEffects),
         }
