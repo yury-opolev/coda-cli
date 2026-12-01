@@ -1375,6 +1375,57 @@ mod tests {
     }
 
     #[test]
+    fn status_and_activity_rows_use_the_operational_working_and_thinking_roles() {
+        use crate::state::Activity;
+        use ratatui::style::Color;
+
+        for base in [Theme::warm_ember(), Theme::cool_dark()] {
+            for depth in [ColorDepth::TrueColor, ColorDepth::Ansi16] {
+                let theme = base.clone().with_depth(depth);
+                let mut fgs = Vec::new();
+                for (activity, label, role) in [
+                    (Activity::Thinking, "thinking", Role::OperationalThinking),
+                    (Activity::Working, "working", Role::OperationalWorking),
+                ] {
+                    let mut state = UiState::new();
+                    state.apply(UiEvent::Submitted { text: "go".into() });
+                    state.activity = activity;
+
+                    let spans = status_spans(&state, &Viewport::new(), &theme);
+                    let ctx = format!("{} {depth:?} {label}", theme.name);
+                    assert!(spans[0].content.contains(label), "{ctx}: {:?}", spans[0].content);
+                    let fg = spans[0].style.fg;
+                    assert_eq!(fg, Some(theme.fg(role)), "{ctx}");
+                    if activity == Activity::Thinking {
+                        assert!(
+                            !matches!(fg, Some(Color::Red | Color::LightRed)),
+                            "{ctx}: thinking is red"
+                        );
+                        assert_ne!(fg, Some(theme.fg(Role::Error)), "{ctx}: thinking looks like an error");
+                    }
+
+                    let mut terminal = ratatui::Terminal::new(
+                        ratatui::backend::TestBackend::new(80, 1),
+                    ).unwrap();
+                    terminal.draw(|frame| {
+                        draw_activity(frame, frame.area(), &state, &theme, Instant::now());
+                    }).unwrap();
+                    let cell = terminal.backend().buffer().content()
+                        .iter()
+                        .find(|cell| !cell.symbol().trim().is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| panic!("{ctx}: activity row is blank"));
+                    assert_eq!(cell.fg, theme.fg(role), "{ctx}");
+                    fgs.push(theme.fg(role));
+                }
+                if depth == ColorDepth::TrueColor {
+                    assert_ne!(fgs[0], fgs[1], "{}: working and thinking share a colour", theme.name);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_composer_stops_growing_at_its_cap() {
         let regions = layout(area(80, 40), 50, false, false);
         assert_eq!(regions.composer.height, COMPOSER_MAX_ROWS + 2);
