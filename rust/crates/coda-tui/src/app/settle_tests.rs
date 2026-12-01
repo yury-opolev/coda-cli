@@ -289,3 +289,60 @@ async fn a_staged_restart_holds_reads_and_deferred_actions() {
         let _ = engine.shutdown(Duration::from_millis(100)).await;
     }
 }
+
+fn methods(harness: &Harness) -> Vec<String> {
+    harness.calls.lock().unwrap().clone()
+}
+
+fn position(calls: &[String], method: &str) -> Option<usize> {
+    calls.iter().position(|call| call == method)
+}
+
+/// Completes reads and replays what was held, the way successive loop
+/// iterations do, until nothing is in flight or held.
+async fn settle_fully(app: &mut App) {
+    for _ in 0..20 {
+        app.settle_step(Instant::now()).await;
+        if app.settle_op.is_some() {
+            let answer = reply(app).await;
+            app.on_settle_reply(answer);
+        } else if app.deferred.is_empty() {
+            return;
+        }
+    }
+    panic!("the client never settled: {:?}", app.deferred);
+}
+
+#[tokio::test]
+async fn a_deferred_submission_waits_for_the_reads_the_snapshot_left_owed() {
+    let mut harness = app_pump(AccessMode::TrustedLocal, |method, _| match method {
+        "session/getState" => Some(Ok(snapshot_value(0, 0, 100))),
+        _ => Some(Ok(json!({}))),
+    });
+    harness.app.metadata_timeout = Duration::from_millis(300);
+    only(&mut harness.app, "state");
+    // Owed behind the snapshot, as a gap or a reset leaves it.
+    harness.app.needs_rehydrate = true;
+    harness.app.start_settle(Instant::now()).await;
+    harness.app.composer.set_text("hi");
+    harness.app.apply_input(key(KeyCode::Enter)).await;
+    assert_eq!(harness.app.deferred.len(), 1);
+
+    let answer = reply(&mut harness.app).await;
+    harness.app.on_settle_reply(answer);
+    harness.app.settle_step(Instant::now()).await;
+    harness.settle_wire().await;
+    assert!(
+        position(&methods(&harness), "session/getHistory").is_some(),
+        "the owed history read was not issued next: {:?}",
+        methods(&harness)
+    );
+    assert!(prompts(&harness).is_empty(), "the submission overtook the history read");
+
+    settle_fully(&mut harness.app).await;
+    harness.settle_wire().await;
+    let calls = methods(&harness);
+    let history = position(&calls, "session/getHistory").expect("history read");
+    let prompt = position(&calls, "session/prompt").expect("the prompt went out");
+    assert!(history < prompt, "{calls:?}");
+}

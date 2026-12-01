@@ -140,27 +140,51 @@ impl App {
     }
 
     /// The loop's end-of-iteration reconciliation, without waiting on the
-    /// engine: nothing while a read is in flight; otherwise whatever the user
-    /// did while the last one was in flight runs first, in order, and then
-    /// the next owed read is issued.
+    /// engine: nothing while a read is in flight; otherwise the next owed read
+    /// that held actions must wait for is issued and, only when none is due,
+    /// whatever the user did while the last one was in flight runs, in order.
+    ///
+    /// Reads first, so the chain one read leaves owed — a snapshot that makes
+    /// the conversation and the mailbox owed — still runs back to back, as it
+    /// did when reads were awaited in place, and no held prompt lands between
+    /// them. Only a read that is owed, allowed by its retry schedule now and
+    /// not failing holds the user's actions ([`Self::read_due`]): a read
+    /// waiting out a backoff, or retrying after a failure, would otherwise
+    /// hold them for as long as the engine stays unwell. Those run first and
+    /// the retry goes out after them, so each action waits for at most one
+    /// read — as when a keystroke was handled between two settle rounds.
     pub(in crate::app) async fn settle_step(&mut self, now: Instant) {
         // A staged restart is swapped in first: everything after it belongs
         // to the new connection, and the old engine's frames may still fire.
         if self.settle_op.is_some() || self.restarted.is_some() {
             return;
         }
-        self.run_deferred().await;
+        if self.deferred.is_empty() || self.read_due(now) {
+            self.start_settle(now).await;
+            return;
+        }
+        self.run_deferred(now).await;
         self.start_settle(now).await;
     }
 
+    /// Whether a read is due that held actions wait for: owed, allowed by its
+    /// schedule now, and not in a run of failures.
+    fn read_due(&self, now: Instant) -> bool {
+        self.engine_connected
+            && ((self.resync_owed(now) && self.resync_recovery.failures() == 0)
+                || (self.rehydrate_owed(now) && self.rehydrate_recovery.failures() == 0)
+                || (self.pending_messages_owed(now)
+                    && self.pending_messages_recovery.failures() == 0))
+    }
+
     /// Issues the first owed and due read — in the order, and under the
-    /// gates, of [`Self::settle_with_engine_at`] — and keeps it in flight.
-    /// When none is owed, the catalogue refreshes run as they always have.
-    /// Nothing is issued while a restart is staged: the connection it would
-    /// go out on is about to be replaced.
-    pub(in crate::app) async fn start_settle(&mut self, now: Instant) {
+    /// gates, of [`Self::settle_with_engine_at`] — and keeps it in flight,
+    /// returning whether it did. When none is owed, the catalogue refreshes
+    /// run as they always have. Nothing is issued while a restart is staged:
+    /// the connection it would go out on is about to be replaced.
+    pub(in crate::app) async fn start_settle(&mut self, now: Instant) -> bool {
         if self.settle_op.is_some() || !self.engine_connected || self.restarted.is_some() {
-            return;
+            return false;
         }
         let op = if self.resync_owed(now) {
             self.issue_resync(now)
@@ -170,9 +194,10 @@ impl App {
             self.issue_pending_messages(now)
         } else {
             self.refresh_catalogues().await;
-            return;
+            return false;
         };
         self.settle_op = Some(op);
+        true
     }
 
     /// Drops the read in flight without applying it: its answer belongs to a
@@ -269,10 +294,12 @@ impl App {
     }
 
     /// Runs what was held, first in first out, each awaited as it always is.
-    /// Stops at a staged restart: what is left runs on the new engine, once
-    /// the loop has swapped it in.
-    async fn run_deferred(&mut self) {
-        while self.settle_op.is_none() && self.restarted.is_none() {
+    /// Stops at a staged restart — what is left runs on the new engine, once
+    /// the loop has swapped it in — and when an action leaves a read due, so
+    /// the read goes out before the next held action, as it would have
+    /// between two keystrokes.
+    async fn run_deferred(&mut self, now: Instant) {
+        while self.settle_op.is_none() && self.restarted.is_none() && !self.read_due(now) {
             let Some(action) = self.deferred.pop_front() else { break };
             match action {
                 Deferred::Submit { text, pastes } => {
