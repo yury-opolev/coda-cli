@@ -21,3 +21,4 @@ bytes.workspace = true
 [dev-dependencies]
 pretty_assertions.workspace = true
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
