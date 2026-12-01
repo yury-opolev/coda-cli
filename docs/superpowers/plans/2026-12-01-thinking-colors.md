@@ -116,12 +116,12 @@ Run (from `rust/`): `cargo test -p coda-render --lib theme::tests`
 
 `WARM_EMBER`:
 ```rust
-    operational_working: ThemeColor::new(236, 192, 82, Color::LightYellow),
+    operational_working: ThemeColor::new(222, 190, 130, Color::LightYellow),
     operational_thinking: ThemeColor::new(230, 140, 60, Color::Yellow),
 ```
 `COOL_DARK`:
 ```rust
-    operational_working: ThemeColor::new(232, 198, 96, Color::LightYellow),
+    operational_working: ThemeColor::new(214, 190, 130, Color::LightYellow),
     operational_thinking: ThemeColor::new(240, 156, 76, Color::Yellow),
 ```
 Add a one-line comment above the Warm Ember pair: gold for work, amber for thinking; thinking is never red (it is not an error).

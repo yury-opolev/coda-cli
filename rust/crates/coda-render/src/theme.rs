@@ -258,8 +258,9 @@ const WARM_EMBER: ThemeColors = ThemeColors {
     composer_panel_background: ThemeColor::new(46, 38, 30, Color::Black),
     operational_ready: ThemeColor::new(143, 136, 128, Color::Gray),
     operational_initializing: ThemeColor::new(179, 138, 80, Color::Yellow),
-    // Gold for work, amber for thinking; thinking is never red (it is not an error).
-    operational_working: ThemeColor::new(236, 192, 82, Color::LightYellow),
+    // Pale gold for work (kept apart from the warning yellow), amber for
+    // thinking; thinking is never red because it is not an error.
+    operational_working: ThemeColor::new(222, 190, 130, Color::LightYellow),
     operational_thinking: ThemeColor::new(230, 140, 60, Color::Yellow),
     operational_waiting: ThemeColor::new(143, 136, 128, Color::Gray),
     selection_text: ThemeColor::new(23, 19, 16, Color::Black),
@@ -314,7 +315,7 @@ const COOL_DARK: ThemeColors = ThemeColors {
     composer_panel_background: ThemeColor::new(26, 30, 40, Color::Black),
     operational_ready: ThemeColor::new(130, 140, 158, Color::Gray),
     operational_initializing: ThemeColor::new(180, 168, 96, Color::Yellow),
-    operational_working: ThemeColor::new(232, 198, 96, Color::LightYellow),
+    operational_working: ThemeColor::new(214, 190, 130, Color::LightYellow),
     operational_thinking: ThemeColor::new(240, 156, 76, Color::Yellow),
     operational_waiting: ThemeColor::new(130, 140, 158, Color::Gray),
     selection_text: ThemeColor::new(16, 18, 24, Color::Black),
@@ -716,6 +717,25 @@ mod tests {
                 let c = ansi.fg(role);
                 assert!(matches!(c, Color::Yellow | Color::LightYellow), "{} {role:?} falls back to {c:?}", theme.name);
             }
+            assert_ne!(
+                ansi.fg(Role::OperationalWorking),
+                ansi.fg(Role::OperationalThinking),
+                "{}: working and thinking share a 16-colour fallback",
+                theme.name
+            );
+        }
+    }
+
+    #[test]
+    fn working_stays_visibly_apart_from_the_warning_yellow() {
+        for theme in builtin_themes() {
+            let (a, b) = (rgb(&theme, Role::OperationalWorking), rgb(&theme, Role::Warning));
+            let distance = [(a.0, b.0), (a.1, b.1), (a.2, b.2)]
+                .iter()
+                .map(|&(x, y)| (x as f64 - y as f64).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            assert!(distance >= 30.0, "{}: working is {distance:.1} from warning", theme.name);
         }
     }
 

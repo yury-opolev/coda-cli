@@ -18,14 +18,18 @@ diff and context colors are untouched.
 
 | Theme | Role | Truecolor | Hue | Contrast vs background | 16-color |
 |---|---|---|---|---|---|
-| Warm Ember | working | (236, 192, 82) gold | 43° | 10.75:1 | `LightYellow` |
+| Warm Ember | working | (222, 190, 130) pale gold | 39° | 10.37:1 | `LightYellow` |
 | Warm Ember | thinking | (230, 140, 60) amber | 28° | 7.19:1 | `Yellow` |
-| Cool Dark | working | (232, 198, 96) gold | 45° | 11.30:1 | `LightYellow` |
+| Cool Dark | working | (214, 190, 130) pale gold | 43° | 10.29:1 | `LightYellow` |
 | Cool Dark | thinking | (240, 156, 76) amber | 29° | 8.53:1 | `Yellow` |
 
 Warm Ember's previous working orange (229, 139, 54) moves to gold so that
 thinking can take the amber slot without the two colliding. Both are also
 ≥ 4.5:1 against each palette's composer panel and user-message backgrounds.
+
+Working is deliberately paler than the warning yellow (RGB distance ≥ 30 in
+both themes; review found a first, saturated gold nearly identical to it), so
+busy and needs-attention stay apart by colour as well as label.
 
 Fallbacks are yellow-family named colors. `Yellow` is shared with warnings in
 the limited palette; warnings stay identifiable by their labels (the status
