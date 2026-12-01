@@ -1004,5 +1004,59 @@ mod tests {
         .expect_err("a connection whose engine went away must refuse");
         assert!(matches!(error, ClientError::ConnectionClosed), "got {error:?}");
     }
+
+    // ── Abandoned requests ───────────────────────────────────────────────────
+
+    /// A connection to an engine that reads every frame and never answers:
+    /// the open-but-silent peer a timed-out caller is abandoned against. The
+    /// engine's output half is returned so the connection stays open.
+    fn silent_harness() -> (Connection, tokio::io::DuplexStream) {
+        let (engine_out, client_in) = duplex(64 * 1024);
+        let (client_out, mut engine_in) = duplex(64 * 1024);
+        let (connection, _inbound, _tasks) = connect(client_in, client_out);
+        tokio::spawn(async move {
+            let mut sink = vec![0u8; 64 * 1024];
+            while matches!(engine_in.read(&mut sink).await, Ok(n) if n > 0) {}
+        });
+        (connection, engine_out)
+    }
+
+    /// Polls `future` exactly once — far enough to register and queue a
+    /// request — and then drops it, exactly as an expired timeout does but
+    /// without waiting on the OS timer once per iteration.
+    async fn abandon_after_one_poll<F: std::future::Future>(future: F) {
+        tokio::select! {
+            biased;
+            _ = future => panic!("a silent peer answered"),
+            _ = std::future::ready(()) => {}
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "benchmark: run with --release -- --ignored --nocapture"]
+    async fn abandoned_request_memory() {
+        const COUNT: usize = 100_000;
+        let (connection, _engine_out) = silent_harness();
+
+        let started = std::time::Instant::now();
+        for _ in 0..COUNT {
+            abandon_after_one_poll(connection.request("x", None)).await;
+        }
+        let elapsed = started.elapsed();
+
+        let (pending_after, capacity) = {
+            let pending = connection.shared.lock();
+            (pending.waiters.len(), pending.waiters.capacity())
+        };
+        // The map's own slots only; each live sender also pins a small
+        // shared channel allocation that this does not count.
+        let table_bytes =
+            capacity * (std::mem::size_of::<RequestId>() + std::mem::size_of::<Waiter>());
+        println!(
+            "BENCH abandoned_requests count={COUNT} pending_after={pending_after} \
+             table_capacity={capacity} table_bytes_est={table_bytes} elapsed_ms={}",
+            elapsed.as_millis()
+        );
+    }
 }
 
