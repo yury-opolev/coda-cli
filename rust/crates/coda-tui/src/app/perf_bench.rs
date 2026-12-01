@@ -1,4 +1,6 @@
-//! Opt-in timing of the transcript layout path, for before/after comparisons.
+//! Opt-in timing of the transcript layout path and of the event loop's
+//! longest stalls (turn completion, `!` commands), for before/after
+//! comparisons.
 //!
 //! Ignored by default; run in release:
 //! `cargo test --release -p coda-tui --lib perf_bench -- --ignored --nocapture`
@@ -205,4 +207,72 @@ async fn transcript_layout_benchmark() {
     });
 
     measure("idle_redraw", pairs, |_, _, _| area(WIDTH));
+}
+
+/// Frames queued behind a turn's outcome in the stall benchmark.
+const STALL_FRAMES: usize = 5_000;
+
+/// Runs the turn-completion path the way the event loop does, one loop step
+/// at a time, and returns how long each step held the UI owner.
+fn turn_finish_steps(
+    app: &mut App,
+    inbound: &mut tokio::sync::mpsc::UnboundedReceiver<coda_client::Inbound>,
+) -> Vec<Duration> {
+    let outcome = super::TurnOutcome { result: Ok(json!({})) };
+    let start = Instant::now();
+    app.finish_turn(inbound, outcome);
+    vec![start.elapsed()]
+}
+
+/// The longest single step the event loop spends finishing a turn whose
+/// outcome arrived behind a large backlog of stream frames: for that long the
+/// loop reads no input and draws nothing.
+#[tokio::test]
+#[ignore = "benchmark; run in release with --ignored --nocapture"]
+async fn turn_finish_stall() {
+    let mut harness = app_with(AccessMode::TrustedLocal, |_, _| json!({}));
+    let app = &mut harness.app;
+    app.apply(UiEvent::Submitted { text: "go".into() });
+    let (queue, mut inbound) = tokio::sync::mpsc::unbounded_channel();
+    for seq in 1..=STALL_FRAMES {
+        queue
+            .send(coda_client::Inbound::Notification {
+                method: "event/assistantText".into(),
+                params: Some(json!({ "delta": "tok ", "seq": seq, "engineInstanceId": "e1" })),
+            })
+            .expect("queued");
+    }
+
+    let total = Instant::now();
+    let steps = turn_finish_steps(app, &mut inbound);
+    let total = total.elapsed();
+
+    assert!(!app.state.is_busy(), "the turn finished");
+    eprintln!(
+        "BENCH turn_finish_stall frames={STALL_FRAMES} longest_step_us={} total_us={} steps={}",
+        steps.iter().max().map_or(0, Duration::as_micros),
+        total.as_micros(),
+        steps.len(),
+    );
+}
+
+/// How long submitting a `!` command keeps the caller — the event loop —
+/// from reading input or drawing.
+#[tokio::test]
+#[ignore = "benchmark; run in release with --ignored --nocapture"]
+async fn shell_escape_stall() {
+    let mut harness = app_with(AccessMode::TrustedLocal, |_, _| json!({}));
+    let app = &mut harness.app;
+    let command = if cfg!(windows) {
+        "!Start-Sleep -Milliseconds 1500; echo done"
+    } else {
+        "!sleep 1.5; echo done"
+    };
+    app.composer.set_text(command.to_owned());
+
+    let start = Instant::now();
+    app.submit().await;
+    let blocked = start.elapsed();
+
+    eprintln!("BENCH shell_escape_stall blocked_ms={}", blocked.as_millis());
 }
