@@ -30,9 +30,8 @@ use coda_proto::responses::PendingMessagesResult;
 use coda_proto::state::StateSnapshot;
 
 use super::serve::ReadFailure;
-use super::{image, shell, App};
+use super::App;
 use crate::api;
-use crate::commands;
 use crate::surface::SurfaceAction;
 use crate::transcript::NoticeLevel;
 
@@ -52,9 +51,10 @@ pub(in crate::app) enum Deferred {
     /// Work a surface asked for.
     Surface(SurfaceAction),
     /// An answer to the decision on screen when it was given, identified by
-    /// its registry key: by the time it runs, that decision may have been
-    /// taken down and another opened in its place.
-    Answer { key: Option<String>, allowed: bool, answer: Option<String> },
+    /// its registry key and the engine instance it was given on: by the time
+    /// it runs, that decision may have been taken down and another opened in
+    /// its place, possibly by a replacement engine minting the same key.
+    Answer { key: Option<String>, instance: Option<String>, allowed: bool, answer: Option<String> },
     /// Ctrl+B: send the running foreground work to the background.
     BackgroundNow,
     /// Esc Esc / Ctrl+C Ctrl+C on a running turn, pressed after something
@@ -296,7 +296,8 @@ impl App {
                     return;
                 }
                 let key = self.pending.current().map(|entry| entry.key());
-                Deferred::Answer { key, allowed, answer }
+                let instance = self.view.engine_instance_id().map(str::to_string);
+                Deferred::Answer { key, instance, allowed, answer }
             }
             action => Deferred::Surface(action),
         };
@@ -404,10 +405,7 @@ impl App {
             let Some(action) = self.deferred.pop_front() else { break };
             match action {
                 Deferred::Submit { text, pastes } => {
-                    if commands::parse(&text).is_none()
-                        && shell::parse(&text).is_none()
-                        && image::references_unstaged(&self.staged_images, &text)
-                    {
+                    if self.names_removed_image(&text) {
                         self.give_back(text, pastes);
                         self.notice(
                             "A message that was waiting for the engine refers to an image that was \
@@ -428,8 +426,8 @@ impl App {
                     }
                 }
                 Deferred::Surface(action) => self.apply_surface_action(action).await,
-                Deferred::Answer { key, allowed, answer } => {
-                    self.answer_if_still_open(key, allowed, answer).await
+                Deferred::Answer { key, instance, allowed, answer } => {
+                    self.answer_if_still_open(key, instance, allowed, answer).await
                 }
                 Deferred::BackgroundNow => self.background_now().await,
                 // A turn that ended meanwhile has nothing left to stop, and an
@@ -441,16 +439,26 @@ impl App {
     }
 
     /// Sends a held answer, but only to the decision it was given for: that
-    /// one must still be the one on screen. Anything else — taken down by a
-    /// snapshot, replaced by the next in the queue — gets nothing, and the
-    /// user is told.
-    async fn answer_if_still_open(&mut self, key: Option<String>, allowed: bool, answer: Option<String>) {
+    /// one must still be the one on screen, raised by the same engine
+    /// instance. Anything else — taken down by a snapshot, replaced by the
+    /// next in the queue, or now served by a replacement engine — gets
+    /// nothing, and the user is told.
+    async fn answer_if_still_open(
+        &mut self,
+        key: Option<String>,
+        instance: Option<String>,
+        allowed: bool,
+        answer: Option<String>,
+    ) {
         let on_screen = self.state.prompt.is_some()
             && self
                 .surfaces
                 .top()
                 .is_some_and(|s| s.as_any().is::<crate::surface::prompt::PromptSurface>());
-        if on_screen && self.pending.current().map(|entry| entry.key()) == key {
+        if on_screen
+            && self.view.engine_instance_id() == instance.as_deref()
+            && self.pending.current().map(|entry| entry.key()) == key
+        {
             self.answer_open_prompt(allowed, answer).await;
             return;
         }

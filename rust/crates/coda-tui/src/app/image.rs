@@ -97,6 +97,13 @@ pub(super) fn images_for_draft(images: &[StagedImage], text: &str) -> Vec<messag
     ordered.into_iter().map(|(_, image)| image.to_wire()).collect()
 }
 
+/// Releases the staged images `text` was sent with — those it names by
+/// marker — and keeps every other one: a held message or a newer draft may
+/// still need its own.
+pub(super) fn release_sent(images: &mut Vec<StagedImage>, text: &str) {
+    images.retain(|image| !text.contains(&image.marker()));
+}
+
 /// Whether `text` names an image by marker that is no longer staged — one
 /// cleared or sent since the draft was written — so sending it now would
 /// silently drop that image.

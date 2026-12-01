@@ -27,7 +27,25 @@ impl App {
             self.defer_submission(text, pastes);
             return;
         }
+        if self.names_removed_image(&text) {
+            self.composer.set_text(text);
+            self.pastes_since_submit = pastes;
+            self.notice(
+                "Your message refers to an image that is no longer attached, so it was not sent; \
+                 it is still in the input.",
+                NoticeLevel::Warning,
+            );
+            return;
+        }
         self.submit_text(text, pastes).await;
+    }
+
+    /// Whether `text` would go to the engine as a message naming, by marker,
+    /// an image no longer staged — one that would silently not go with it.
+    pub(super) fn names_removed_image(&self, text: &str) -> bool {
+        commands::parse(text).is_none()
+            && shell::parse(text).is_none()
+            && image::references_unstaged(&self.staged_images, text)
     }
 
     /// Submits a draft already taken from the composer, carrying `pastes`
@@ -108,7 +126,7 @@ impl App {
         match self.connection.send_request(method::PROMPT, Some(params)) {
             Ok(receiver) => {
                 record_paste("prompt");
-                self.staged_images.clear();
+                image::release_sent(&mut self.staged_images, &text);
                 self.apply(UiEvent::Submitted { text: display });
                 self.turn = Some(receiver);
             }

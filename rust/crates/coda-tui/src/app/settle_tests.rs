@@ -616,3 +616,143 @@ async fn a_held_message_whose_images_were_removed_is_given_back() {
     let warnings = warnings(&harness.app);
     assert!(warnings.iter().any(|w| w.contains("image")), "{warnings:?}");
 }
+
+/// Marks the engine able to take images on a steered message, and to accept
+/// every steer.
+fn steering_images(harness: &mut Harness) {
+    use coda_proto::messages::{CapabilityEntry, InitializeResult, STEERING_IMAGES_CAPABILITY};
+    let mut capabilities = std::collections::HashMap::new();
+    capabilities.insert(STEERING_IMAGES_CAPABILITY.to_string(), CapabilityEntry::supported());
+    harness.app.view.on_initialize(&InitializeResult {
+        protocol_version: "1".into(),
+        session_id: "s1".into(),
+        server_info: "in-process".into(),
+        capabilities: Some(capabilities),
+        ..Default::default()
+    });
+}
+
+fn engine_taking_steers() -> Harness {
+    let mut harness = app_pump(AccessMode::TrustedLocal, |method, _| match method {
+        "session/getHistory" => None,
+        "session/steer" => Some(Ok(json!({ "ok": true, "messageId": "m1" }))),
+        _ => Some(Ok(json!({}))),
+    });
+    steering_images(&mut harness);
+    harness.app.metadata_timeout = Duration::from_millis(300);
+    only(&mut harness.app, "history");
+    harness
+}
+
+fn sent_images(frame: &Value) -> Vec<String> {
+    frame["params"]["images"]
+        .as_array()
+        .map(|images| images.iter().map(|image| image["base64"].as_str().unwrap_or_default().to_owned()).collect())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn two_held_messages_each_go_out_with_their_own_image() {
+    use super::image::base64_encode;
+    let mut harness = engine_taking_steers();
+    harness.app.start_settle(Instant::now()).await;
+    harness.app.composer.set_text("first");
+    harness.app.stage_image_bytes("image/png", b"image one");
+    harness.app.apply_input(key(KeyCode::Enter)).await;
+    harness.app.composer.set_text("second");
+    harness.app.stage_image_bytes("image/png", b"image two");
+    harness.app.apply_input(key(KeyCode::Enter)).await;
+    assert_eq!(harness.app.deferred.len(), 2);
+
+    settle_fully(&mut harness.app).await;
+    harness.settle_wire().await;
+    let warnings = warnings(&harness.app);
+    assert!(!warnings.iter().any(|w| w.contains("image")), "{warnings:?}");
+    let sent: Vec<Value> = harness
+        .frames()
+        .into_iter()
+        .filter(|frame| frame["method"] == "session/prompt" || frame["method"] == "session/steer")
+        .collect();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent_images(&sent[0]), [base64_encode(b"image one")]);
+    assert_eq!(sent_images(&sent[1]), [base64_encode(b"image two")]);
+    assert!(harness.app.staged_images.is_empty(), "both images went out");
+}
+
+#[tokio::test]
+async fn sending_a_held_message_keeps_the_image_of_a_newer_draft() {
+    use super::image::base64_encode;
+    let mut harness = engine_taking_steers();
+    harness.app.start_settle(Instant::now()).await;
+    harness.app.composer.set_text("held");
+    harness.app.stage_image_bytes("image/png", b"held image");
+    harness.app.apply_input(key(KeyCode::Enter)).await;
+    assert_eq!(harness.app.deferred.len(), 1);
+    harness.app.composer.set_text("newer");
+    let marker = harness.app.stage_image_bytes("image/png", b"newer image");
+
+    settle_fully(&mut harness.app).await;
+    assert!(harness.app.composer.text().contains(&marker), "the newer draft was kept");
+    assert_eq!(harness.app.staged_images.len(), 1, "the newer draft's image was released");
+
+    harness.app.apply_input(key(KeyCode::Enter)).await;
+    harness.settle_wire().await;
+    let steers: Vec<Value> =
+        harness.frames().into_iter().filter(|frame| frame["method"] == "session/steer").collect();
+    assert_eq!(steers.len(), 1, "{steers:?}");
+    assert_eq!(sent_images(&steers[0]), [base64_encode(b"newer image")]);
+}
+
+#[tokio::test]
+async fn a_draft_naming_a_removed_image_is_kept_rather_than_sent_without_it() {
+    let mut harness = app_pump(AccessMode::TrustedLocal, |_, _| Some(Ok(json!({}))));
+    harness.app.composer.set_text("look at");
+    let marker = harness.app.stage_image_bytes("image/png", b"gone");
+    harness.app.staged_images.clear();
+
+    harness.app.apply_input(key(KeyCode::Enter)).await;
+    harness.settle_wire().await;
+    assert!(prompts(&harness).is_empty(), "sent without the image it referenced");
+    assert!(harness.app.composer.text().contains(&marker), "the draft was lost");
+    let warnings = warnings(&harness.app);
+    assert!(warnings.iter().any(|w| w.contains("image")), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn a_held_answer_is_dropped_when_the_engine_was_replaced() {
+    use crate::surface::SurfaceAction;
+    let mut harness = app_pump(AccessMode::TrustedLocal, |method, _| match method {
+        "session/getState" => {
+            let mut snapshot = snapshot_listing(&["req-e1-61"]);
+            snapshot["engineInstanceId"] = json!("e2");
+            Some(Ok(snapshot))
+        }
+        _ => Some(Ok(json!({}))),
+    });
+    // Raised before the connection named an instance, so no registry check
+    // can tell which engine it belongs to.
+    harness.push(permission_request(61, "req-e1-61"));
+    let message = harness.next_inbound().await;
+    harness.app.on_inbound(message);
+    only(&mut harness.app, "state");
+    assert_eq!(harness.app.view.engine_instance_id(), Some("e1"));
+    harness.app.start_settle(Instant::now()).await;
+    let allow = SurfaceAction::AnswerPrompt { allowed: true, answer: None };
+    harness.app.surface_action(allow).await;
+    assert_eq!(harness.app.deferred.len(), 1, "the answer waits for the read");
+
+    harness.app.metadata_timeout = Duration::from_millis(300);
+    settle_fully(&mut harness.app).await;
+    harness.settle_wire().await;
+    assert_eq!(harness.app.view.engine_instance_id(), Some("e2"));
+    assert!(
+        client_answers(&harness.frames()).is_empty(),
+        "an answer given on one engine reached its replacement: {:?}",
+        harness.frames()
+    );
+    let warnings = warnings(&harness.app);
+    assert!(
+        warnings.iter().any(|w| w.contains("taken down before your answer could be sent")),
+        "{warnings:?}"
+    );
+}
