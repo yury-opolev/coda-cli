@@ -121,14 +121,43 @@ impl Drop for Responder {
 
 type Waiter = oneshot::Sender<Result<Value, ResponseError>>;
 
+/// The smallest waiter count at which [`Shared::register`] sweeps out
+/// senders whose receivers were dropped.
+const MIN_SWEEP: usize = 64;
+
 /// The waiter map and the one flag that decides whether it may still be added
 /// to. They live under one lock on purpose: "register a waiter" and "fail
 /// every waiter" must not interleave, or a request can be registered into a
 /// map that has already been drained and then wait for ever.
-#[derive(Debug, Default)]
+///
+/// A waiter leaves the map exactly once, by whichever comes first: its
+/// response ([`Shared::take`] in `dispatch`), the connection closing
+/// ([`Shared::close`]), its caller abandoning it ([`Connection::request`]'s
+/// guard), or — for a raw [`Connection::send_request`] receiver that was
+/// dropped — the next amortised sweep in [`Shared::register`]. All of these
+/// are local bookkeeping only: none of them tells the engine anything.
+///
+/// No record of a removed id is kept. Ids are minted from a monotonic
+/// counter, so a late response for a removed id can never match a newer
+/// request; it simply finds no waiter.
+#[derive(Debug)]
 struct Pending {
     waiters: HashMap<RequestId, Waiter>,
     closed: bool,
+    /// The waiter count at which the next registration sweeps abandoned raw
+    /// receivers. Doubling it relative to the survivors keeps the sweep
+    /// amortised O(1) per registration and the map O(live requests).
+    sweep_at: usize,
+}
+
+impl Pending {
+    fn new() -> Self {
+        Self {
+            waiters: HashMap::new(),
+            closed: false,
+            sweep_at: MIN_SWEEP,
+        }
+    }
 }
 
 /// State shared by a [`Connection`], its clones and the two transport tasks.
@@ -141,13 +170,17 @@ struct Shared {
     /// close that lands between the writer's own check and its await would
     /// leave the task parked for ever on a connection nobody can use.
     closed: watch::Sender<bool>,
+    /// Mints request ids. Monotonic, so an id is never reused on this
+    /// connection and a late response can only ever match its own request.
+    next_id: AtomicI64,
 }
 
 impl Shared {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            pending: Mutex::new(Pending::default()),
+            pending: Mutex::new(Pending::new()),
             closed: watch::channel(false).0,
+            next_id: AtomicI64::new(1),
         })
     }
 
@@ -168,6 +201,11 @@ impl Shared {
         if pending.closed {
             return None;
         }
+        if pending.waiters.len() >= pending.sweep_at {
+            // A sender whose receiver was dropped can never deliver anything.
+            pending.waiters.retain(|_, waiter| !waiter.is_closed());
+            pending.sweep_at = MIN_SWEEP.max(2 * pending.waiters.len());
+        }
         let (tx, rx) = oneshot::channel();
         pending.waiters.insert(id, tx);
         Some(rx)
@@ -175,6 +213,11 @@ impl Shared {
 
     fn take(&self, id: &RequestId) -> Option<Waiter> {
         self.lock().waiters.remove(id)
+    }
+
+    /// Whether `id` was issued by this connection.
+    fn minted(&self, id: &RequestId) -> bool {
+        matches!(id, RequestId::Number(n) if *n >= 1 && *n < self.next_id.load(Ordering::Relaxed))
     }
 
     /// Marks the connection closed and fails every waiter, exactly once.
@@ -204,18 +247,53 @@ impl Shared {
 pub struct Connection {
     outgoing: mpsc::UnboundedSender<Vec<u8>>,
     shared: Arc<Shared>,
-    next_id: Arc<AtomicI64>,
+}
+
+/// Removes an awaited request's waiter if [`Connection::request`] is dropped
+/// before its response arrives. Removal by id is idempotent, so it is a no-op
+/// when a response or a close got there first.
+struct AbandonGuard<'a> {
+    shared: &'a Shared,
+    id: Option<RequestId>,
+}
+
+impl AbandonGuard<'_> {
+    fn disarm(mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for AbandonGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.shared.take(&id);
+        }
+    }
 }
 
 impl Connection {
     /// Sends a request and waits for its response.
+    ///
+    /// Cancel-safe: if this future is dropped before the response arrives —
+    /// a `tokio::time::timeout` expiring, a `select!` taking another branch —
+    /// its waiter is removed at once instead of lingering until the
+    /// connection closes, and a response that arrives later is discarded.
+    /// That is local cleanup only: nothing is sent to the engine, so whatever
+    /// the request started there is **not** cancelled.
     pub async fn request(
         &self,
         method: impl Into<String>,
         params: Option<Value>,
     ) -> Result<Value, ClientError> {
-        let rx = self.send_request(method, params)?;
-        rx.await.map_err(|_| ClientError::ConnectionClosed)?.map_err(ClientError::Rpc)
+        let (id, rx) = self.send_request_with_id(method, params)?;
+        let guard = AbandonGuard {
+            shared: &self.shared,
+            id: Some(id),
+        };
+        let outcome = rx.await;
+        // Whatever resolved the receiver already removed the waiter.
+        guard.disarm();
+        outcome.map_err(|_| ClientError::ConnectionClosed)?.map_err(ClientError::Rpc)
     }
 
     /// Sends a request and returns a future for its response without awaiting,
@@ -225,16 +303,29 @@ impl Connection {
     /// a closed connection refuses without touching the wire, and a frame the
     /// writer can no longer accept closes the connection rather than leaving
     /// its waiter in a map nothing will drain.
+    ///
+    /// Dropping the returned receiver abandons the request locally: its
+    /// registration is reclaimed by a later amortised sweep, and a response
+    /// that still arrives is discarded. The engine is not told, so the remote
+    /// work is **not** cancelled.
     pub fn send_request(
         &self,
         method: impl Into<String>,
         params: Option<Value>,
     ) -> Result<oneshot::Receiver<Result<Value, ResponseError>>, ClientError> {
-        let id = RequestId::Number(self.next_id.fetch_add(1, Ordering::Relaxed));
+        self.send_request_with_id(method, params).map(|(_, rx)| rx)
+    }
+
+    fn send_request_with_id(
+        &self,
+        method: impl Into<String>,
+        params: Option<Value>,
+    ) -> Result<(RequestId, oneshot::Receiver<Result<Value, ResponseError>>), ClientError> {
+        let id = RequestId::Number(self.shared.next_id.fetch_add(1, Ordering::Relaxed));
         let request = Request::new(id.clone(), method, params);
         let bytes = serde_json::to_vec(&request)?;
 
-        let Some(rx) = self.shared.register(id) else {
+        let Some(rx) = self.shared.register(id.clone()) else {
             return Err(ClientError::ConnectionClosed);
         };
 
@@ -246,7 +337,7 @@ impl Connection {
             self.shared.close();
             return Err(ClientError::ConnectionClosed);
         }
-        Ok(rx)
+        Ok((id, rx))
     }
 
     /// Sends a one-way notification.
@@ -289,6 +380,13 @@ impl Connection {
     pub fn close(&self) {
         self.shared.close();
     }
+
+    /// How many requests are still registered for a response. Diagnostics
+    /// and tests only.
+    #[doc(hidden)]
+    pub fn pending_requests(&self) -> usize {
+        self.shared.lock().waiters.len()
+    }
 }
 
 /// The background tasks servicing a [`Connection`].
@@ -314,7 +412,6 @@ where
     let connection = Connection {
         outgoing: outgoing_tx.clone(),
         shared: Arc::clone(&shared),
-        next_id: Arc::new(AtomicI64::new(1)),
     };
 
     let writer_task = tokio::spawn(write_loop(writer, outgoing_rx, Arc::clone(&shared)));
@@ -437,6 +534,12 @@ fn dispatch(
         Message::Response(response) => match shared.take(&response.id) {
             Some(tx) => {
                 let _ = tx.send(response.into_result());
+            }
+            // An id this connection minted is a request that was abandoned
+            // locally (or answered twice): expected after a timeout, so not
+            // worth a warning. Anything else is the peer misbehaving.
+            None if shared.minted(&response.id) => {
+                tracing::debug!(id = %response.id, "late response for an abandoned request")
             }
             None => tracing::warn!(id = %response.id, "response for an unknown request id"),
         },
@@ -1030,6 +1133,159 @@ mod tests {
             _ = future => panic!("a silent peer answered"),
             _ = std::future::ready(()) => {}
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_requests_release_their_waiters() {
+        let (connection, _engine_out) = silent_harness();
+
+        for _ in 0..1_000 {
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_millis(1),
+                connection.request("x", None),
+            )
+            .await;
+            assert!(outcome.is_err(), "a silent peer answered");
+        }
+
+        assert_eq!(connection.pending_requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropped_raw_receivers_are_swept_rather_than_accumulated() {
+        let (connection, _engine_out) = silent_harness();
+
+        for _ in 0..1_000 {
+            drop(connection.send_request("x", None).expect("send"));
+        }
+
+        let pending = connection.pending_requests();
+        assert!(pending <= 128, "{pending} abandoned receivers are still registered");
+    }
+
+    #[tokio::test]
+    async fn a_live_raw_receiver_survives_a_sweep() {
+        let (connection, _inbound, mut engine_out, mut engine_in) = harness();
+        let live = connection.send_request("live", None).expect("send live");
+        let live_id = engine_in.read_frame().await["id"].clone();
+        for _ in 0..1_000 {
+            drop(connection.send_request("x", None).expect("send"));
+            let _ = engine_in.read_frame().await;
+        }
+
+        write_frame(
+            &mut engine_out,
+            json!({ "jsonrpc": "2.0", "id": live_id, "result": "kept" }),
+        )
+        .await;
+        let outcome = within("the live request", live).await.expect("still registered");
+        assert_eq!(outcome.expect("ok"), json!("kept"));
+    }
+
+    #[tokio::test]
+    async fn a_late_reply_to_an_abandoned_request_cannot_answer_a_newer_one() {
+        let (connection, _inbound, mut engine_out, mut engine_in) = harness();
+
+        abandon_after_one_poll(connection.request("a", None)).await;
+        let sent_a = engine_in.read_frame().await;
+        assert_eq!(connection.pending_requests(), 0, "the abandoned waiter was kept");
+
+        let call_b = tokio::spawn({
+            let connection = connection.clone();
+            async move { connection.request("b", None).await }
+        });
+        let sent_b = engine_in.read_frame().await;
+        assert_ne!(sent_a["id"], sent_b["id"]);
+
+        write_frame(
+            &mut engine_out,
+            json!({ "jsonrpc": "2.0", "id": sent_a["id"], "result": "A" }),
+        )
+        .await;
+        write_frame(
+            &mut engine_out,
+            json!({ "jsonrpc": "2.0", "id": sent_b["id"], "result": "B" }),
+        )
+        .await;
+
+        let result = within("request b", call_b).await.expect("join").expect("b");
+        assert_eq!(result, json!("B"));
+        assert_eq!(connection.pending_requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn closing_after_abandonment_fails_only_the_live_request_once() {
+        let (connection, _inbound, _engine_out, mut engine_in) = harness();
+
+        for _ in 0..10 {
+            abandon_after_one_poll(connection.request("gone", None)).await;
+            drop(connection.send_request("gone", None).expect("send"));
+        }
+        let live_raw = connection.send_request("live", None).expect("send live");
+        let live_call = tokio::spawn({
+            let connection = connection.clone();
+            async move { connection.request("live", None).await }
+        });
+        for _ in 0..22 {
+            let _ = engine_in.read_frame().await;
+        }
+
+        connection.close();
+        connection.close();
+
+        let raw = within("the live raw request", live_raw)
+            .await
+            .expect("a close answers rather than drops")
+            .expect_err("a close is not a result");
+        assert!(raw.message.contains("closed before responding"), "{raw:?}");
+        let call = within("the live request", live_call).await.expect("join");
+        assert!(
+            matches!(&call, Err(ClientError::Rpc(e)) if e.message.contains("closed before responding")),
+            "{call:?}"
+        );
+        assert_eq!(connection.pending_requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_request_whose_response_already_arrived_is_harmless() {
+        let (connection, _inbound, mut engine_out, mut engine_in) = harness();
+
+        let mut call = Box::pin(connection.request("a", None));
+        tokio::select! {
+            biased;
+            _ = &mut call => panic!("answered before the engine replied"),
+            _ = std::future::ready(()) => {}
+        }
+        let sent = engine_in.read_frame().await;
+        write_frame(
+            &mut engine_out,
+            json!({ "jsonrpc": "2.0", "id": sent["id"], "result": "late" }),
+        )
+        .await;
+        // The response is in the channel once dispatch has taken the waiter;
+        // the future has not observed it yet.
+        within("the response dispatch", async {
+            while connection.pending_requests() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        drop(call);
+        assert_eq!(connection.pending_requests(), 0);
+
+        // The connection is still usable afterwards.
+        let next = tokio::spawn({
+            let connection = connection.clone();
+            async move { connection.request("b", None).await }
+        });
+        let sent = engine_in.read_frame().await;
+        write_frame(
+            &mut engine_out,
+            json!({ "jsonrpc": "2.0", "id": sent["id"], "result": "B" }),
+        )
+        .await;
+        assert_eq!(within("request b", next).await.expect("join").expect("b"), json!("B"));
     }
 
     #[tokio::test]
