@@ -32,6 +32,26 @@ use coda_proto::state::StateSnapshot;
 use super::serve::ReadFailure;
 use super::App;
 use crate::api;
+use crate::surface::SurfaceAction;
+use crate::transcript::NoticeLevel;
+
+/// The most engine-bound actions held while a read is in flight.
+pub(in crate::app) const MAX_DEFERRED: usize = 16;
+
+/// What the user is told while an action of theirs waits for the engine.
+const WAITING: &str = "Waiting for the engine; your action will run when it answers.";
+
+/// An engine-bound action the user took while a read was in flight, held so
+/// it reaches the engine after the read rather than alongside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::app) enum Deferred {
+    /// A submitted draft, with the pastes it carried.
+    Submit { text: String, pastes: u32 },
+    /// Work a surface asked for.
+    Surface(SurfaceAction),
+    /// Ctrl+B: send the running foreground work to the background.
+    BackgroundNow,
+}
 
 /// The answer to one reconciliation read, already bounded and classified.
 pub(in crate::app) enum SettleReply {
@@ -120,12 +140,14 @@ impl App {
     }
 
     /// The loop's end-of-iteration reconciliation, without waiting on the
-    /// engine: nothing while a read is in flight, otherwise the next owed
-    /// read is issued.
+    /// engine: nothing while a read is in flight; otherwise whatever the user
+    /// did while the last one was in flight runs first, in order, and then
+    /// the next owed read is issued.
     pub(in crate::app) async fn settle_step(&mut self, now: Instant) {
         if self.settle_op.is_some() {
             return;
         }
+        self.run_deferred().await;
         self.start_settle(now).await;
     }
 
@@ -174,5 +196,99 @@ impl App {
             SettleContext::History { .. } => self.needs_rehydrate = true,
             SettleContext::PendingMessages => self.needs_pending_messages = true,
         }
+    }
+
+    // -- Engine-bound actions taken while a read is in flight ----------------
+    //
+    // Deferred, never dropped and never sent alongside the read: each runs
+    // after it, through exactly the path it would have taken a moment later.
+    // Nothing is replayed automatically once it has run.
+
+    /// Holds a submitted draft, or puts it back when too much is waiting.
+    pub(in crate::app) fn defer_submission(&mut self, text: String, pastes: u32) {
+        if self.deferred.len() >= MAX_DEFERRED {
+            self.composer.set_text(text);
+            self.pastes_since_submit = pastes;
+            self.refused_deferral("your message is back in the composer");
+            return;
+        }
+        self.hold(Deferred::Submit { text, pastes });
+    }
+
+    /// Performs a surface's request now, or after the read in flight when it
+    /// needs the engine.
+    pub(in crate::app) async fn surface_action(&mut self, action: SurfaceAction) {
+        if self.accepts_engine_input() || runs_locally(&action) {
+            self.apply_surface_action(action).await;
+            return;
+        }
+        // One decision per prompt: a second answer pressed while the first
+        // waits would otherwise land on whatever prompt comes next.
+        let answers = |held: &Deferred| {
+            matches!(held, Deferred::Surface(SurfaceAction::AnswerPrompt { .. }))
+        };
+        let action = Deferred::Surface(action);
+        if self.deferred.contains(&action) || (answers(&action) && self.deferred.iter().any(answers)) {
+            self.hint(WAITING);
+            return;
+        }
+        if self.deferred.len() >= MAX_DEFERRED {
+            self.refused_deferral("that action was not run");
+            return;
+        }
+        self.hold(action);
+    }
+
+    /// Ctrl+B now, or after the read in flight.
+    pub(in crate::app) async fn request_background_now(&mut self) {
+        if self.accepts_engine_input() {
+            self.background_now().await;
+        } else if self.deferred.contains(&Deferred::BackgroundNow) {
+            self.hint(WAITING);
+        } else if self.deferred.len() >= MAX_DEFERRED {
+            self.refused_deferral("that action was not run");
+        } else {
+            self.hold(Deferred::BackgroundNow);
+        }
+    }
+
+    fn hold(&mut self, action: Deferred) {
+        self.deferred.push_back(action);
+        self.hint(WAITING);
+    }
+
+    fn refused_deferral(&mut self, outcome: &str) {
+        self.notice(
+            format!("Too many actions are still waiting for the engine; {outcome}."),
+            NoticeLevel::Warning,
+        );
+    }
+
+    /// Runs what was held, first in first out, each awaited as it always is.
+    async fn run_deferred(&mut self) {
+        while self.settle_op.is_none() {
+            let Some(action) = self.deferred.pop_front() else { break };
+            match action {
+                Deferred::Submit { text, pastes } => self.submit_text(text, pastes).await,
+                Deferred::Surface(action) => self.apply_surface_action(action).await,
+                Deferred::BackgroundNow => self.background_now().await,
+            }
+        }
+    }
+}
+
+/// Whether a surface's request is this client's own business — a file, the
+/// clipboard, a notice, another surface — and so never waits for the engine.
+fn runs_locally(action: &SurfaceAction) -> bool {
+    match action {
+        SurfaceAction::SaveSettings
+        | SurfaceAction::PasteIntoPrompt
+        | SurfaceAction::CancelAuth
+        | SurfaceAction::NewMcpServer
+        | SurfaceAction::ExplainScheduleCreation
+        | SurfaceAction::ExplainSkillToggle
+        | SurfaceAction::LinkAction { .. } => true,
+        SurfaceAction::Browser { intent, .. } => !matches!(intent, crate::overlay::Intent::Reload),
+        _ => false,
     }
 }

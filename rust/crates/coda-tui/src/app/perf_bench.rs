@@ -287,27 +287,43 @@ async fn shell_escape_stall() {
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long one loop step keeps the UI owner from reading input when the
-/// engine never answers `session/getHistory`: the reconciliation the loop
-/// runs at the end of every iteration, awaited in place.
+/// engine never answers `session/getHistory`: issuing the read the loop owes
+/// at the end of an iteration, then handling a keystroke while it is in
+/// flight. The read itself is never awaited by the loop.
 #[tokio::test]
 #[ignore = "benchmark; run in release with --ignored --nocapture"]
 async fn settle_stall() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
     let mut harness = super::serve::tests::app_pump(AccessMode::TrustedLocal, |method, _| {
         (method != "session/getHistory").then(|| Ok(json!({})))
     });
     let app = &mut harness.app;
     app.metadata_timeout = SETTLE_TIMEOUT;
+    let snapshot = serde_json::from_value(super::serve::tests::snapshot_value(0, 0, 100))
+        .expect("a snapshot");
+    app.view.apply_snapshot(&snapshot);
     app.needs_resync = false;
     app.needs_pending_messages = false;
     app.needs_rehydrate = true;
 
     let start = Instant::now();
-    app.settle_with_engine_at(Instant::now()).await;
-    let blocked = start.elapsed();
+    app.start_settle(Instant::now()).await;
+    let issued = start.elapsed();
+    let key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+    let typed = Instant::now();
+    app.apply_input(crate::input::InputAction::Key(key)).await;
+    let typed = typed.elapsed();
+    let blocked = issued + typed;
 
+    assert!(app.settle_op.is_some(), "the read is still in flight");
+    assert_eq!(app.composer.text(), "x");
     eprintln!(
-        "BENCH settle_stall blocked_ms={} timeout_ms={}",
+        "BENCH settle_stall blocked_ms={} blocked_us={} issue_us={} key_us={} timeout_ms={}",
         blocked.as_millis(),
+        blocked.as_micros(),
+        issued.as_micros(),
+        typed.as_micros(),
         SETTLE_TIMEOUT.as_millis()
     );
 }

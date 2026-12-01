@@ -260,6 +260,8 @@ pub struct App {
     pub(crate) metadata_timeout: Duration,
     /// The reconciliation read in flight, at most one; see `app/settle.rs`.
     settle_op: Option<settle::SettleOp>,
+    /// Engine-bound actions taken while that read was in flight, in order.
+    deferred: std::collections::VecDeque<settle::Deferred>,
     /// The engine's own configuration catalogue, when it has been read.
     pub(crate) config_catalog: Option<coda_proto::config::ConfigDescribeResult>,
     /// How long a deliberate stop waits for the engine to go away before it
@@ -635,7 +637,7 @@ impl App {
                 }
                 StackOutcome::Action(action) => {
                     self.dirty = true;
-                    self.apply_surface_action(action).await;
+                    self.surface_action(action).await;
                     return;
                 }
                 StackOutcome::Ignored => {}
@@ -720,7 +722,9 @@ impl App {
             }
 
             Action::HistoryPrevious => {
-                if self.recall_pending_into_composer().await {
+                // The engine recall is an RPC; while a read is in flight Up
+                // stays local rather than waiting behind it.
+                if self.accepts_engine_input() && self.recall_pending_into_composer().await {
                     return;
                 }
                 if self.recall_unsent_into_composer() {
@@ -781,7 +785,7 @@ impl App {
                 self.armed = None;
                 self.interrupt();
             }
-            Action::BackgroundNow => self.background_now().await,
+            Action::BackgroundNow => self.request_background_now().await,
             Action::Arm(chord) => {
                 self.armed = Some((chord, std::time::Instant::now()));
                 let hint_text = match chord {

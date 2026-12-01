@@ -9,6 +9,9 @@ use crate::state::UiEvent;
 use crate::transcript::NoticeLevel;
 
 impl App {
+    /// Takes the draft out of the composer and submits it — or, while a
+    /// reconciliation read is in flight, holds it to be submitted, exactly
+    /// the same way, once the read completes.
     pub(super) async fn submit(&mut self) {
         let text = self.composer.take_submission();
         if text.trim().is_empty() {
@@ -16,6 +19,16 @@ impl App {
             return;
         }
         let pastes = std::mem::take(&mut self.pastes_since_submit);
+        if !self.accepts_engine_input() {
+            self.defer_submission(text, pastes);
+            return;
+        }
+        self.submit_text(text, pastes).await;
+    }
+
+    /// Submits a draft already taken from the composer, carrying `pastes`
+    /// pastes.
+    pub(super) async fn submit_text(&mut self, text: String, pastes: u32) {
         let record_paste = |submission: &'static str| {
             if pastes > 0 {
                 coda_diagnostics::record(coda_diagnostics::Event::PasteDraftSubmitted {

@@ -4,10 +4,10 @@
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use serde_json::json;
+use serde_json::{json, Value};
 
-use super::serve::tests::{app_pump, notices, snapshot_value, Harness};
-use super::settle::{SettleContext, SettleReply};
+use super::serve::tests::{app_pump, notices, snapshot_value, warnings, Harness};
+use super::settle::{SettleContext, SettleReply, MAX_DEFERRED};
 use super::App;
 use crate::input::InputAction;
 use crate::local::AccessMode;
@@ -53,6 +53,14 @@ fn only(app: &mut App, read: &str) {
     }
 }
 
+fn prompts(harness: &Harness) -> Vec<Value> {
+    harness
+        .frames()
+        .into_iter()
+        .filter(|frame| frame["method"] == "session/prompt")
+        .collect()
+}
+
 #[tokio::test]
 async fn a_silent_history_read_does_not_block_local_input() {
     let mut harness = silent_on("session/getHistory");
@@ -82,6 +90,7 @@ async fn a_silent_history_read_does_not_block_local_input() {
     assert!(app.surfaces.is_empty(), "Esc closed the menu");
 
     assert!(app.settle_op.is_some(), "the read is still in flight");
+    assert!(app.deferred.is_empty(), "nothing local was deferred");
 }
 
 #[tokio::test]
@@ -147,4 +156,85 @@ async fn a_stale_read_is_dropped_on_engine_replacement() {
     assert!(app.settle_op.is_none());
     assert!(!app.view.is_resyncing(), "the fence is not left held");
     assert!(app.view.needs_snapshot(), "the snapshot is still owed");
+}
+
+#[tokio::test]
+async fn a_submission_during_an_in_flight_read_is_deferred_then_sent_once() {
+    let mut harness = silent_on("session/getHistory");
+    harness.app.metadata_timeout = Duration::from_millis(300);
+    only(&mut harness.app, "history");
+    harness.app.start_settle(Instant::now()).await;
+
+    harness.app.composer.set_text("hi");
+    promptly("submitting", harness.app.apply_input(key(KeyCode::Enter))).await;
+    harness.settle_wire().await;
+
+    assert!(prompts(&harness).is_empty(), "nothing is sent alongside the read");
+    assert_eq!(harness.app.deferred.len(), 1);
+    assert!(harness.app.composer.is_empty(), "the draft was taken, as on any submission");
+    let hint = harness.app.state.hints.current(Instant::now()).unwrap_or_default().to_owned();
+    assert!(hint.contains("Waiting for the engine"), "the wait is visible: {hint:?}");
+
+    let answer = reply(&mut harness.app).await;
+    harness.app.on_settle_reply(answer);
+    harness.app.settle_step(Instant::now()).await;
+    harness.app.settle_step(Instant::now()).await;
+    harness.settle_wire().await;
+
+    let sent = prompts(&harness);
+    assert_eq!(sent.len(), 1, "sent exactly once: {sent:?}");
+    assert_eq!(sent[0]["params"]["text"], "hi");
+    assert!(harness.app.deferred.is_empty());
+}
+
+#[tokio::test]
+async fn deferred_queue_is_bounded() {
+    let mut harness = silent_on("session/getHistory");
+    let app = &mut harness.app;
+    app.metadata_timeout = Duration::from_secs(5);
+    only(app, "history");
+    app.start_settle(Instant::now()).await;
+
+    for index in 0..MAX_DEFERRED {
+        app.composer.set_text(format!("message {index}"));
+        app.apply_input(key(KeyCode::Enter)).await;
+    }
+    assert_eq!(app.deferred.len(), MAX_DEFERRED);
+
+    app.composer.set_text("one too many");
+    app.apply_input(key(KeyCode::Enter)).await;
+    assert_eq!(app.deferred.len(), MAX_DEFERRED, "the queue does not grow");
+    assert_eq!(app.composer.text(), "one too many", "the draft is put back");
+    let warnings = warnings(app);
+    assert!(
+        warnings.iter().any(|w| w.contains("still waiting for the engine")),
+        "the refusal is visible: {warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn engine_bound_surface_actions_wait_and_local_ones_do_not() {
+    use crate::surface::SurfaceAction;
+    let mut harness = silent_on("session/getHistory");
+    let app = &mut harness.app;
+    app.metadata_timeout = Duration::from_secs(5);
+    only(app, "history");
+    app.start_settle(Instant::now()).await;
+
+    promptly("a local action", app.surface_action(SurfaceAction::ExplainSkillToggle)).await;
+    assert!(app.deferred.is_empty(), "a notice does not wait for the engine");
+    assert!(notices(app).iter().any(|n| n.contains("SKILL.md")));
+
+    let delete = SurfaceAction::DeleteSchedule("nightly".into());
+    promptly("an engine action", app.surface_action(delete.clone())).await;
+    promptly("the same action again", app.surface_action(delete)).await;
+    assert_eq!(app.deferred.len(), 1, "an equivalent request is held once");
+
+    let answer = |allowed| SurfaceAction::AnswerPrompt { allowed, answer: None };
+    promptly("an answer", app.surface_action(answer(true))).await;
+    promptly("a second answer", app.surface_action(answer(false))).await;
+    assert_eq!(app.deferred.len(), 2, "one decision per prompt");
+
+    promptly("Ctrl+B", app.request_background_now()).await;
+    assert_eq!(app.deferred.len(), 3);
 }

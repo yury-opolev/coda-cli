@@ -1695,6 +1695,7 @@ impl App {
             access_mode,
             metadata_timeout: DEFAULT_METADATA_TIMEOUT,
             settle_op: None,
+            deferred: Default::default(),
             config_catalog: None,
             shutdown_grace: super::SHUTDOWN_GRACE,
             armed: None,
