@@ -449,12 +449,39 @@ impl App {
     /// replacement while already connected is still a different process, with
     /// no turn of its own, and the screen has to say so.
     pub(in crate::app) fn set_engine_connected(&mut self, connected: bool) {
+        // Whatever was being read belongs to the connection this replaces or
+        // closes; its answer must never land on what comes next.
+        self.abandon_settle(!connected);
         self.engine_connected = connected;
         self.apply(if connected {
             UiEvent::EngineAdopted
         } else {
             UiEvent::EngineDisconnected
         });
+    }
+
+    /// Swaps a staged restart in, replacing the loop's `inbound` stream.
+    ///
+    /// Called between iterations — after the select and again after the
+    /// settle step, which can run a deferred `/model` or `/resume` — so the
+    /// stream is never replaced mid-await and nothing uses the new connection
+    /// while the old engine's frames could still be read. A turn still
+    /// finishing stops at the staged restart first: its backlog belongs to
+    /// the stream being replaced.
+    pub(in crate::app) async fn swap_in_restarted(
+        &mut self,
+        inbound: &mut tokio::sync::mpsc::UnboundedReceiver<coda_client::Inbound>,
+    ) {
+        if self.restarted.is_none() {
+            return;
+        }
+        self.continue_finish(inbound);
+        let Some((engine, next_inbound)) = self.restarted.take() else { return };
+        self.abandon_settle(false);
+        *inbound = next_inbound;
+        if let Some(previous) = self.owned_engine.replace(engine) {
+            let _ = previous.shutdown(super::SHUTDOWN_GRACE).await;
+        }
     }
 
     /// Whether an action that would start an engine may run right now.

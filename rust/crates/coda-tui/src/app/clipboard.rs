@@ -194,7 +194,7 @@ impl App {
                 }
                 StackOutcome::Action(action) => {
                     self.dirty = true;
-                    self.apply_surface_action(action).await;
+                    self.surface_action(action).await;
                     return;
                 }
                 StackOutcome::Ignored => {}

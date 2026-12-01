@@ -3,7 +3,9 @@
 //! Terminal input and engine notifications arrive on independent channels and
 //! are funnelled into the same reducer, so ordering between a keystroke and a
 //! streamed token is explicit. Rendering happens once per iteration, only when
-//! something actually changed.
+//! something actually changed. Reads the loop owes the engine are kept in
+//! flight next to the terminal rather than awaited (`app/settle.rs`), so a
+//! silent engine never holds typing, scrolling or a menu.
 
 use std::time::Duration;
 
@@ -50,10 +52,17 @@ mod timeline_tests;
 mod queue;
 mod serve;
 mod settings;
+mod settle;
+#[cfg(test)]
+mod settle_tests;
 mod shell;
 mod shutdown;
 mod startup_cli;
+mod submit;
 mod task_controls;
+mod turn_finish;
+#[cfg(test)]
+mod drain_tests;
 mod usage;
 
 use crate::config::{self, Paths};
@@ -245,10 +254,14 @@ pub struct App {
     pub(crate) pending_messages_recovery: serve::Recovery,
     /// Whether this client may maintain the engine-adjacent files itself.
     pub(crate) access_mode: crate::local::AccessMode,
-    /// How long the UI waits for one engine read before treating the silence
-    /// as a failure. A field rather than a constant so the bound is visible
-    /// where the loop is, and drivable in a test without sleeping through it.
+    /// How long one engine read may stay silent before it counts as a failure.
+    /// The loop's own reconciliation reads are kept in flight under this bound
+    /// (`app/settle.rs`) rather than awaited, so it never holds the keyboard.
     pub(crate) metadata_timeout: Duration,
+    /// The reconciliation read in flight, at most one; see `app/settle.rs`.
+    settle_op: Option<settle::SettleOp>,
+    /// Engine-bound actions taken while that read was in flight, in order.
+    deferred: std::collections::VecDeque<settle::Deferred>,
     /// The engine's own configuration catalogue, when it has been read.
     pub(crate) config_catalog: Option<coda_proto::config::ConfigDescribeResult>,
     /// How long a deliberate stop waits for the engine to go away before it
@@ -269,6 +282,9 @@ pub struct App {
     engine_command: EngineCommand,
     /// A freshly started engine waiting for the run loop to swap it in.
     restarted: Option<(Engine, mpsc::UnboundedReceiver<Inbound>)>,
+    /// A turn whose outcome arrived and whose queued frames are still being
+    /// applied, a bounded chunk per loop step.
+    pending_finish: Option<turn_finish::PendingFinish>,
     /// Images staged by `/image`/clipboard paste; identified by marker, not position.
     staged_images: Vec<image::StagedImage>,
     /// The editor an open terminal paste was aimed at when it began, keyed by
@@ -334,6 +350,8 @@ pub struct App {
     auth_port: crate::local::auth::AuthPort,
     /// Side questions (`/btw`) in flight and the channel their answers return on.
     asides: aside::Asides,
+    /// The running `!` command and the channel its output returns on.
+    shell_jobs: shell::ShellJobs,
     /// `/mcp login|logout` requests in flight and the channel their outcomes return on.
     mcp_auth: mcp_auth::McpAuthRequests,
     /// Where opening and copying a link actually happen; replaced in tests.
@@ -393,6 +411,7 @@ impl App {
         started_at: std::time::Instant,
     ) -> crate::exit::InteractiveExit {
         let deadline = tokio::time::Instant::now() + self.shutdown_grace;
+        self.shell_jobs.abort();
         let close_result = self.close_out(deadline).await;
         let stop_result = self.stop_owned_engines(deadline).await;
         // Only a failed cleanup leaves the save unconfirmed; a run that failed
@@ -416,6 +435,7 @@ impl App {
         let mut auth_events = self.auth.take_events();
         let mut aside_replies = self.asides.take_replies();
         let mut mcp_auth_replies = self.mcp_auth.take_replies();
+        let mut shell_replies = self.shell_jobs.take_replies();
 
         // The screen first, before anything off this machine is awaited. The
         // model list is a round-trip and the preflight opens a credential
@@ -437,6 +457,9 @@ impl App {
             let frame_deadline = self.frame_deadline.unwrap_or_else(|| {
                 tokio::time::Instant::now() + Duration::from_secs(86400)
             });
+            // False while a reconciliation read is in flight: everything the
+            // engine orders waits behind it, as it did when reads were awaited.
+            let engine_input = self.accepts_engine_input();
 
             tokio::select! {
                 // Engine notifications and server-initiated requests.
@@ -444,8 +467,10 @@ impl App {
                 // Guarded: after a deliberate disconnection the channel is
                 // closed and `recv` answers `None` immediately and forever,
                 // which would spin the loop at full speed while reporting a
-                // disconnection the user asked for.
-                message = inbound.recv(), if self.engine_connected => match message {
+                // disconnection the user asked for. Paused while a turn is
+                // finishing: frames that arrived after its outcome belong
+                // after it.
+                message = inbound.recv(), if self.engine_connected && self.pending_finish.is_none() && engine_input => match message {
                     Some(message) => self.on_inbound(message),
                     None => {
                         self.set_engine_connected(false);
@@ -456,13 +481,22 @@ impl App {
                 },
 
                 // An authentication task has something to report.
-                Some(event) = auth_events.recv() => self.on_auth_event(event).await,
+                Some(event) = auth_events.recv(), if engine_input => self.on_auth_event(event).await,
 
                 // A `/btw` side question was answered.
-                Some(reply) = aside_replies.recv() => self.on_aside_reply(reply),
+                Some(reply) = aside_replies.recv(), if engine_input => self.on_aside_reply(reply),
 
                 // A `/mcp login|logout` finished.
-                Some(reply) = mcp_auth_replies.recv() => self.on_mcp_auth_reply(reply),
+                Some(reply) = mcp_auth_replies.recv(), if engine_input => self.on_mcp_auth_reply(reply),
+
+                // A `!` command finished. Not engine-ordered, so never held
+                // behind a read: the slot frees as soon as the command ends.
+                Some(reply) = shell_replies.recv() => self.on_shell_reply(reply),
+
+                // The reconciliation read in flight has its answer (or its bound).
+                Some(reply) = OptionFuture::from(self.settle_op.as_mut().map(|op| op.future.as_mut())) => {
+                    self.on_settle_reply(reply);
+                }
 
                 // Terminal input.
                 action = crate::terminal::read_input() => match action {
@@ -471,7 +505,15 @@ impl App {
                 },
 
                 // A turn finished (delivered via the mpsc relay from the turn branch below).
-                Some(outcome) = turn_rx.recv() => self.finish_turn(&mut inbound, outcome),
+                Some(outcome) = turn_rx.recv(), if self.pending_finish.is_none() && engine_input => {
+                    self.finish_turn(&mut inbound, outcome);
+                }
+
+                // The next chunk of a finishing turn's backlog; always ready,
+                // so input and redraws interleave with it rather than wait.
+                () = std::future::ready(()), if self.pending_finish.is_some() && engine_input => {
+                    self.continue_finish(&mut inbound);
+                }
 
                 // The outstanding session/prompt oneshot resolves.
                 //
@@ -481,7 +523,7 @@ impl App {
                 // another branch woke the loop, which could leave the TUI stuck
                 // in the "working" state if the engine responded but no other
                 // event arrived.
-                Some(result) = OptionFuture::from(self.turn.as_mut()) => {
+                Some(result) = OptionFuture::from(self.turn.as_mut()), if engine_input => {
                     self.turn = None;
                     // result: Result<Result<Value,ResponseError>, RecvError>.
                     // Flatten into Result<Value, ClientError>.
@@ -502,7 +544,7 @@ impl App {
                 // the fact only runs when something *else* wakes the loop, and
                 // an idle session waiting to be told its stop failed would
                 // never produce that something else.
-                Some(result) = OptionFuture::from(self.interrupt_ack.as_mut()) => {
+                Some(result) = OptionFuture::from(self.interrupt_ack.as_mut()), if engine_input => {
                     self.interrupt_ack = None;
                     interrupt::settle(&mut *self, result);
                 }
@@ -510,22 +552,22 @@ impl App {
 
             // A restart stages a new engine; swap it in between iterations so
             // the inbound stream is never replaced mid-await.
-            if let Some((engine, next_inbound)) = self.restarted.take() {
-                let previous = std::mem::replace(&mut self.owned_engine, Some(engine));
-                inbound = next_inbound;
-                if let Some(previous) = previous {
-                    let _ = previous.shutdown(SHUTDOWN_GRACE).await;
-                }
-            }
+            self.swap_in_restarted(&mut inbound).await;
 
             if self.state.should_quit {
                 break;
             }
             // Whatever the event fence asked for: a snapshot after a gap or a
-            // reset, a rehydration after the conversation was replaced. Done
-            // here, between iterations, so no RPC is awaited while an inbound
-            // frame is half-processed.
-            self.settle_with_engine().await;
+            // reset, a rehydration after the conversation was replaced. Issued
+            // here, between iterations, so no read starts while an inbound
+            // frame is half-processed — nor while a turn's backlog is still
+            // being applied. Never awaited: the read stays in flight and the
+            // select above completes it, so a silent engine costs no input.
+            if self.pending_finish.is_none() {
+                self.settle_step(std::time::Instant::now()).await;
+                // A held `/model` or `/resume` may have staged a restart.
+                self.swap_in_restarted(&mut inbound).await;
+            }
             self.tick_spinner();
             // A tick that moves the displayed second changes the transcript's
             // revision, which is what lays it out again.
@@ -541,36 +583,6 @@ impl App {
     }
 
     // -- Engine -------------------------------------------------------------
-
-    /// Ends the turn, but only after the engine frames already queued have
-    /// been applied.
-    ///
-    /// The transport queues all of a turn's notifications *before* it
-    /// resolves `session/prompt`, so the turn's trailing frames are all
-    /// already in `inbound` when the outcome arrives. The event loop's select
-    /// is unbiased and applies one inbound frame per iteration, so on a fast
-    /// stream it can pick the outcome while the reply's last deltas are still
-    /// queued; finishing first closes the reply and those deltas open a
-    /// second assistant block, splitting one reply mid-word.
-    ///
-    /// Drained here rather than by biasing the select: a biased select would
-    /// starve keyboard input for as long as a backlog lasts. The drain takes
-    /// at most the frames queued on entry; anything arriving meanwhile goes
-    /// through the loop's normal `recv`, so a steady stream of unrelated
-    /// notifications cannot stall the UI. Stops early on a disconnection (the
-    /// loop's `recv` reports it) or a staged restart (frames from the engine
-    /// being replaced are never applied).
-    fn finish_turn(&mut self, inbound: &mut mpsc::UnboundedReceiver<Inbound>, outcome: TurnOutcome) {
-        let queued = inbound.len();
-        for _ in 0..queued {
-            if !self.engine_connected || self.restarted.is_some() {
-                break;
-            }
-            let Ok(message) = inbound.try_recv() else { break };
-            self.on_inbound(message);
-        }
-        self.on_turn_finished(outcome);
-    }
 
     fn on_turn_finished(&mut self, outcome: TurnOutcome) {
         match outcome.result {
@@ -616,7 +628,7 @@ impl App {
                 }
                 StackOutcome::Action(action) => {
                     self.dirty = true;
-                    self.apply_surface_action(action).await;
+                    self.surface_action(action).await;
                     return;
                 }
                 StackOutcome::Ignored => {}
@@ -701,7 +713,9 @@ impl App {
             }
 
             Action::HistoryPrevious => {
-                if self.recall_pending_into_composer().await {
+                // The engine recall is an RPC; while a read is in flight Up
+                // stays local rather than waiting behind it.
+                if self.accepts_engine_input() && self.recall_pending_into_composer().await {
                     return;
                 }
                 if self.recall_unsent_into_composer() {
@@ -760,9 +774,9 @@ impl App {
 
             Action::Interrupt => {
                 self.armed = None;
-                self.interrupt();
+                self.request_interrupt();
             }
-            Action::BackgroundNow => self.background_now().await,
+            Action::BackgroundNow => self.request_background_now().await,
             Action::Arm(chord) => {
                 self.armed = Some((chord, std::time::Instant::now()));
                 let hint_text = match chord {
@@ -779,7 +793,7 @@ impl App {
                 );
                 self.dirty = true;
             }
-            Action::Quit => self.state.should_quit = true,
+            Action::Quit => self.request_quit(),
             Action::Repaint => self.request_repaint(),
             Action::Cancel => {
                 if self.composer.completion().is_active() {
@@ -816,98 +830,6 @@ impl App {
     /// Answers an open prompt.
 
     // -- Actions ------------------------------------------------------------
-
-    async fn submit(&mut self) {
-        let text = self.composer.take_submission();
-        if text.trim().is_empty() {
-            self.staged_images.clear();
-            return;
-        }
-        let pastes = std::mem::take(&mut self.pastes_since_submit);
-        let record_paste = |submission: &'static str| {
-            if pastes > 0 {
-                coda_diagnostics::record(coda_diagnostics::Event::PasteDraftSubmitted {
-                    pastes,
-                    submission,
-                });
-            }
-        };
-
-        if let Some(invocation) = commands::parse(&text) {
-            record_paste("command");
-            // Commands are dispatched without consuming staged images; the images
-            // remain for the next real user turn.
-            self.run_command(invocation).await;
-            return;
-        }
-
-        // `!cmd` is the user's own shell escape: it runs here, now, without a
-        // model round-trip. Checked after slash commands only because the two
-        // prefixes cannot collide; neither order would change behaviour.
-        if let Some(command) = shell::parse(&text) {
-            record_paste("shell");
-            shell::run_and_report(self, command).await;
-            return;
-        }
-
-        // A message typed mid-turn is steered into the running turn rather
-        // than dropped or forced to wait for it to finish.
-        let images = image::images_for_draft(&self.staged_images, &text);
-        if !self.engine_connected {
-            // The draft is put back, never sent and never queued for an
-            // automatic resend: reconnecting is a decision, and so is sending.
-            self.composer.set_text(text);
-            self.notice(
-                "Not connected to an engine, so nothing was sent. Your message is still here. \
-                 Run /provider or /login to connect.",
-                NoticeLevel::Warning,
-            );
-            return;
-        }
-        if self.state.is_busy() {
-            // An engine that predates image steering would ignore `images`
-            // and queue the text alone, so the whole draft stays here instead.
-            if !images.is_empty() && !self.view.steering_images_capable() {
-                self.composer.set_text(text);
-                self.notice(queue::IMAGES_NEED_NEWER_ENGINE, NoticeLevel::Warning);
-                return;
-            }
-            record_paste("steer");
-            self.steer(text, images).await;
-            return;
-        }
-
-        // Use the text as the displayed turn label; blank text with images
-        // still needs something in the transcript.
-        let display = if text.is_empty() {
-            "[image]".to_string()
-        } else {
-            text.clone()
-        };
-        let params = match serde_json::to_value(messages::PromptParams {
-            text: Some(text.clone()),
-            images,
-        }) {
-            Ok(params) => params,
-            Err(error) => {
-                self.composer.set_text(text);
-                self.notice(format!("Could not prepare prompt: {error}"), NoticeLevel::Error);
-                return;
-            }
-        };
-        match self.connection.send_request(method::PROMPT, Some(params)) {
-            Ok(receiver) => {
-                record_paste("prompt");
-                self.staged_images.clear();
-                self.apply(UiEvent::Submitted { text: display });
-                self.turn = Some(receiver);
-            }
-            Err(error) => {
-                self.composer.set_text(text);
-                self.notice(format!("Could not send prompt; draft retained: {error}"), NoticeLevel::Error);
-            }
-        }
-    }
 
     fn interrupt(&mut self) {
         interrupt::request(self)
@@ -1153,7 +1075,7 @@ impl App {
         ];
         for due in owed
             .into_iter()
-            .filter(|(owed, _)| *owed)
+            .filter(|(owed, _)| *owed && self.settle_op.is_none())
             .map(|(_, scheduled)| scheduled.unwrap_or(now + SETTLE_WAKE))
         {
             deadline = Some(match deadline {

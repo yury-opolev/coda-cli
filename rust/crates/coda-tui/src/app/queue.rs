@@ -93,9 +93,7 @@ impl App {
             Ok(value) => match serde_json::from_value::<SteerResult>(value) {
                 Ok(result) if result.ok => {
                     let count = images.len();
-                    if count > 0 {
-                        self.staged_images.clear();
-                    }
+                    super::image::release_sent(&mut self.staged_images, &text);
                     self.apply(UiEvent::Queued { text, id: result.message_id, images });
                     if count > 0 {
                         self.hint(format!(

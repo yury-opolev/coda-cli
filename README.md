@@ -409,6 +409,13 @@ added to the model's context. The agent has its own `run_command` tool for when
 it needs to run something. The shell matches that tool's: PowerShell on
 Windows, `sh` elsewhere — and, like it, runs non-interactively: stdin is closed,
 and on Windows the command gets a hidden console of its own instead of the TUI's.
+It runs in the background: you can keep typing and scrolling while it works, and
+its output appears when it finishes (one `!` command at a time, at most 120 s).
+
+Reads Coda makes to resynchronise with the engine (state, history, notifications) never freeze the
+input: typing, the caret, selection, scrolling and menus keep working while one is outstanding. A
+message, slash command or engine-bound menu action you submit meanwhile waits, in order, until the
+read answers (a hint says so); a message that cannot be sent then goes back into the input.
 
 > **Tip:** append `--help` (or `-h`) to any command for its usage and examples, e.g. `/model --help`.
 
