@@ -40,6 +40,8 @@ mod link_tests;
 #[cfg(test)]
 mod paste_tests;
 #[cfg(test)]
+mod perf_bench;
+#[cfg(test)]
 mod repaint_tests;
 #[cfg(test)]
 mod timeline_tests;
