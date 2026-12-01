@@ -888,7 +888,7 @@ impl UiState {
     /// Appends a delivered user message, deferring it if the transcript's
     /// tail is still open so it cannot split an in-progress reply.
     fn insert_delivered_user(&mut self, block: Block) {
-        if self.transcript.open_tail().is_some() {
+        if self.transcript.open_tail_ref().is_some() {
             self.pending_deliveries.push(block);
         } else {
             self.transcript.push(block);
@@ -1108,14 +1108,13 @@ impl UiState {
         let Some(clock) = self.thinking_clock else {
             return false;
         };
-        let Some(Block::Thinking { elapsed_ms, .. }) = self.transcript.open_tail() else {
-            self.thinking_clock = None;
-            return false;
-        };
-        let elapsed = clock.elapsed_ms(now);
-        let changed = *elapsed_ms / 1000 != elapsed / 1000;
-        *elapsed_ms = elapsed;
-        changed
+        match self.transcript.tick_open_thinking(clock.elapsed_ms(now)) {
+            Some(changed) => changed,
+            None => {
+                self.thinking_clock = None;
+                false
+            }
+        }
     }
 
     /// Puts a live reasoning row on screen for reasoning the engine says is
@@ -1136,7 +1135,7 @@ impl UiState {
         if self.assistant_buffer.is_some() {
             return;
         }
-        if matches!(self.transcript.open_tail(), Some(Block::Thinking { .. })) {
+        if matches!(self.transcript.open_tail_ref(), Some(Block::Thinking { .. })) {
             match (self.thinking_clock.as_mut(), reported_ms) {
                 (Some(clock), Some(reported)) => clock.adopt(reported, now),
                 // Live on screen with no clock behind it: a rebuilt
@@ -1170,7 +1169,7 @@ impl UiState {
     /// The live reasoning row's own state, taken before the conversation is
     /// rebuilt so a rebuild that describes the same burst can restore it.
     fn take_live_thinking(&mut self) -> Option<(ThinkingClock, bool)> {
-        let expanded = match self.transcript.open_tail() {
+        let expanded = match self.transcript.open_tail_ref() {
             Some(Block::Thinking { expanded, .. }) => *expanded,
             _ => return None,
         };
@@ -1484,7 +1483,7 @@ impl UiState {
                 // (`ThinkingComplete`/`AssistantTextComplete`/`TurnComplete`/
                 // `Error`/`LimitReached`) already flushes pending content at
                 // its own boundary and releases it then.
-                if self.transcript.open_tail().is_none() {
+                if self.transcript.open_tail_ref().is_none() {
                     self.flush_pending_agent_messages();
                 }
                 // The claim travels with the rebuild it came from: a read
@@ -1495,7 +1494,7 @@ impl UiState {
                 self.retain_parked_deliveries();
             }
         }
-        if !matches!(self.transcript.open_tail(), Some(Block::Thinking { .. })) {
+        if !matches!(self.transcript.open_tail_ref(), Some(Block::Thinking { .. })) {
             self.thinking_clock = None;
         }
     }
@@ -1634,7 +1633,7 @@ impl UiState {
                 let key = ActivityKey::from_correlation(&correlation);
                 let index = self.batch_for_new_call(&key);
                 if let Some(Block::Tools { activity, calls, .. }) =
-                    self.transcript.blocks_mut().get_mut(index)
+                    self.transcript.block_mut(index)
                 {
                     activity.calls.push(ToolCall::new(tool_name, input_json));
                     calls.push(correlation);
@@ -1647,7 +1646,7 @@ impl UiState {
             } => {
                 if let Some((block, call)) = self.locate_call(&correlation, &tool_name) {
                     if let Some(Block::Tools { activity, .. }) =
-                        self.transcript.blocks_mut().get_mut(block)
+                        self.transcript.block_mut(block)
                     {
                         if let Some(call) = activity.calls.get_mut(call) {
                             call.elapsed_ms = Some(elapsed_ms);
@@ -1666,7 +1665,7 @@ impl UiState {
                 match self.locate_call(&correlation, &tool_name) {
                     Some((block, call)) => {
                         if let Some(Block::Tools { activity, .. }) =
-                            self.transcript.blocks_mut().get_mut(block)
+                            self.transcript.block_mut(block)
                         {
                             if let Some(call) = activity.calls.get_mut(call) {
                                 call.result = Some(content);
@@ -1681,7 +1680,7 @@ impl UiState {
                         let key = ActivityKey::from_correlation(&correlation);
                         let index = self.batch_for_new_call(&key);
                         if let Some(Block::Tools { activity, calls, .. }) =
-                            self.transcript.blocks_mut().get_mut(index)
+                            self.transcript.block_mut(index)
                         {
                             let mut call = ToolCall::new(&tool_name, "{}");
                             call.result = Some(content);
@@ -2162,7 +2161,7 @@ impl UiState {
     }
 
     fn push_notification_block(&mut self, block: Block) {
-        if self.transcript.open_tail().is_some() {
+        if self.transcript.open_tail_ref().is_some() {
             self.pending_agent_messages.push(block);
         } else {
             self.transcript.push(block);
