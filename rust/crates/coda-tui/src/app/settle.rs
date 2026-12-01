@@ -41,8 +41,9 @@ pub(in crate::app) const MAX_DEFERRED: usize = 16;
 /// What the user is told while an action of theirs waits for the engine.
 const WAITING: &str = "Waiting for the engine; your action will run when it answers.";
 
-/// An engine-bound action the user took while a read was in flight, held so
-/// it reaches the engine after the read rather than alongside it.
+/// An engine-bound action the user took while a read was in flight (or a
+/// finished turn's backlog was still being applied), held so it reaches the
+/// engine after that rather than alongside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::app) enum Deferred {
     /// A submitted draft, with the pastes it carried.
@@ -141,6 +142,23 @@ impl App {
     /// fence's handling of what arrives around a read depends on that.
     pub(in crate::app) fn accepts_engine_input(&self) -> bool {
         self.settle_op.is_none()
+    }
+
+    /// Whether an engine-bound user action — a submission, a surface's
+    /// request, Ctrl+B, an interrupt — may run right now.
+    ///
+    /// Not while a read is in flight (see [`Self::accepts_engine_input`]),
+    /// and not while a finished turn's backlog is still being applied: the
+    /// screen still says the turn is running, but the engine has already
+    /// ended it, so a message would be steered into a turn that is over.
+    pub(in crate::app) fn user_actions_ready(&self) -> bool {
+        self.settle_op.is_none() && self.pending_finish.is_none()
+    }
+
+    /// Whether an engine-bound user action must be held rather than run:
+    /// it cannot run yet, or something held before it has not run yet.
+    pub(in crate::app) fn must_hold(&self) -> bool {
+        !self.user_actions_ready() || !self.deferred.is_empty()
     }
 
     /// The loop's end-of-iteration reconciliation, without waiting on the
@@ -251,7 +269,7 @@ impl App {
     /// Performs a surface's request now, or after the read in flight when it
     /// needs the engine.
     pub(in crate::app) async fn surface_action(&mut self, action: SurfaceAction) {
-        if self.accepts_engine_input() || runs_locally(&action) {
+        if !self.must_hold() || runs_locally(&action) {
             self.apply_surface_action(action).await;
             return;
         }
@@ -281,7 +299,7 @@ impl App {
 
     /// Ctrl+B now, or after the read in flight.
     pub(in crate::app) async fn request_background_now(&mut self) {
-        if self.accepts_engine_input() {
+        if !self.must_hold() {
             self.background_now().await;
         } else if self.deferred.contains(&Deferred::BackgroundNow) {
             self.hint(WAITING);
@@ -310,7 +328,7 @@ impl App {
     /// the read goes out before the next held action, as it would have
     /// between two keystrokes.
     async fn run_deferred(&mut self, now: Instant) {
-        while self.settle_op.is_none() && self.restarted.is_none() && !self.read_due(now) {
+        while self.user_actions_ready() && self.restarted.is_none() && !self.read_due(now) {
             let Some(action) = self.deferred.pop_front() else { break };
             match action {
                 Deferred::Submit { text, pastes } => {

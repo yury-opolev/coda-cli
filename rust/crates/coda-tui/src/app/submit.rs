@@ -9,9 +9,10 @@ use crate::state::UiEvent;
 use crate::transcript::NoticeLevel;
 
 impl App {
-    /// Takes the draft out of the composer and submits it — or, while a
-    /// reconciliation read is in flight, holds it to be submitted, exactly
-    /// the same way, once the read completes.
+    /// Takes the draft out of the composer and submits it — or, while
+    /// engine-bound actions must wait (a reconciliation read in flight, a
+    /// finished turn's backlog still being applied, earlier actions still
+    /// held), holds it to be submitted, exactly the same way, afterwards.
     pub(super) async fn submit(&mut self) {
         let text = self.composer.take_submission();
         if text.trim().is_empty() {
@@ -19,7 +20,7 @@ impl App {
             return;
         }
         let pastes = std::mem::take(&mut self.pastes_since_submit);
-        if !self.accepts_engine_input() {
+        if self.must_hold() {
             self.defer_submission(text, pastes);
             return;
         }

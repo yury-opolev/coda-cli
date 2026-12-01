@@ -417,3 +417,43 @@ async fn a_deferred_answer_reaches_the_prompt_it_was_given_for() {
     assert_eq!(answers[0]["id"], 61);
     assert!(harness.app.state.prompt.is_none());
 }
+
+/// A turn whose outcome arrived with a long backlog still to apply.
+fn finishing(app: &mut App) -> tokio::sync::mpsc::UnboundedReceiver<coda_client::Inbound> {
+    let (queue, mut inbound) = tokio::sync::mpsc::unbounded_channel();
+    for index in 1..=1_000 {
+        queue
+            .send(coda_client::Inbound::Notification {
+                method: "event/assistantText".into(),
+                params: Some(json!({ "delta": "x", "seq": index, "engineInstanceId": "e1" })),
+            })
+            .expect("queued");
+    }
+    app.apply(crate::state::UiEvent::Submitted { text: "go".into() });
+    app.finish_turn(&mut inbound, super::TurnOutcome { result: Ok(json!({})) });
+    assert!(app.pending_finish.is_some() && app.state.is_busy());
+    inbound
+}
+
+#[tokio::test]
+async fn a_message_sent_while_a_turn_finishes_starts_a_new_turn() {
+    let mut harness = silent_on("never");
+    harness.app.metadata_timeout = Duration::from_millis(300);
+    let mut inbound = finishing(&mut harness.app);
+
+    harness.app.composer.set_text("next");
+    harness.app.apply_input(key(KeyCode::Enter)).await;
+    harness.settle_wire().await;
+    assert_eq!(harness.app.deferred.len(), 1, "held until the turn has finished");
+    assert!(position(&methods(&harness), "session/steer").is_none(), "steered into a finished turn");
+
+    while harness.app.pending_finish.is_some() {
+        harness.app.continue_finish(&mut inbound);
+    }
+    settle_fully(&mut harness.app).await;
+    harness.settle_wire().await;
+    let sent = prompts(&harness);
+    assert_eq!(sent.len(), 1, "{:?}", methods(&harness));
+    assert_eq!(sent[0]["params"]["text"], "next");
+    assert!(position(&methods(&harness), "session/steer").is_none());
+}
