@@ -848,6 +848,56 @@ pub struct Transcript {
     /// Changes on every mutation that can change the rendered rows or the
     /// block starts. See [`Transcript::revision`].
     revision: u64,
+    /// Rows of recently rendered segments, reused while their blocks are
+    /// unchanged.
+    cache: std::cell::RefCell<RenderCache>,
+    #[cfg(test)]
+    rendered: std::cell::Cell<usize>,
+}
+
+/// What one segment of a pass is drawn as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentKind {
+    /// A run of completed tool batches drawn as one summary.
+    ToolGroup,
+    TaskCard,
+    Block,
+}
+
+/// A unit the pass renders in one go: one block, or one tool group.
+struct Segment {
+    kind: SegmentKind,
+    range: std::ops::Range<usize>,
+    /// Expanded, for a tool group or a task card.
+    flag: bool,
+}
+
+struct CacheEntry {
+    /// The revision of every block in the segment.
+    revs: Vec<u64>,
+    mode: ToolDisplayMode,
+    flag: bool,
+    kind: SegmentKind,
+    rows: Vec<RenderLine>,
+    /// The generation of the last pass that used it.
+    used: u64,
+}
+
+/// Rendered segment rows keyed by the segment's first block revision and the
+/// width; an entry is reused only when every input of its rendering matches.
+#[derive(Default)]
+struct RenderCache {
+    generation: u64,
+    entries: std::collections::HashMap<(u64, usize), CacheEntry>,
+}
+
+impl std::fmt::Debug for RenderCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenderCache")
+            .field("generation", &self.generation)
+            .field("entries", &self.entries.len())
+            .finish()
+    }
 }
 
 /// Process-wide, so a transcript assigned over another never reuses one of
@@ -1577,6 +1627,117 @@ impl Transcript {
         mode: ToolDisplayMode,
         style: TranscriptStyle,
     ) -> (Vec<RenderLine>, Vec<usize>) {
+        let mut cache = self.cache.borrow_mut();
+        cache.generation += 1;
+        let generation = cache.generation;
+        let pass = self.layout_pass(style, mode, |segment, rows| {
+            let key = (self.revs[segment.range.start], width);
+            let revs = &self.revs[segment.range.clone()];
+            match cache.entries.get_mut(&key) {
+                Some(entry)
+                    if entry.kind == segment.kind
+                        && entry.mode == mode
+                        && entry.flag == segment.flag
+                        && entry.revs == revs =>
+                {
+                    entry.used = generation;
+                    rows.extend(entry.rows.iter().cloned());
+                }
+                _ => {
+                    #[cfg(test)]
+                    self.rendered.set(self.rendered.get() + 1);
+                    let rendered = self.render_segment(&segment, width, mode);
+                    rows.extend(rendered.iter().cloned());
+                    cache.entries.insert(
+                        key,
+                        CacheEntry {
+                            revs: revs.to_vec(),
+                            mode,
+                            flag: segment.flag,
+                            kind: segment.kind,
+                            rows: rendered,
+                            used: generation,
+                        },
+                    );
+                }
+            }
+        });
+        // Only what the two most recent passes used survives: a frame lays
+        // out at most twice (full width, then without the scrollbar column),
+        // and keeping every width ever visited would grow without bound.
+        cache.entries.retain(|_, entry| entry.used + 1 >= generation);
+        drop(cache);
+        #[cfg(test)]
+        debug_assert_eq!(
+            pass,
+            self.render_pass_uncached(width, mode, style),
+            "the render cache must never change what is drawn"
+        );
+        pass
+    }
+
+    /// The same pass with every segment rendered afresh.
+    #[cfg(test)]
+    fn render_pass_uncached(
+        &self,
+        width: usize,
+        mode: ToolDisplayMode,
+        style: TranscriptStyle,
+    ) -> (Vec<RenderLine>, Vec<usize>) {
+        self.layout_pass(style, mode, |segment, rows| {
+            rows.extend(self.render_segment(&segment, width, mode));
+        })
+    }
+
+    /// Segments rendered by cache misses so far.
+    #[cfg(test)]
+    pub(crate) fn rendered_segments(&self) -> usize {
+        self.rendered.get()
+    }
+
+    /// The widths the render cache holds rows for, ascending.
+    #[cfg(test)]
+    fn cached_widths(&self) -> Vec<usize> {
+        let widths: std::collections::BTreeSet<usize> =
+            self.cache.borrow().entries.keys().map(|&(_, width)| width).collect();
+        widths.into_iter().collect()
+    }
+
+    /// Renders one segment's own rows: no chrome, no separator.
+    fn render_segment(&self, segment: &Segment, width: usize, mode: ToolDisplayMode) -> Vec<RenderLine> {
+        let blocks = &self.blocks[segment.range.clone()];
+        match segment.kind {
+            SegmentKind::ToolGroup => {
+                let calls = blocks.iter().filter_map(|block| {
+                    if let Block::Tools { activity, .. } = block {
+                        Some(activity.calls.iter())
+                    } else {
+                        None
+                    }
+                }).flatten();
+                let fold = if segment.flag { glyphs::FOLD_EXPANDED } else { glyphs::FOLD_COLLAPSED };
+                let mut rows = ToolSummary::from_calls(calls).render(width, Some(fold));
+                if segment.flag {
+                    for block in blocks {
+                        rows.extend(block.render(width, ToolDisplayMode::Full));
+                    }
+                }
+                rows
+            }
+            SegmentKind::TaskCard => blocks[0].render_card(width, segment.flag),
+            SegmentKind::Block => blocks[0].render(width, mode),
+        }
+    }
+
+    /// Walks the blocks as segments, producing the chrome, separators and
+    /// block starts itself and asking `render` for each segment's own rows,
+    /// so cached and uncached passes share every bit of geometry.
+    fn layout_pass(
+        &self,
+        style: TranscriptStyle,
+        mode: ToolDisplayMode,
+        mut render: impl FnMut(Segment, &mut Vec<RenderLine>),
+    ) -> (Vec<RenderLine>, Vec<usize>) {
         let mut rows: Vec<RenderLine> = Vec::new();
         let mut starts: Vec<usize> = Vec::with_capacity(self.blocks.len() + 1);
         // Whether a card is currently open, so the transcript's very last
@@ -1606,32 +1767,25 @@ impl Transcript {
                 if let Some(group) = self.tool_group_range(index) {
                     let header_row = rows.len();
                     starts.extend(std::iter::repeat(header_row).take(group.end - index - 1));
-                    let calls = self.blocks[group.clone()].iter().filter_map(|block| {
-                        if let Block::Tools { activity, .. } = block {
-                            Some(activity.calls.iter())
-                        } else {
-                            None
-                        }
-                    }).flatten();
-                    let expanded = self.expanded_tool_groups.contains(&group.start);
-                    let fold = if expanded { glyphs::FOLD_EXPANDED } else { glyphs::FOLD_COLLAPSED };
-                    rows.extend(ToolSummary::from_calls(calls).render(width, Some(fold)));
-                    if expanded {
-                        for block in &self.blocks[group.clone()] {
-                            rows.extend(block.render(width, ToolDisplayMode::Full));
-                        }
-                    }
+                    let flag = self.expanded_tool_groups.contains(&group.start);
+                    let end = group.end;
+                    render(Segment { kind: SegmentKind::ToolGroup, range: group, flag }, &mut rows);
                     rows.push(RenderLine::separator());
-                    index = group.end;
+                    index = end;
                     continue;
                 }
             }
-            let block_rows = match self.card_key(index) {
-                Some(key) => block.render_card(width, self.expanded_task_cards.contains(&key)),
-                None => block.render(width, mode),
+            let segment = match self.card_key(index) {
+                Some(key) => Segment {
+                    kind: SegmentKind::TaskCard,
+                    range: index..index + 1,
+                    flag: self.expanded_task_cards.contains(&key),
+                },
+                None => Segment { kind: SegmentKind::Block, range: index..index + 1, flag: false },
             };
-            if !block_rows.is_empty() {
-                rows.extend(block_rows);
+            let before = rows.len();
+            render(segment, &mut rows);
+            if rows.len() > before {
                 rows.push(RenderLine::separator());
             }
             index += 1;
@@ -3593,6 +3747,18 @@ mod render_cache_tests {
         t
     }
 
+    const MODES: [ToolDisplayMode; 3] =
+        [ToolDisplayMode::Summary, ToolDisplayMode::Full, ToolDisplayMode::Compact];
+
+    fn assert_agrees(t: &Transcript, mode: ToolDisplayMode, label: &str) {
+        for width in [80, 79] {
+            let cached = t.render_with_block_starts_styled(width, mode, TranscriptStyle::Cards);
+            let uncached = t.render_pass_uncached(width, mode, TranscriptStyle::Cards);
+            assert_eq!(cached.0, uncached.0, "rows differ after {label} ({mode:?}, width {width})");
+            assert_eq!(cached.1, uncached.1, "starts differ after {label} ({mode:?}, width {width})");
+        }
+    }
+
     type Step = (&'static str, fn(&mut Transcript));
 
     fn steps() -> Vec<Step> {
@@ -3606,7 +3772,7 @@ mod render_cache_tests {
             ("toggle_tool_group", |t| assert!(t.toggle_tool_group(3))),
             ("toggle_task_card", |t| assert!(t.toggle_task_card(7))),
             ("block_mut", |t| {
-                if let Some(Block::Tools { activity, .. }) = t.block_mut(2) {
+                if let Some(Block::Tools { activity, .. }) = t.block_mut(3) {
                     activity.calls[0].result = Some("changed result".into());
                 }
             }),
@@ -3695,5 +3861,58 @@ mod render_cache_tests {
         assert_ne!(t.revision(), Transcript::default().revision());
     }
 
+    #[test]
+    fn cached_render_matches_uncached_after_each_mutation() {
+        for mode in MODES {
+            let mut t = varied();
+            assert_agrees(&t, mode, "building");
+            assert_agrees(&t, mode, "an identical pass");
+            for (label, step) in steps() {
+                step(&mut t);
+                assert_agrees(&t, mode, label);
+            }
+        }
+    }
 
+    #[test]
+    fn unchanged_segments_are_not_rerendered() {
+        let mut t = varied();
+        let render = |t: &Transcript| {
+            let before = t.rendered_segments();
+            t.render_with_block_starts_styled(80, ToolDisplayMode::Summary, TranscriptStyle::Cards);
+            t.rendered_segments() - before
+        };
+        assert!(render(&t) > 0, "a cold pass renders");
+        assert_eq!(render(&t), 0, "an identical pass renders nothing");
+
+        if let Some(Block::Assistant { text, .. }) = t.open_tail() {
+            text.push_str("delta");
+        }
+        assert_eq!(render(&t), 1, "a streamed delta re-renders only the tail");
+
+        assert!(t.toggle_tool_group(3));
+        assert_eq!(render(&t), 1, "a group toggle re-renders only that group");
+
+        assert!(t.toggle_fold(1));
+        assert_eq!(render(&t), 1, "a fold re-renders only that block");
+    }
+
+    #[test]
+    fn cache_retains_only_the_two_most_recent_widths() {
+        let t = varied();
+        let pass = |width| {
+            t.render_with_block_starts_styled(width, ToolDisplayMode::Summary, TranscriptStyle::Cards);
+        };
+        for width in [80, 79, 78, 77, 76] {
+            pass(width);
+        }
+        assert_eq!(t.cached_widths(), vec![76, 77]);
+        let before = t.rendered_segments();
+        pass(77);
+        pass(76);
+        assert_eq!(t.rendered_segments(), before, "the two most recent widths are hits");
+        pass(80);
+        assert!(t.rendered_segments() > before, "an evicted width renders again");
+        assert_eq!(t.cached_widths(), vec![76, 80]);
+    }
 }
