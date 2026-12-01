@@ -221,7 +221,13 @@ fn turn_finish_steps(
     let outcome = super::TurnOutcome { result: Ok(json!({})) };
     let start = Instant::now();
     app.finish_turn(inbound, outcome);
-    vec![start.elapsed()]
+    let mut steps = vec![start.elapsed()];
+    while app.pending_finish.is_some() {
+        let start = Instant::now();
+        app.continue_finish(inbound);
+        steps.push(start.elapsed());
+    }
+    steps
 }
 
 /// The longest single step the event loop spends finishing a turn whose

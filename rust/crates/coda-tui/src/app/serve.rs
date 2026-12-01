@@ -1567,6 +1567,7 @@ impl App {
             paths: Paths::new(project_root),
             engine_command: command,
             restarted: None,
+            pending_finish: None,
             staged_images: Vec::new(),
             paste_target: None,
             pastes_since_submit: 0,

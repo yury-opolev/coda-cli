@@ -54,6 +54,9 @@ mod shell;
 mod shutdown;
 mod startup_cli;
 mod task_controls;
+mod turn_finish;
+#[cfg(test)]
+mod drain_tests;
 mod usage;
 
 use crate::config::{self, Paths};
@@ -269,6 +272,9 @@ pub struct App {
     engine_command: EngineCommand,
     /// A freshly started engine waiting for the run loop to swap it in.
     restarted: Option<(Engine, mpsc::UnboundedReceiver<Inbound>)>,
+    /// A turn whose outcome arrived and whose queued frames are still being
+    /// applied, a bounded chunk per loop step.
+    pending_finish: Option<turn_finish::PendingFinish>,
     /// Images staged by `/image`/clipboard paste; identified by marker, not position.
     staged_images: Vec<image::StagedImage>,
     /// The editor an open terminal paste was aimed at when it began, keyed by
@@ -444,8 +450,10 @@ impl App {
                 // Guarded: after a deliberate disconnection the channel is
                 // closed and `recv` answers `None` immediately and forever,
                 // which would spin the loop at full speed while reporting a
-                // disconnection the user asked for.
-                message = inbound.recv(), if self.engine_connected => match message {
+                // disconnection the user asked for. Paused while a turn is
+                // finishing: frames that arrived after its outcome belong
+                // after it.
+                message = inbound.recv(), if self.engine_connected && self.pending_finish.is_none() => match message {
                     Some(message) => self.on_inbound(message),
                     None => {
                         self.set_engine_connected(false);
@@ -471,7 +479,15 @@ impl App {
                 },
 
                 // A turn finished (delivered via the mpsc relay from the turn branch below).
-                Some(outcome) = turn_rx.recv() => self.finish_turn(&mut inbound, outcome),
+                Some(outcome) = turn_rx.recv(), if self.pending_finish.is_none() => {
+                    self.finish_turn(&mut inbound, outcome);
+                }
+
+                // The next chunk of a finishing turn's backlog; always ready,
+                // so input and redraws interleave with it rather than wait.
+                () = std::future::ready(()), if self.pending_finish.is_some() => {
+                    self.continue_finish(&mut inbound);
+                }
 
                 // The outstanding session/prompt oneshot resolves.
                 //
@@ -509,7 +525,12 @@ impl App {
             }
 
             // A restart stages a new engine; swap it in between iterations so
-            // the inbound stream is never replaced mid-await.
+            // the inbound stream is never replaced mid-await. A turn still
+            // finishing stops at the staged restart first: its backlog belongs
+            // to the stream being replaced.
+            if self.restarted.is_some() {
+                self.continue_finish(&mut inbound);
+            }
             if let Some((engine, next_inbound)) = self.restarted.take() {
                 let previous = std::mem::replace(&mut self.owned_engine, Some(engine));
                 inbound = next_inbound;
@@ -524,8 +545,11 @@ impl App {
             // Whatever the event fence asked for: a snapshot after a gap or a
             // reset, a rehydration after the conversation was replaced. Done
             // here, between iterations, so no RPC is awaited while an inbound
-            // frame is half-processed.
-            self.settle_with_engine().await;
+            // frame is half-processed — nor while a turn's backlog is still
+            // being applied, which is where the old single-step drain left it.
+            if self.pending_finish.is_none() {
+                self.settle_with_engine().await;
+            }
             self.tick_spinner();
             // A tick that moves the displayed second changes the transcript's
             // revision, which is what lays it out again.
@@ -541,36 +565,6 @@ impl App {
     }
 
     // -- Engine -------------------------------------------------------------
-
-    /// Ends the turn, but only after the engine frames already queued have
-    /// been applied.
-    ///
-    /// The transport queues all of a turn's notifications *before* it
-    /// resolves `session/prompt`, so the turn's trailing frames are all
-    /// already in `inbound` when the outcome arrives. The event loop's select
-    /// is unbiased and applies one inbound frame per iteration, so on a fast
-    /// stream it can pick the outcome while the reply's last deltas are still
-    /// queued; finishing first closes the reply and those deltas open a
-    /// second assistant block, splitting one reply mid-word.
-    ///
-    /// Drained here rather than by biasing the select: a biased select would
-    /// starve keyboard input for as long as a backlog lasts. The drain takes
-    /// at most the frames queued on entry; anything arriving meanwhile goes
-    /// through the loop's normal `recv`, so a steady stream of unrelated
-    /// notifications cannot stall the UI. Stops early on a disconnection (the
-    /// loop's `recv` reports it) or a staged restart (frames from the engine
-    /// being replaced are never applied).
-    fn finish_turn(&mut self, inbound: &mut mpsc::UnboundedReceiver<Inbound>, outcome: TurnOutcome) {
-        let queued = inbound.len();
-        for _ in 0..queued {
-            if !self.engine_connected || self.restarted.is_some() {
-                break;
-            }
-            let Ok(message) = inbound.try_recv() else { break };
-            self.on_inbound(message);
-        }
-        self.on_turn_finished(outcome);
-    }
 
     fn on_turn_finished(&mut self, outcome: TurnOutcome) {
         match outcome.result {
