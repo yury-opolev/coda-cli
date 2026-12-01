@@ -36,6 +36,8 @@ mod models;
 #[cfg(test)]
 mod image_steering_tests;
 #[cfg(test)]
+mod link_tests;
+#[cfg(test)]
 mod paste_tests;
 #[cfg(test)]
 mod repaint_tests;
@@ -322,6 +324,8 @@ pub struct App {
     asides: aside::Asides,
     /// `/mcp login|logout` requests in flight and the channel their outcomes return on.
     mcp_auth: mcp_auth::McpAuthRequests,
+    /// Where opening and copying a link actually happen; replaced in tests.
+    link_effects: Box<dyn link::LinkEffects>,
 }
 
 
@@ -1204,34 +1208,15 @@ impl App {
         let width = regions.transcript.width as usize;
 
         // Drawing and pointer hit-testing must use the same frame geometry.
-        self.composer_origin = (
-            regions.composer.x + draw::COMPOSER_TEXT_COLUMN,
-            regions.composer.y + 1,
-        );
-        self.composer_text_width = draw::composer_text_width(size.width);
-        self.header_id_rect = regions.header.and_then(|h| draw::header_id_rect(h, &self.state));
-        self.scrollbar.area = regions.scrollbar;
+        self.capture_frame_geometry(&regions, size.width);
 
         // Compose the pin row when the user prompt has scrolled out of view.
         let pin_text = self.compose_pin(width);
 
-        let state = &self.state;
-        let composer = &self.composer;
-        let viewport = &self.viewport;
-        let rows = &self.rows;
-        let theme = &self.theme;
-        
-        let pin = pin_text.as_deref();
-        let selection = self.selection.has_selection().then_some(&self.selection);
-        let surfaces = &self.surfaces;
-
-        // The transcript origin is captured from the draw so mouse-to-row
-        // translation always matches the layout that was actually rendered.
-        let mut origin = self.transcript_origin;
-        // The top surface's content rect, captured from the same render pass
-        // that draws it, so a later click is hit-tested against exactly the
-        // geometry on screen rather than a recomputation that could drift.
-        let mut surface_content = self.surface_content;
+        // The transcript origin and the top surface's content rect are
+        // captured from the draw, so mouse-to-row translation and surface
+        // hit-testing always match the geometry that was actually rendered.
+        let mut painted = (self.transcript_origin, self.surface_content);
         // Hidden for the duration of the write. Ratatui shows the cursor after
         // painting, at whatever position the frame asked for, but never hides
         // it beforehand — so while cells are being written the hardware cursor
@@ -1242,24 +1227,39 @@ impl App {
         // field in a surface — shows it again at the end of the frame.
         guard.terminal().hide_cursor()?;
         guard.terminal().draw(|frame| {
-            origin = draw::draw_with_layout(
-                frame, regions, state, composer, viewport, rows, theme, pin, selection, self.hovered_link, self.header_id_selected, std::time::Instant::now(),
-            );
-            // Surfaces draw last and bottom-up, so a detail sits over its list
-            // and the whole stack sits over the shell. Rendered as a second
-            // pass rather than a tenth parameter on draw_with_pin.
-            for rendered in surfaces.render(frame.area(), theme) {
-                surface_content = rendered.content;
-                draw::draw_surface(frame, &rendered, theme);
-            }
+            painted = self.paint(frame, regions, pin_text.as_deref());
         })?;
-        self.transcript_origin = origin;
-        self.surface_content = surface_content;
+        (self.transcript_origin, self.surface_content) = painted;
 
         self.last_frame_at = Some(std::time::Instant::now());
         self.dirty = false;
         self.critical_dirty = false;
         Ok(())
+    }
+
+    /// Paints one laid-out frame: the shell, then every surface bottom-up.
+    ///
+    /// Returns the transcript origin and the top surface's content rect from
+    /// the same pass, for pointer hit-testing.
+    pub(super) fn paint(
+        &self,
+        frame: &mut ratatui::Frame,
+        regions: draw::Regions,
+        pin: Option<&str>,
+    ) -> ((u16, u16), ratatui::layout::Rect) {
+        let selection = self.selection.has_selection().then_some(&self.selection);
+        let origin = draw::draw_with_layout(
+            frame, regions, &self.state, &self.composer, &self.viewport, &self.rows, &self.theme, pin, selection, self.hovered_link, self.header_id_selected, std::time::Instant::now(),
+        );
+        let mut surface_content = self.surface_content;
+        // Surfaces draw last and bottom-up, so a detail sits over its list
+        // and the whole stack sits over the shell. Rendered as a second
+        // pass rather than a tenth parameter on draw_with_pin.
+        for rendered in self.surfaces.render(frame.area(), &self.theme) {
+            surface_content = rendered.content;
+            draw::draw_surface(frame, &rendered, &self.theme);
+        }
+        (origin, surface_content)
     }
 
     /// Computes the pin text for the current frame, or `None` when the pin

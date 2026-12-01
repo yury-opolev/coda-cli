@@ -69,4 +69,16 @@ impl App {
         }
         regions
     }
+
+    /// Records the pointer geometry of a laid-out frame, so clicks are
+    /// hit-tested against the layout about to be drawn.
+    pub(super) fn capture_frame_geometry(&mut self, regions: &draw::Regions, frame_width: u16) {
+        self.composer_origin = (
+            regions.composer.x + draw::COMPOSER_TEXT_COLUMN,
+            regions.composer.y + 1,
+        );
+        self.composer_text_width = draw::composer_text_width(frame_width);
+        self.header_id_rect = regions.header.and_then(|h| draw::header_id_rect(h, &self.state));
+        self.scrollbar.area = regions.scrollbar;
+    }
 }
