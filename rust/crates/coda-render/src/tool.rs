@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::diff;
 use crate::line::{Gutter, RenderLine, CHILD_CELLS, MARKER_CELLS};
+use crate::links;
 use crate::text;
 use crate::theme::Role;
 
@@ -434,7 +435,9 @@ impl ToolActivity {
             for (index, source) in body.iter().enumerate() {
                 let last = index == body.len() - 1;
                 let sanitized = text::sanitize(source);
-                for (i, chunk) in text::wrap_preformatted(&sanitized, child)
+                // Links only, no colour span: the error/code colour stays and
+                // the hover underline reveals the link.
+                for (i, (chunk, row_links)) in links::preformatted_rows(&sanitized, child)
                     .into_iter()
                     .enumerate()
                 {
@@ -443,7 +446,11 @@ impl ToolActivity {
                         (0, false) => Gutter::Child,
                         _ => Gutter::ChildContinuation,
                     };
-                    out.push(RenderLine::new(chunk, role).with_gutter(gutter));
+                    out.push(
+                        RenderLine::new(chunk, role)
+                            .with_links(row_links)
+                            .with_gutter(gutter),
+                    );
                 }
             }
         }
@@ -767,6 +774,35 @@ mod tests {
         c.result = Some("boom".to_string());
         let rows = batch(vec![c], true).render(ToolDisplayMode::Full, 80);
         assert!(rows.iter().any(|r| r.role == Role::Error));
+    }
+
+    #[test]
+    fn full_mode_links_every_fragment_of_a_wrapped_url_in_an_error_result() {
+        let url = "https://example.com/a/very/long/path?q=one%20two#frag";
+        let mut c = call("run_command", "{}", CallStatus::Failed);
+        c.is_error = true;
+        c.result = Some(format!("error: see \u{1b}[31m{url}\u{1b}[0m.\nnext line"));
+        let rows = batch(vec![c], true).render(ToolDisplayMode::Full, 24);
+
+        let linked: Vec<&RenderLine> = rows.iter().filter(|r| !r.links.is_empty()).collect();
+        assert!(linked.len() >= 3, "{:?}", texts(&rows));
+        let mut covered = String::new();
+        for row in &linked {
+            assert_eq!(row.role, Role::Error);
+            assert!(row.spans.iter().all(|s| s.role != Role::Link), "no link colour in tool output");
+            let cells: Vec<char> = row.text.chars().collect();
+            for cell in 0..CHILD_CELLS {
+                assert_eq!(row.link_at(cell), None, "gutter cell {cell} of {:?}", row.text);
+            }
+            for (cell, ch) in cells.iter().enumerate() {
+                if let Some(target) = row.link_at(cell) {
+                    assert_eq!(target, url);
+                    covered.push(*ch);
+                }
+            }
+        }
+        assert_eq!(covered, url);
+        assert!(rows.iter().all(|r| !r.text.contains("next") || r.links.is_empty()));
     }
 
     #[test]

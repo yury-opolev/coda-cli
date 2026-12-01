@@ -8,7 +8,7 @@ use coda_proto::Correlation;
 use coda_render::text;
 use coda_render::theme::Role;
 use coda_render::tool::{CallStatus, ToolActivity, ToolDisplayMode, ToolSummary};
-use coda_render::{markdown, Gutter, RenderLine, MARKER_CELLS};
+use coda_render::{links, markdown, Gutter, RenderLine, MARKER_CELLS};
 
 use crate::render::glyphs;
 use crate::timeline::{self, Anchor, ConversationLayout, Fence, Order, Placement, RecordPlacement, Slot};
@@ -425,8 +425,8 @@ impl Block {
             }
             Block::CommandOutput { text } => text
                 .lines()
-                .flat_map(|line| text::wrap_preformatted(&text::sanitize(line), width))
-                .map(|chunk| RenderLine::new(chunk, Role::Code))
+                .flat_map(|line| links::preformatted_rows(&text::sanitize(line), width))
+                .map(|(chunk, row_links)| RenderLine::new(chunk, Role::Code).with_links(row_links))
                 .collect(),
             Block::Banner { wordmark, details } => {
                 // The wordmark is never wrapped: a broken figlet is worse than
@@ -472,19 +472,13 @@ impl Block {
                     "main" => "main",
                     other => other,
                 };
-                let mut lines: Vec<RenderLine> = text::wrap(
+                let mut lines = linked_wrap(
                     &format!("[{source_word}: {label}] {text}"),
                     width,
-                )
-                .into_iter()
-                .map(|chunk| RenderLine::new(chunk, Role::CalloutNote))
-                .collect();
+                    Role::CalloutNote,
+                );
                 if let Some(ctx) = context {
-                    lines.extend(
-                        text::wrap(ctx, width)
-                            .into_iter()
-                            .map(|chunk| RenderLine::new(chunk, Role::Notification)),
-                    );
+                    lines.extend(linked_wrap(ctx, width, Role::Notification));
                 }
                 lines
             }
@@ -580,6 +574,18 @@ fn render_report(task_id: Option<&str>, text: &str, width: usize, expanded: bool
     out
 }
 
+/// [`text::wrap`] rows in `role`, with plain URLs coloured and linked.
+fn linked_wrap(source: &str, width: usize, role: Role) -> Vec<RenderLine> {
+    let targets = links::merge_bare(source, Vec::new(), Some(Role::Link));
+    text::wrap_mapped(source, width)
+        .into_iter()
+        .map(|row| {
+            let (spans, row_links) = links::row_links(&row, &targets, 0);
+            RenderLine::new(row.text, role).with_spans(spans).with_links(row_links)
+        })
+        .collect()
+}
+
 fn render_user(text: &str, timestamp: &str, pending: bool, width: usize) -> Vec<RenderLine> {
     let role = if pending { Role::PendingUser } else { Role::User };
     let content = width.saturating_sub(MARKER_CELLS).max(1);
@@ -595,29 +601,43 @@ fn render_user(text: &str, timestamp: &str, pending: bool, width: usize) -> Vec<
     };
     let first_budget = content.saturating_sub(stamp_width).max(1);
 
+    // Sanitized first, so the URLs found are exactly the text displayed and no
+    // control sequence ever reaches the draw layer.
+    let text = text::sanitize(text);
     let body = if pending {
         format!("[pending] {text}")
     } else {
-        text.to_string()
+        text
     };
 
-    // Wrap the first line narrower, then the remainder at full width.
-    let mut rows: Vec<String> = Vec::new();
-    let wrapped = text::wrap(&body, first_budget);
-    match wrapped.split_first() {
-        Some((head, _)) if wrapped.len() > 1 => {
-            rows.push(head.clone());
-            let consumed = head.chars().count();
-            let rest: String = body.chars().skip(consumed).collect();
-            rows.extend(text::wrap(rest.trim_start(), content));
-        }
-        _ => rows.extend(wrapped),
+    // Wrap the first line narrower, then the remainder at full width. The
+    // rows keep their source pieces so URLs found in the whole body land on
+    // the right cells of every fragment.
+    let targets = links::merge_bare(&body, Vec::new(), Some(Role::Link));
+    let mut rows = text::wrap_mapped(&body, first_budget);
+    if rows.len() > 1 {
+        let consumed = rows[0].source_range().map_or(0, |range| range.end);
+        let rest = &body[consumed..];
+        let trimmed = rest.trim_start();
+        let skip = consumed + rest.len() - trimmed.len();
+        rows.truncate(1);
+        rows.extend(text::wrap_mapped(trimmed, content).into_iter().map(|mut row| {
+            row.offset_source(skip);
+            row
+        }));
     }
 
     rows.into_iter()
         .enumerate()
-        .map(|(i, chunk)| {
-            let mut line = RenderLine::new(chunk, role)
+        .map(|(i, row)| {
+            let (spans, row_links) = if targets.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                links::row_links(&row, &targets, 0)
+            };
+            let mut line = RenderLine::new(row.text, role)
+                .with_spans(spans)
+                .with_links(row_links)
                 .with_gutter(if i == 0 {
                     Gutter::UserMarker
                 } else {
@@ -634,7 +654,7 @@ fn render_user(text: &str, timestamp: &str, pending: bool, width: usize) -> Vec<
 
 fn render_assistant(text: &str, complete: bool, width: usize) -> Vec<RenderLine> {
     let content = width.saturating_sub(MARKER_CELLS).max(1);
-    let rows = markdown::render(text, content);
+    let rows = markdown::render_streaming(text, content, complete);
 
     rows.into_iter()
         .enumerate()
@@ -747,17 +767,22 @@ fn render_thinking(
                 Gutter::None
             };
             let body_width = width.saturating_sub(gutter.cells()).max(1);
-            for line in markdown::render(body, body_width) {
+            for line in markdown::render_streaming(body, body_width, true) {
                 // Keep Markdown layout, but reasoning stays visually subordinate
-                // instead of inheriting answer/code/link colors.
-                out.push(RenderLine::new(line.text, Role::ThinkingBody).with_gutter(gutter));
+                // instead of inheriting answer/code/link colors. Links stay
+                // clickable; hover underlines them.
+                out.push(
+                    RenderLine::new(line.text, Role::ThinkingBody)
+                        .with_links(line.links)
+                        .with_gutter(gutter),
+                );
             }
         }
         return out;
     }
 
     if open {
-        for line in markdown::render(body, content) {
+        for line in markdown::render_streaming(body, content, false) {
             out.push(line.with_gutter(body_gutter));
         }
         return out;
@@ -1499,6 +1524,231 @@ impl Transcript {
 mod tests {
     use super::*;
     use coda_render::tool::{CallStatus, ToolCall};
+
+    const LONG_URL: &str = "https://example.com/docs/a/very/long/path/name?q=one%20two&lang=en#section-2";
+
+    /// `(cell, char)` for every cell a char starts at.
+    fn cells(text: &str) -> Vec<(usize, char)> {
+        let mut out = Vec::new();
+        let mut cell = 0;
+        for ch in text.chars() {
+            out.push((cell, ch));
+            cell += text::width(&ch.to_string());
+        }
+        out
+    }
+
+    /// Every linked cell resolves to `url`, gutter cells are never linked, and
+    /// the text under each link is part of the URL. Returns the concatenated
+    /// linked text across rows.
+    fn linked_text(rows: &[RenderLine], url: &str) -> String {
+        let mut covered = String::new();
+        for row in rows {
+            for cell in 0..row.gutter.cells() {
+                assert_eq!(row.link_at(cell), None, "gutter cell {cell} of {:?}", row.text);
+            }
+            let mut fragment = String::new();
+            for (cell, ch) in cells(&row.text) {
+                if let Some(target) = row.link_at(cell) {
+                    assert_eq!(target, url, "row {:?}", row.text);
+                    fragment.push(ch);
+                }
+            }
+            assert!(url.contains(&fragment), "{fragment:?} not in the URL (row {:?})", row.text);
+            covered.push_str(&fragment);
+        }
+        covered
+    }
+
+    fn stamped_user(text: &str) -> Block {
+        Block::User { text: text.into(), timestamp: "12:34".into(), pending: false, queue_id: None }
+    }
+
+    #[test]
+    fn user_message_url_links_every_wrapped_fragment_after_the_gutter() {
+        let rows = stamped_user(&format!("please read {LONG_URL} today")).render(30, ToolDisplayMode::Summary);
+        assert!(rows.iter().filter(|r| !r.links.is_empty()).count() >= 3, "{rows:#?}");
+        assert_eq!(linked_text(&rows, LONG_URL), LONG_URL);
+        assert!(rows.iter().flat_map(|r| &r.spans).any(|s| s.role == Role::Link));
+        assert_eq!(rows[0].right_text.as_deref(), Some("12:34"));
+    }
+
+    /// The pre-link `render_user` row algorithm, for inputs separated by
+    /// single spaces (where its char-count estimate was exact).
+    fn old_user_rows(body: &str, first_budget: usize, content: usize) -> Vec<String> {
+        let wrapped = text::wrap(body, first_budget);
+        match wrapped.split_first() {
+            Some((head, _)) if wrapped.len() > 1 => {
+                let mut rows = vec![head.clone()];
+                let rest: String = body.chars().skip(head.chars().count()).collect();
+                rows.extend(text::wrap(rest.trim_start(), content));
+                rows
+            }
+            _ => wrapped,
+        }
+    }
+
+    #[test]
+    fn user_message_rows_are_unchanged_by_source_aware_wrapping() {
+        let inputs = [
+            String::new(),
+            "short".to_string(),
+            "a few words that wrap over the narrow first row and then continue".to_string(),
+            format!("see {LONG_URL} and also https://b.com/x ok"),
+            "supercalifragilisticexpialidocious_and_some_more_letters word".to_string(),
+            "日本語のテキスト と emoji 🚀 mixed with words here".to_string(),
+        ];
+        for width in [8usize, 20, 30, 50, 120] {
+            for input in &inputs {
+                for pending in [false, true] {
+                    for stamp in ["", "12:34"] {
+                        let content = width.saturating_sub(MARKER_CELLS).max(1);
+                        let stamp_width = if stamp.is_empty() {
+                            0
+                        } else {
+                            text::width(stamp) + 1 + crate::render::draw::RIGHT_TEXT_MARGIN
+                        };
+                        let first_budget = content.saturating_sub(stamp_width).max(1);
+                        let body = if pending { format!("[pending] {input}") } else { input.clone() };
+                        let expected = old_user_rows(&body, first_budget, content);
+                        let actual: Vec<String> = render_user(input, stamp, pending, width)
+                            .into_iter()
+                            .map(|r| r.text.chars().skip(r.gutter.cells()).collect())
+                            .collect();
+                        assert_eq!(actual, expected, "{input:?} at {width}, pending={pending}, stamp={stamp:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn command_output_url_is_linked_without_link_colour() {
+        let block = Block::CommandOutput { text: format!("docs:\n  {LONG_URL}\nend") };
+        let rows = block.render(20, ToolDisplayMode::Summary);
+        assert!(rows.iter().filter(|r| !r.links.is_empty()).count() >= 3);
+        assert_eq!(linked_text(&rows, LONG_URL), LONG_URL);
+        assert!(rows.iter().all(|r| r.role == Role::Code && r.spans.is_empty()));
+    }
+
+    #[test]
+    fn agent_message_text_and_context_link_plain_urls_with_unchanged_rows() {
+        let text = format!("report at {LONG_URL} ready");
+        let context = format!("from {LONG_URL}");
+        let block = Block::AgentMessage {
+            id: "m1".into(),
+            label: "nightly".into(),
+            text: text.clone(),
+            context: Some(context.clone()),
+            source: "scheduledTask".into(),
+            task_id: None,
+            schedule_definition_id: None,
+        };
+        for width in [30usize, 50, 120] {
+            let rows = block.render(width, ToolDisplayMode::Summary);
+            let mut expected = text::wrap(&format!("[scheduled: nightly] {text}"), width);
+            let head = expected.len();
+            expected.extend(text::wrap(&context, width));
+            let actual: Vec<_> = rows.iter().map(|r| r.text.clone()).collect();
+            assert_eq!(actual, expected, "width {width}");
+            assert_eq!(linked_text(&rows[..head], LONG_URL), LONG_URL, "text at {width}");
+            assert_eq!(linked_text(&rows[head..], LONG_URL), LONG_URL, "context at {width}");
+            assert!(rows[..head].iter().all(|r| r.role == Role::CalloutNote));
+            assert!(rows[head..].iter().all(|r| r.role == Role::Notification));
+            assert!(rows.iter().flat_map(|r| &r.spans).any(|s| s.role == Role::Link));
+        }
+    }
+
+    #[test]
+    fn user_message_is_sanitized_before_url_detection() {
+        let url = "https://e.com/x";
+        let rows = render_user("\u{1b}[31mhttps://e.com/x\u{1b}[0m", "", false, 80);
+        assert_eq!(rows.len(), 1);
+        let gutter = rows[0].gutter.cells();
+        assert!(!rows[0].text.contains('\u{1b}'), "{:?}", rows[0].text);
+        assert_eq!(rows[0].links, vec![coda_render::LinkSpan::new(gutter, gutter + url.len(), url)]);
+        assert_eq!(linked_text(&rows, url), url);
+    }
+
+    #[test]
+    fn user_message_rows_never_duplicate_text_after_a_space_run() {
+        for width in 4usize..=24 {
+            for stamp in ["", "12:34"] {
+                let rows = render_user("a   b c", stamp, false, width);
+                let content: String = rows
+                    .iter()
+                    .flat_map(|r| r.text.chars().skip(r.gutter.cells()))
+                    .filter(|c| *c != ' ')
+                    .collect();
+                assert_eq!(content, "abc", "width {width}, stamp {stamp:?}: {rows:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_content_type_resolves_the_full_url_at_several_widths() {
+        let mut call = ToolCall::new("run_command", "{}");
+        call.status = CallStatus::Succeeded;
+        call.result = Some(format!("fetched {LONG_URL}"));
+        let mut transcript = Transcript::new();
+        transcript.push(stamped_user(&format!("open {LONG_URL} now")));
+        transcript.push(Block::Assistant { text: format!("Read {LONG_URL}."), complete: true });
+        transcript.push(Block::Tools {
+            activity: ToolActivity { calls: vec![call], complete: true },
+            key: ActivityKey::default(),
+            calls: vec![Correlation::default()],
+        });
+        transcript.push(Block::CommandOutput { text: LONG_URL.into() });
+        for width in [30usize, 50, 120] {
+            let rows = transcript.render(width, ToolDisplayMode::Full);
+            assert_eq!(linked_text(&rows, LONG_URL), LONG_URL.repeat(4), "width {width}");
+        }
+    }
+
+    #[test]
+    fn streamed_assistant_deltas_end_in_one_full_target() {
+        let url = "https://example.com/path";
+        let mut text = String::new();
+        for (delta, linked) in [("go to https://exa", false), ("mple.com/pa", false), ("th done", true)] {
+            text.push_str(delta);
+            let rows = Block::Assistant { text: text.clone(), complete: false }
+                .render(80, ToolDisplayMode::Summary);
+            let targets: Vec<&str> = rows.iter().flat_map(|r| &r.links).map(|l| &*l.url).collect();
+            if linked {
+                assert_eq!(targets, vec![url], "{text:?}");
+            } else {
+                assert!(targets.is_empty(), "{text:?} -> {targets:?}");
+            }
+        }
+        let rows = Block::Assistant { text, complete: true }.render(80, ToolDisplayMode::Summary);
+        assert_eq!(linked_text(&rows, url), url);
+    }
+
+    #[test]
+    fn thinking_bodies_keep_links_while_open() {
+        let body = format!("checking {LONG_URL} first");
+        for complete in [false, true] {
+            let block = Block::Thinking {
+                text: body.clone(),
+                elapsed_ms: 1000,
+                tokens: None,
+                complete,
+                expanded: true,
+                done_at: None,
+            };
+            let rows = block.render(40, ToolDisplayMode::Summary);
+            assert_eq!(linked_text(&rows, LONG_URL), LONG_URL, "complete={complete}");
+        }
+        let growing = Block::Thinking {
+            text: "checking https://exa".into(),
+            elapsed_ms: 1000,
+            tokens: None,
+            complete: false,
+            expanded: true,
+            done_at: None,
+        };
+        assert!(growing.render(40, ToolDisplayMode::Summary).iter().all(|r| r.links.is_empty()));
+    }
 
     fn completed_tool(name: &str, status: CallStatus, root: &str, source: Option<&str>) -> Block {
         let mut call = ToolCall::new(name, "{}");

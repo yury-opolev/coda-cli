@@ -15,6 +15,32 @@ use super::App;
 use crate::surface::context_menu::{LinkAction, LinkMenuSurface};
 use crate::transcript::NoticeLevel;
 
+/// The side effects acting on a link has: launching a browser and writing
+/// the clipboard.
+///
+/// A seam so tests drive the real gesture routing without opening a browser
+/// or clobbering the user's clipboard. Production uses [`SystemLinkEffects`].
+pub(crate) trait LinkEffects: Send {
+    fn open(&mut self, url: &str, mode: LinkOpenMode) -> Result<(), BrowserLaunchError>;
+    fn copy(&mut self, text: &str) -> Result<(), String>;
+}
+
+/// The real browser launch ([`coda_boot::browser::open_link`], which owns
+/// validation) and the system clipboard.
+pub(crate) struct SystemLinkEffects;
+
+impl LinkEffects for SystemLinkEffects {
+    fn open(&mut self, url: &str, mode: LinkOpenMode) -> Result<(), BrowserLaunchError> {
+        browser::open_link(url, mode)
+    }
+
+    fn copy(&mut self, text: &str) -> Result<(), String> {
+        arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.set_text(text))
+            .map_err(|err| err.to_string())
+    }
+}
+
 impl App {
     /// The hyperlink under a pointer position, if the click landed on one.
     ///
@@ -36,7 +62,7 @@ impl App {
     /// surfaced as a notice rather than swallowed, so the user is never told a
     /// window is private when it is not.
     pub(super) fn open_link(&mut self, url: &str, mode: LinkOpenMode) {
-        match browser::open_link(url, mode) {
+        match self.link_effects.open(url, mode) {
             Ok(()) => {
                 let destination = match mode {
                     LinkOpenMode::Default => "browser",
@@ -67,7 +93,7 @@ impl App {
     /// Uses the same clipboard path as every other copy in the app rather than
     /// introducing a second mechanism.
     pub(super) fn copy_link(&mut self, url: &str) {
-        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(url)) {
+        match self.link_effects.copy(url) {
             Ok(()) => self.hint(format!("Copied link — {} characters.", url.chars().count())),
             Err(err) => self.notice(
                 format!("Could not access the clipboard: {err}"),

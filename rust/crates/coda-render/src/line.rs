@@ -4,6 +4,8 @@
 //! agent, tool child). The gutter is *reserved before wrapping*, so content is
 //! wrapped to `width - gutter_cells` and can never collide with the marker.
 
+use std::sync::Arc;
+
 use crate::theme::Role;
 
 /// A foldable header with one inset marker, aligned continuation lines, and
@@ -186,19 +188,22 @@ pub struct LinkSpan {
     /// The destination, exactly as the author wrote it. Never trusted: the
     /// scheme is validated at the moment of opening, not here, because a row is
     /// rendered long before anyone decides to click it.
-    pub url: String,
+    ///
+    /// Shared, not owned: a long URL wrapped over many rows stores its text
+    /// once, and every fragment holds a reference-counted handle to it.
+    pub url: Arc<str>,
 }
 
 impl LinkSpan {
-    pub fn new(start: usize, end: usize, url: impl Into<String>) -> Self {
+    pub fn new(start: usize, end: usize, url: impl Into<Arc<str>>) -> Self {
         Self { start, end, url: url.into() }
     }
 
     /// Shifts the range right, used when a gutter is prepended after wrapping.
     ///
-    /// The URL is cloned rather than moved so the same link may appear on more
-    /// than one wrapped row of a paragraph without the caller juggling
-    /// ownership.
+    /// The URL handle is cloned (a refcount bump, never a copy of the text) so
+    /// the same link may appear on more than one wrapped row of a paragraph
+    /// without the caller juggling ownership.
     pub fn shifted(&self, by: usize) -> LinkSpan {
         LinkSpan {
             start: self.start + by,
@@ -324,8 +329,14 @@ impl RenderLine {
         let prefix = gutter.prefix();
         let shift = gutter.cells();
         self.text = format!("{prefix}{}", self.text);
-        self.spans = self.spans.iter().map(|s| s.shifted(shift)).collect();
-        self.links = self.links.iter().map(|l| l.shifted(shift)).collect();
+        for span in &mut self.spans {
+            span.start += shift;
+            span.end += shift;
+        }
+        for link in &mut self.links {
+            link.start += shift;
+            link.end += shift;
+        }
         self.prefix_cells += shift;
         self.gutter = gutter;
         self
@@ -381,7 +392,8 @@ impl RenderLine {
     /// Hover needs the *bounds* of the link, not just where it points: to
     /// underline the run under the pointer the draw layer has to know which
     /// cells the link occupies. Returns the first matching range; links never
-    /// overlap, because each comes from one `[text](url)` span.
+    /// overlap, because each comes from one `[text](url)` span or one detected
+    /// bare URL, and a bare URL overlapping an explicit link is dropped.
     pub fn link_span_at(&self, cell: usize) -> Option<&LinkSpan> {
         self.links.iter().find(|link| link.contains(cell))
     }
@@ -392,9 +404,10 @@ impl RenderLine {
     /// This is the whole of link hit-testing: a pointer column is mapped to a
     /// row and a cell elsewhere, and this answers "is there a link here, and
     /// where does it go". Returns the first matching range; links never
-    /// overlap, because each comes from one `[text](url)` span.
+    /// overlap, because each comes from one `[text](url)` span or one detected
+    /// bare URL.
     pub fn link_at(&self, cell: usize) -> Option<&str> {
-        self.link_span_at(cell).map(|link| link.url.as_str())
+        self.link_span_at(cell).map(|link| link.url.as_ref())
     }
 }
 
@@ -595,6 +608,19 @@ mod tests {
         assert_eq!(line.link_at(3), Some("https://example.com"));
         assert_eq!(line.link_at(9), Some("https://example.com"));
         assert_eq!(line.link_at(10), None);
+    }
+
+    #[test]
+    fn a_gutter_shift_shares_the_link_destination_instead_of_copying_it() {
+        let url = std::sync::Arc::<str>::from("https://e.com/x");
+        let line = RenderLine::new("hello", Role::Assistant)
+            .with_links(vec![LinkSpan::new(0, 5, url.clone())])
+            .with_gutter(Gutter::AgentActive);
+
+        assert!(std::sync::Arc::ptr_eq(&line.links[0].url, &url));
+        assert_eq!((line.links[0].start, line.links[0].end), (3, 8));
+        let found: Option<&str> = line.link_at(3);
+        assert_eq!(found, Some("https://e.com/x"));
     }
 
     #[test]

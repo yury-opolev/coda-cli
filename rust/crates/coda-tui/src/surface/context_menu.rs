@@ -119,6 +119,12 @@ impl LinkMenuSurface {
         self
     }
 
+    /// The destination this menu acts on.
+    #[cfg(test)]
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+
     /// The entry index at a pointer cell, given the menu's drawn `content` rect.
     ///
     /// Returns `None` for a cell outside the content or on a non-entry row (the
