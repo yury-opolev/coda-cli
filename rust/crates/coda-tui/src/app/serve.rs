@@ -2553,7 +2553,7 @@ pub(in crate::app) mod tests {
     // written down and never called.
 
     /// A `request/permission` frame, as the engine sends it.
-    fn permission_request(id: i64, handle: &str) -> Value {
+    pub(in crate::app) fn permission_request(id: i64, handle: &str) -> Value {
         json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -2583,7 +2583,7 @@ pub(in crate::app) mod tests {
     /// not answering it, and the whole point of discarding a responder rather
     /// than dropping one is that nothing goes out — a cancellation addressed
     /// to an id the engine has since reused resolves somebody else's request.
-    fn client_answers(frames: &[Value]) -> Vec<&Value> {
+    pub(in crate::app) fn client_answers(frames: &[Value]) -> Vec<&Value> {
         frames.iter().filter(|frame| frame.get("method").is_none()).collect()
     }
 
@@ -6772,7 +6772,7 @@ pub(in crate::app) mod tests {
     }
 
     /// A snapshot that lists exactly these permission handles as outstanding.
-    fn snapshot_listing(handles: &[&str]) -> Value {
+    pub(in crate::app) fn snapshot_listing(handles: &[&str]) -> Value {
         let mut value = snapshot_value(9, 0, 500);
         let listed: Vec<_> = handles.iter().map(|handle| permission_dto(handle)).collect();
         value["requests"] = serde_json::to_value(listed).expect("requests");

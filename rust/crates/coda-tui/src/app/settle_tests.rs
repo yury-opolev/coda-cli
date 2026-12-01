@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{json, Value};
 
-use super::serve::tests::{app_pump, notices, snapshot_value, warnings, Harness};
+use super::serve::tests::{
+    app_pump, client_answers, notices, permission_request, snapshot_listing, snapshot_value,
+    warnings, Harness,
+};
 use super::settle::{SettleContext, SettleReply, MAX_DEFERRED};
 use super::App;
 use crate::input::InputAction;
@@ -345,4 +348,72 @@ async fn a_deferred_submission_waits_for_the_reads_the_snapshot_left_owed() {
     let history = position(&calls, "session/getHistory").expect("history read");
     let prompt = position(&calls, "session/prompt").expect("the prompt went out");
     assert!(history < prompt, "{calls:?}");
+}
+
+#[tokio::test]
+async fn a_deferred_answer_never_lands_on_the_prompt_that_replaced_it() {
+    use crate::surface::SurfaceAction;
+    let mut harness = app_pump(AccessMode::TrustedLocal, |method, _| match method {
+        // Still waiting for B; A is over.
+        "session/getState" => Some(Ok(snapshot_listing(&["req-e1-62"]))),
+        _ => Some(Ok(json!({}))),
+    });
+    harness.push(permission_request(61, "req-e1-61"));
+    let message = harness.next_inbound().await;
+    harness.app.on_inbound(message);
+    harness.push(permission_request(62, "req-e1-62"));
+    let message = harness.next_inbound().await;
+    harness.app.on_inbound(message);
+    assert_eq!(harness.app.pending.current().map(|e| e.key()).as_deref(), Some("req-e1-61"));
+    assert!(harness.app.state.prompt.is_some(), "A is on screen");
+
+    only(&mut harness.app, "state");
+    harness.app.start_settle(Instant::now()).await;
+    let allow = SurfaceAction::AnswerPrompt { allowed: true, answer: None };
+    promptly("answering A", harness.app.surface_action(allow)).await;
+    assert_eq!(harness.app.deferred.len(), 1, "the answer waits for the read");
+
+    let answer = reply(&mut harness.app).await;
+    harness.app.on_settle_reply(answer);
+    assert_eq!(harness.app.pending.keys(), ["req-e1-62"], "the snapshot retired A");
+    assert!(harness.app.state.prompt.is_some(), "B took the screen");
+
+    harness.app.metadata_timeout = Duration::from_millis(300);
+    settle_fully(&mut harness.app).await;
+    harness.settle_wire().await;
+
+    assert!(
+        client_answers(&harness.frames()).is_empty(),
+        "the answer given to A was sent to B: {:?}",
+        harness.frames()
+    );
+    assert_eq!(harness.app.pending.keys(), ["req-e1-62"], "B is still unanswered");
+    assert!(harness.app.state.prompt.is_some(), "B is still on screen");
+    let warnings = warnings(&harness.app);
+    assert!(
+        warnings.iter().any(|w| w.contains("taken down before your answer could be sent")),
+        "the dropped answer is visible: {warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_deferred_answer_reaches_the_prompt_it_was_given_for() {
+    use crate::surface::SurfaceAction;
+    let mut harness = silent_on("session/getHistory");
+    harness.app.metadata_timeout = Duration::from_millis(300);
+    harness.push(permission_request(61, "req-e1-61"));
+    let message = harness.next_inbound().await;
+    harness.app.on_inbound(message);
+    only(&mut harness.app, "history");
+    harness.app.start_settle(Instant::now()).await;
+    let allow = SurfaceAction::AnswerPrompt { allowed: true, answer: None };
+    harness.app.surface_action(allow).await;
+    assert_eq!(harness.app.deferred.len(), 1);
+
+    settle_fully(&mut harness.app).await;
+    harness.settle_wire().await;
+    let answers = client_answers(&harness.frames()).into_iter().cloned().collect::<Vec<_>>();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers[0]["id"], 61);
+    assert!(harness.app.state.prompt.is_none());
 }

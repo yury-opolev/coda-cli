@@ -49,6 +49,10 @@ pub(in crate::app) enum Deferred {
     Submit { text: String, pastes: u32 },
     /// Work a surface asked for.
     Surface(SurfaceAction),
+    /// An answer to the decision on screen when it was given, identified by
+    /// its registry key: by the time it runs, that decision may have been
+    /// taken down and another opened in its place.
+    Answer { key: Option<String>, allowed: bool, answer: Option<String> },
     /// Ctrl+B: send the running foreground work to the background.
     BackgroundNow,
 }
@@ -252,12 +256,19 @@ impl App {
             return;
         }
         // One decision per prompt: a second answer pressed while the first
-        // waits would otherwise land on whatever prompt comes next.
-        let answers = |held: &Deferred| {
-            matches!(held, Deferred::Surface(SurfaceAction::AnswerPrompt { .. }))
+        // waits is not held again.
+        let action = match action {
+            SurfaceAction::AnswerPrompt { allowed, answer } => {
+                if self.deferred.iter().any(|held| matches!(held, Deferred::Answer { .. })) {
+                    self.hint(WAITING);
+                    return;
+                }
+                let key = self.pending.current().map(|entry| entry.key());
+                Deferred::Answer { key, allowed, answer }
+            }
+            action => Deferred::Surface(action),
         };
-        let action = Deferred::Surface(action);
-        if self.deferred.contains(&action) || (answers(&action) && self.deferred.iter().any(answers)) {
+        if self.deferred.contains(&action) {
             self.hint(WAITING);
             return;
         }
@@ -319,9 +330,32 @@ impl App {
                     }
                 }
                 Deferred::Surface(action) => self.apply_surface_action(action).await,
+                Deferred::Answer { key, allowed, answer } => {
+                    self.answer_if_still_open(key, allowed, answer).await
+                }
                 Deferred::BackgroundNow => self.background_now().await,
             }
         }
+    }
+
+    /// Sends a held answer, but only to the decision it was given for: that
+    /// one must still be the one on screen. Anything else — taken down by a
+    /// snapshot, replaced by the next in the queue — gets nothing, and the
+    /// user is told.
+    async fn answer_if_still_open(&mut self, key: Option<String>, allowed: bool, answer: Option<String>) {
+        let on_screen = self.state.prompt.is_some()
+            && self
+                .surfaces
+                .top()
+                .is_some_and(|s| s.as_any().is::<crate::surface::prompt::PromptSurface>());
+        if on_screen && self.pending.current().map(|entry| entry.key()) == key {
+            self.answer_open_prompt(allowed, answer).await;
+            return;
+        }
+        self.notice(
+            "That decision was taken down before your answer could be sent, so nothing was sent.",
+            NoticeLevel::Warning,
+        );
     }
 }
 
