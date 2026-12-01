@@ -238,3 +238,23 @@ async fn engine_bound_surface_actions_wait_and_local_ones_do_not() {
     promptly("Ctrl+B", app.request_background_now()).await;
     assert_eq!(app.deferred.len(), 3);
 }
+#[tokio::test]
+async fn a_failed_deferred_submission_never_overwrites_a_newer_draft() {
+    let mut harness = silent_on("session/getHistory");
+    harness.app.metadata_timeout = Duration::from_millis(300);
+    only(&mut harness.app, "history");
+    harness.app.start_settle(Instant::now()).await;
+    harness.app.composer.set_text("first message");
+    harness.app.apply_input(key(KeyCode::Enter)).await;
+    harness.app.composer.set_text("newer draft");
+
+    let answer = reply(&mut harness.app).await;
+    harness.app.on_settle_reply(answer);
+    // Sending now fails: the draft it restores must not replace the newer one.
+    harness.app.engine_connected = false;
+    harness.app.settle_step(Instant::now()).await;
+
+    let text = harness.app.composer.text().to_owned();
+    assert!(text.contains("first message"), "the failed submission was lost: {text:?}");
+    assert!(text.contains("newer draft"), "the newer draft was overwritten: {text:?}");
+}

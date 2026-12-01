@@ -269,7 +269,22 @@ impl App {
         while self.settle_op.is_none() {
             let Some(action) = self.deferred.pop_front() else { break };
             match action {
-                Deferred::Submit { text, pastes } => self.submit_text(text, pastes).await,
+                Deferred::Submit { text, pastes } => {
+                    // Typed while the submission waited: kept, never replaced
+                    // by a draft a failed send puts back.
+                    let newer = self.composer.text().to_owned();
+                    self.composer.clear();
+                    self.submit_text(text, pastes).await;
+                    if !newer.is_empty() {
+                        let restored = self.composer.text().to_owned();
+                        let merged = if restored.is_empty() {
+                            newer
+                        } else {
+                            format!("{restored}\n{newer}")
+                        };
+                        self.composer.set_text(merged);
+                    }
+                }
                 Deferred::Surface(action) => self.apply_surface_action(action).await,
                 Deferred::BackgroundNow => self.background_now().await,
             }
