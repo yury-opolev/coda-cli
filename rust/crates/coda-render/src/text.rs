@@ -153,34 +153,134 @@ pub fn truncate(text: &str, max_width: usize) -> String {
 /// at grapheme boundaries rather than allowed to overflow. Returns at least one
 /// line.
 pub fn wrap(text: &str, max_width: usize) -> Vec<String> {
+    wrap_mapped(text, max_width).into_iter().map(|row| row.text).collect()
+}
+
+/// A verbatim run of a wrapped row copied from the source text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Piece {
+    /// Byte offset of the run in the row's display text.
+    pub display: usize,
+    /// Byte offset of the run in the wrapped source text.
+    pub source: usize,
+    /// Length of the run in bytes (identical in both).
+    pub len: usize,
+}
+
+/// One wrapped row plus where each of its runs came from in the source.
+///
+/// Wrapping can collapse runs of spaces, insert separators and hard-split
+/// words, so a row's display offsets drift from its source offsets. The
+/// pieces record that drift exactly, which is what lets a byte range found in
+/// the unwrapped text (a link) be placed on the cells the reader sees.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WrappedRow {
+    pub text: String,
+    pub pieces: Vec<Piece>,
+}
+
+impl WrappedRow {
+    /// Source byte range the row consumed (first piece start .. last piece
+    /// end); `None` when the row copied nothing from the source.
+    pub fn source_range(&self) -> Option<std::ops::Range<usize>> {
+        let first = self.pieces.first()?;
+        let last = self.pieces.last()?;
+        Some(first.source..last.source + last.len)
+    }
+
+    /// Display *cell* range covering `source ∩ row`, or `None` if disjoint or
+    /// empty.
+    ///
+    /// The display start comes from the first intersecting piece and the end
+    /// from the last, so a range spanning a separator the wrapper inserted or
+    /// collapsed stays one range. Cell bounds snap outwards to whole grapheme
+    /// clusters, so a zero-width mark is never split from its base.
+    pub fn cells_for(&self, source: std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        if source.end <= source.start {
+            return None;
+        }
+        let mut intersecting = self
+            .pieces
+            .iter()
+            .filter(|p| p.source < source.end && source.start < p.source + p.len);
+        let first = intersecting.next()?;
+        let last = intersecting.last().unwrap_or(first);
+        let display_start = first.display + source.start.max(first.source) - first.source;
+        let display_end = last.display + source.end.min(last.source + last.len) - last.source;
+
+        let mut cell = 0usize;
+        let mut start = None;
+        let mut end = 0usize;
+        for (index, grapheme) in self.text.grapheme_indices(true) {
+            let cells = grapheme_width(grapheme);
+            if start.is_none() && index + grapheme.len() > display_start {
+                start = Some(cell);
+            }
+            if index < display_end {
+                end = cell + cells;
+            }
+            cell += cells;
+        }
+        let start = start?;
+        (end > start).then_some(start..end)
+    }
+
+    /// Adds `by` to every piece's source offset, for rows wrapped from a
+    /// sub-slice of the text the ranges were found in.
+    pub fn offset_source(&mut self, by: usize) {
+        for piece in &mut self.pieces {
+            piece.source += by;
+        }
+    }
+
+    /// Appends `run`, copied verbatim from source byte `source`.
+    fn push_source(&mut self, source: usize, run: &str) {
+        let display = self.text.len();
+        match self.pieces.last_mut() {
+            Some(last) if last.display + last.len == display && last.source + last.len == source => {
+                last.len += run.len();
+            }
+            _ => self.pieces.push(Piece { display, source, len: run.len() }),
+        }
+        self.text.push_str(run);
+    }
+}
+
+/// [`wrap`], also recording which source bytes each row's text came from.
+///
+/// Separator and collapsed spaces inserted by the wrapper are not pieces.
+pub fn wrap_mapped(text: &str, max_width: usize) -> Vec<WrappedRow> {
     if max_width == 0 {
-        return vec![String::new()];
+        return vec![WrappedRow::default()];
     }
 
     let mut lines = Vec::new();
-    let mut current = String::new();
+    let mut current = WrappedRow::default();
     let mut current_width = 0usize;
+    let mut next_word = 0usize;
 
     for word in text.split(' ') {
+        let word_start = next_word;
+        next_word += word.len() + 1;
         if word.is_empty() {
             // A run of spaces: only meaningful mid-line, where it separates
             // words. Leading spaces on a wrapped line are dropped.
             if current_width > 0 && current_width < max_width {
-                current.push(' ');
+                current.text.push(' ');
                 current_width += 1;
             }
             continue;
         }
 
         let word_width = width(word);
-        let separator = usize::from(current_width > 0 && !current.ends_with(' '));
+        let separator = usize::from(current_width > 0 && !current.text.ends_with(' '));
 
         if current_width + separator + word_width <= max_width {
             if separator == 1 {
-                current.push(' ');
+                current.text.push(' ');
                 current_width += 1;
             }
-            current.push_str(word);
+            current.push_source(word_start, word);
             current_width += word_width;
             continue;
         }
@@ -191,20 +291,20 @@ pub fn wrap(text: &str, max_width: usize) -> Vec<String> {
         }
 
         if word_width <= max_width {
-            current.push_str(word);
+            current.push_source(word_start, word);
             current_width = word_width;
             continue;
         }
 
         // A single word wider than the budget: hard-split at grapheme
         // boundaries so a cluster is never torn in half.
-        for grapheme in word.graphemes(true) {
+        for (index, grapheme) in word.grapheme_indices(true) {
             let w = grapheme_width(grapheme);
             if current_width + w > max_width {
                 lines.push(std::mem::take(&mut current));
                 current_width = 0;
             }
-            current.push_str(grapheme);
+            current.push_source(word_start + index, grapheme);
             current_width += w;
         }
     }
@@ -218,21 +318,29 @@ pub fn wrap(text: &str, max_width: usize) -> Vec<String> {
 /// Used for preformatted content (code blocks, command output) where collapsing
 /// runs of spaces or breaking at spaces would corrupt the layout.
 pub fn wrap_preformatted(text: &str, max_width: usize) -> Vec<String> {
+    wrap_preformatted_mapped(text, max_width)
+        .into_iter()
+        .map(|row| row.text)
+        .collect()
+}
+
+/// [`wrap_preformatted`], also recording each row's source bytes.
+pub fn wrap_preformatted_mapped(text: &str, max_width: usize) -> Vec<WrappedRow> {
     if max_width == 0 {
-        return vec![String::new()];
+        return vec![WrappedRow::default()];
     }
 
     let mut lines = Vec::new();
-    let mut current = String::new();
+    let mut current = WrappedRow::default();
     let mut current_width = 0usize;
 
-    for grapheme in text.graphemes(true) {
+    for (index, grapheme) in text.grapheme_indices(true) {
         let w = grapheme_width(grapheme);
         if current_width + w > max_width {
             lines.push(std::mem::take(&mut current));
             current_width = 0;
         }
-        current.push_str(grapheme);
+        current.push_source(index, grapheme);
         current_width += w;
     }
 
@@ -555,5 +663,102 @@ mod tests {
             assert!(line.starts_with("  "), "line {line:?} lacks the indent");
             assert!(width(line) <= 12);
         }
+    }
+
+    // ── Source-aware wrapping ──────────────────────────────────────────────
+
+    #[test]
+    fn mapped_wrap_texts_are_identical_to_wrap() {
+        let inputs = [
+            "",
+            " ",
+            "   leading and trailing   ",
+            "a   b c",
+            "the quick brown fox jumps over the lazy dog",
+            "supercalifragilistic expialidocious",
+            "日本語日本語日本語 https://example.com/some/long/path?q=1#f",
+            "a\u{AD}b zero\u{200B}width 👨‍👩‍👧 e\u{0301}",
+        ];
+        for input in inputs {
+            for budget in 0..24 {
+                let mapped: Vec<String> =
+                    wrap_mapped(input, budget).into_iter().map(|r| r.text).collect();
+                assert_eq!(mapped, wrap(input, budget), "wrap {input:?} at {budget}");
+                let mapped: Vec<String> = wrap_preformatted_mapped(input, budget)
+                    .into_iter()
+                    .map(|r| r.text)
+                    .collect();
+                assert_eq!(mapped, wrap_preformatted(input, budget), "pre {input:?} at {budget}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hard_split_word_maps_each_row_contiguously_with_no_gap() {
+        let text = "abcdefghijklmnopqrstu";
+        let rows = wrap_mapped(text, 7);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].source_range(), Some(0..7));
+        assert_eq!(rows[1].source_range(), Some(7..14));
+        assert_eq!(rows[2].source_range(), Some(14..21));
+        for row in &rows {
+            assert_eq!(row.cells_for(0..text.len()), Some(0..7));
+        }
+    }
+
+    #[test]
+    fn repeated_spaces_map_each_word_to_its_true_source_bytes() {
+        let text = "a   b c";
+        let rows = wrap_mapped(text, 80);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "a  b c");
+        // "b" is source byte 4 but display byte 3; "c" is source 6, display 5.
+        assert_eq!(rows[0].cells_for(4..5), Some(3..4));
+        assert_eq!(rows[0].cells_for(6..7), Some(5..6));
+        // A range spanning the collapsed run stays one range.
+        assert_eq!(rows[0].cells_for(0..5), Some(0..4));
+        // The space run itself maps to nothing.
+        assert_eq!(rows[0].cells_for(1..4), None);
+    }
+
+    #[test]
+    fn wide_glyphs_before_a_range_give_cell_coordinates() {
+        let text = "日本 https://x.y";
+        let start = text.find("https").unwrap();
+        let rows = wrap_mapped(text, 80);
+        assert_eq!(rows[0].cells_for(start..text.len()), Some(5..16));
+        let rows = wrap_preformatted_mapped(text, 80);
+        assert_eq!(rows[0].cells_for(start..text.len()), Some(5..16));
+    }
+
+    #[test]
+    fn a_range_outside_a_row_maps_to_nothing() {
+        let rows = wrap_mapped("alpha beta", 5);
+        assert_eq!(rows[0].cells_for(6..10), None);
+        assert_eq!(rows[1].cells_for(6..10), Some(0..4));
+        assert_eq!(rows[1].cells_for(3..3), None);
+    }
+
+    #[test]
+    fn offset_source_shifts_rows_wrapped_from_a_sub_slice() {
+        let mut rows = wrap_mapped("beta", 10);
+        rows[0].offset_source(6);
+        assert_eq!(rows[0].source_range(), Some(6..10));
+        assert_eq!(rows[0].cells_for(6..10), Some(0..4));
+    }
+
+    #[test]
+    fn preformatted_rows_keep_spaces_as_source_pieces() {
+        let rows = wrap_preformatted_mapped("ab  cdef", 4);
+        assert_eq!(rows[0].source_range(), Some(0..4));
+        assert_eq!(rows[1].source_range(), Some(4..8));
+        assert_eq!(rows[1].cells_for(4..8), Some(0..4));
+    }
+
+    #[test]
+    fn a_range_ending_inside_a_grapheme_covers_the_whole_cell() {
+        // "e" + combining acute: a range covering only the base still owns the cell.
+        let rows = wrap_mapped("xe\u{0301}y", 10);
+        assert_eq!(rows[0].cells_for(1..2), Some(1..2));
     }
 }

@@ -65,6 +65,7 @@ unicode-width = "0.2"
 unicode-segmentation = "1"
 textwrap = "0.16"
 pulldown-cmark = { version = "0.13", default-features = false }
+linkify = "0.12"
 
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"

@@ -5,17 +5,24 @@
 //! colour comes from the block context, matching the C# formatter: inline
 //! emphasis is *stripped* rather than styled, and only structural elements
 //! (headings, code, callouts, links) change colour.
+//! Plain `http(s)://` URLs are detected once per paragraph, table cell and
+//! code line (see [`crate::links`]) and become links like `[text](url)` ones;
+//! explicit links win where the two overlap, and code keeps its syntax
+//! colours (the URL is only made clickable).
 //! Tables are buffered to share terminal-cell column widths and wrap each cell
 //! independently inside connected, single-line box-drawing borders. Headers
 //! are centered unless Markdown specifies a column alignment. If minimal
 //! columns cannot fit, cells are stacked in order; a wide grapheme in a
 //! one-cell viewport is shown as an ellipsis.
 
+use std::sync::Arc;
+
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::diff;
 use crate::line::{LinkSpan, RenderLine, Span};
+use crate::links::{self, LinkTarget};
 use crate::syntax::{Language, Tokenizer};
 use crate::text;
 use crate::theme::Role;
@@ -86,7 +93,9 @@ struct InlineLink {
     start: usize,
     end: usize,
     role: Role,
-    url: String,
+    url: Arc<str>,
+    /// Detected in plain text rather than written as `[text](url)`.
+    bare: bool,
 }
 
 /// Accumulated inline text plus the link ranges found inside it.
@@ -120,7 +129,33 @@ impl InlineBuffer {
 
 /// Renders markdown into rows wrapped to `width` cells.
 pub fn render(markdown: &str, width: usize) -> Vec<RenderLine> {
-    Renderer::new(width).run(markdown)
+    render_streaming(markdown, width, true)
+}
+
+/// Renders markdown that may still be streaming in.
+///
+/// While `complete` is false and the source does not end in whitespace, a
+/// bare URL that is the very last thing rendered may still be growing
+/// (`https://exa` before `mple.com` arrives), so it is left unlinked rather
+/// than pointing at a partial destination. The next delta re-renders the block
+/// and links it once text past it proves it finished.
+pub fn render_streaming(markdown: &str, width: usize, complete: bool) -> Vec<RenderLine> {
+    let mut renderer = Renderer::new(width);
+    renderer.render(markdown);
+    let growing = !complete && markdown.chars().last().is_some_and(|c| !c.is_whitespace());
+    if growing {
+        renderer.drop_provisional_url();
+    }
+    renderer.out
+}
+
+/// The most recent bare URL rendered, and whether it might still be growing.
+struct TrailingUrl {
+    url: Arc<str>,
+    /// Rows it was rendered on; `end` doubles as "nothing rendered after it".
+    rows: std::ops::Range<usize>,
+    /// Only non-whitespace follows it in its logical text.
+    open_ended: bool,
 }
 
 struct Renderer {
@@ -152,6 +187,8 @@ struct Renderer {
     in_image: bool,
     /// Suppresses the blank line before the very first block.
     wrote_any: bool,
+    /// The last bare URL rendered, for streaming's provisional tail.
+    trailing_url: Option<TrailingUrl>,
 }
 
 impl Renderer {
@@ -175,10 +212,11 @@ impl Renderer {
             link_start: None,
             in_image: false,
             wrote_any: false,
+            trailing_url: None,
         }
     }
 
-    fn run(mut self, markdown: &str) -> Vec<RenderLine> {
+    fn render(&mut self, markdown: &str) {
         let mut options = Options::empty();
         options.insert(Options::ENABLE_TABLES);
         options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -187,7 +225,43 @@ impl Renderer {
             self.handle(event);
         }
         self.flush_inline();
-        self.out
+    }
+
+    /// Records the last target of a logical text, if it is a bare URL, as the
+    /// candidate provisional tail; anything else clears the candidate.
+    fn note_trailing_url(&mut self, text: &str, last: Option<(&LinkTarget, bool)>, rows_start: usize) {
+        self.trailing_url = match last {
+            Some((target, true)) => Some(TrailingUrl {
+                url: target.url.clone(),
+                rows: rows_start..self.out.len(),
+                open_ended: !text[target.range.end..].chars().any(char::is_whitespace),
+            }),
+            _ => None,
+        };
+    }
+
+    /// Unlinks the trailing bare URL if nothing was rendered after it and
+    /// nothing but more URL-ish text follows it.
+    fn drop_provisional_url(&mut self) {
+        let Some(trailing) = self.trailing_url.take() else { return };
+        if !trailing.open_ended || trailing.rows.end != self.out.len() {
+            return;
+        }
+        for row in &mut self.out[trailing.rows] {
+            let removed: Vec<(usize, usize)> = row
+                .links
+                .iter()
+                .filter(|link| Arc::ptr_eq(&link.url, &trailing.url))
+                .map(|link| (link.start, link.end))
+                .collect();
+            if removed.is_empty() {
+                continue;
+            }
+            row.links.retain(|link| !Arc::ptr_eq(&link.url, &trailing.url));
+            row.spans.retain(|span| {
+                span.role != Role::Link || !removed.contains(&(span.start, span.end))
+            });
+        }
     }
 
     fn handle(&mut self, event: Event) {
@@ -385,7 +459,8 @@ impl Renderer {
                 start,
                 end,
                 role: Role::Link,
-                url: target,
+                url: target.into(),
+                bare: false,
             });
         } else {
             // The display text claims to be a different destination; mark it,
@@ -396,7 +471,8 @@ impl Renderer {
                 start,
                 end: end + 1,
                 role: Role::LinkDeceptive,
-                url: target,
+                url: target.into(),
+                bare: false,
             });
         }
     }
@@ -457,29 +533,64 @@ impl Renderer {
         let sanitized = text::sanitize(text);
         let text = sanitized.as_str();
 
+        // Explicit links first, then bare URLs that do not overlap them, all in
+        // byte offsets of the sanitized paragraph.
+        let explicit: Vec<LinkTarget> = links
+            .into_iter()
+            .map(|link| LinkTarget {
+                range: char_to_byte(text, link.start)..char_to_byte(text, link.end),
+                url: link.url,
+                role: Some(link.role),
+            })
+            .collect();
+        let explicit_starts: Vec<usize> = explicit.iter().map(|t| t.range.start).collect();
+        let targets = links::merge_bare(text, explicit, Some(Role::Link));
+
         let marker = self.pending_marker.take();
         let marker_width = marker.as_deref().map(text::width).unwrap_or(0);
         let budget = self.available_width().saturating_sub(marker_width).max(1);
 
-        let wrapped = text::wrap(text.trim(), budget);
-        let mut consumed = 0usize;
+        let trimmed = text.trim();
+        let trim_offset = text.len() - text.trim_start().len();
+        let rows_start = self.out.len();
 
-        for (i, chunk) in wrapped.iter().enumerate() {
+        for (i, mut row) in text::wrap_mapped(trimmed, budget).into_iter().enumerate() {
+            row.offset_source(trim_offset);
             let lead = match (&marker, i) {
                 (Some(marker), 0) => marker.clone(),
                 (Some(_), _) => " ".repeat(marker_width),
                 (None, _) => String::new(),
             };
 
-            let offset = text::width(&lead);
-            let (spans, link_spans) = row_link_spans(chunk, &links, consumed, offset);
-            consumed += chunk.chars().count() + 1; // account for the split space
-            self.push_row_with_links(format!("{lead}{chunk}"), self.role, spans, link_spans);
+            let (spans, link_spans) = links::row_links(&row, &targets, text::width(&lead));
+            self.push_row_with_links(format!("{lead}{}", row.text), self.role, spans, link_spans);
         }
+
+        let last = targets
+            .last()
+            .map(|target| (target, !explicit_starts.contains(&target.range.start)));
+        self.note_trailing_url(text, last, rows_start);
     }
 
     fn flush_table(&mut self) {
         let Some(table) = self.table.take() else { return };
+        let rows_start = self.out.len();
+        self.layout_table(&table);
+
+        // A bare URL ending the table's last cell may still be streaming in.
+        let last_cell = table.rows.iter().rev().find_map(|row| row.last());
+        let trailing = last_cell.and_then(|cell| {
+            let link = cell.links.iter().max_by_key(|link| link.start)?;
+            let range = char_to_byte(&cell.text, link.start)..char_to_byte(&cell.text, link.end);
+            Some((cell.text.clone(), LinkTarget { range, url: link.url.clone(), role: None }, link.bare))
+        });
+        match trailing {
+            Some((text, target, bare)) => self.note_trailing_url(&text, Some((&target, bare)), rows_start),
+            None => self.note_trailing_url("", None, rows_start),
+        }
+    }
+
+    fn layout_table(&mut self, table: &Table) {
         let available = self.available_width();
         let columns = table.alignments.len();
         let mut widths = vec![1; columns];
@@ -584,14 +695,18 @@ impl Renderer {
         for source_line in body.lines() {
             let sanitized = text::sanitize(source_line);
             let spans = tokenizer.tokenize_line(&sanitized);
-            let chunks = text::wrap_preformatted(&sanitized, self.available_width());
+            let rows_start = self.out.len();
+            let (rows, targets) =
+                links::preformatted_rows_with_targets(&sanitized, self.available_width());
 
-            for (i, chunk) in chunks.into_iter().enumerate() {
+            for (i, (chunk, links)) in rows.into_iter().enumerate() {
                 // Highlight spans are computed against the unwrapped line, so
-                // only the first visual row can carry them.
+                // only the first visual row can carry them. Links carry no
+                // colour here: the syntax colours stay, hover reveals them.
                 let spans = if i == 0 { spans.clone() } else { Vec::new() };
-                self.push_row(chunk, Role::Code, spans);
+                self.push_row_with_links(chunk, Role::Code, spans, links);
             }
+            self.note_trailing_url(&sanitized, targets.last().map(|t| (t, true)), rows_start);
         }
     }
 
@@ -633,7 +748,29 @@ impl Renderer {
 fn sanitized_table_cell(mut cell: InlineBuffer) -> InlineBuffer {
     remap_links_through_sanitize(&cell.text, &mut cell.links);
     cell.text = text::sanitize(&cell.text).replace('\n', " ");
+    // Bare URLs join the explicit links as ordinary char-offset links, so
+    // `table_cell_rows` stays the one source-aware path for cells.
+    for range in links::find_urls(&cell.text) {
+        let start = cell.text[..range.start].chars().count();
+        let end = start + cell.text[range.clone()].chars().count();
+        if cell.links.iter().any(|link| link.start < end && start < link.end) {
+            continue;
+        }
+        cell.links.push(InlineLink {
+            start,
+            end,
+            role: Role::Link,
+            url: Arc::from(&cell.text[range]),
+            bare: true,
+        });
+    }
+    cell.links.sort_by_key(|link| link.start);
     cell
+}
+
+/// Byte offset of char `index` in `text` (its length when past the end).
+fn char_to_byte(text: &str, index: usize) -> usize {
+    text.char_indices().nth(index).map_or(text.len(), |(byte, _)| byte)
 }
 
 /// Moves link char offsets from `source` to `text::sanitize(source)`, which
@@ -1130,7 +1267,7 @@ mod tests {
     fn a_link_row_carries_its_destination_url() {
         let rows = render("see the [docs](https://example.com/docs) now", 60);
         let row = rows.iter().find(|r| !r.links.is_empty()).expect("a link row");
-        assert_eq!(row.links[0].url, "https://example.com/docs");
+        assert_eq!(&*row.links[0].url, "https://example.com/docs");
     }
 
     #[test]
@@ -1173,7 +1310,7 @@ mod tests {
     fn a_deceptive_link_still_carries_its_real_destination() {
         let rows = render("[bank.com](https://evil.example/phish)", 60);
         let row = rows.iter().find(|r| !r.links.is_empty()).expect("a link row");
-        assert_eq!(row.links[0].url, "https://evil.example/phish");
+        assert_eq!(&*row.links[0].url, "https://evil.example/phish");
         // The warning glyph is part of the clickable run, so a click anywhere
         // on the flagged text resolves to the true, non-spoofed target.
         assert_eq!(row.link_at(0), Some("https://evil.example/phish"));
@@ -1185,7 +1322,7 @@ mod tests {
         let link_rows: Vec<_> = rows.iter().filter(|r| !r.links.is_empty()).collect();
         assert!(link_rows.len() >= 2, "the label should wrap onto more than one row");
         for row in link_rows {
-            assert!(row.links.iter().all(|l| l.url == "https://example.com/x"));
+            assert!(row.links.iter().all(|l| &*l.url == "https://example.com/x"));
         }
     }
 
@@ -1418,5 +1555,209 @@ mod tests {
         );
         assert!(combined.contains("before"), "text before escape must survive");
         assert!(combined.contains("after"), "text after escape must survive");
+    }
+
+    // ── Plain URLs ─────────────────────────────────────────────────────────
+
+    /// The row text under a link's cells.
+    fn covered(row: &RenderLine, link: &LinkSpan) -> String {
+        let mut cell = 0;
+        let mut out = String::new();
+        for grapheme in row.text.graphemes(true) {
+            if cell >= link.start && cell < link.end {
+                out.push_str(grapheme);
+            }
+            cell += text::grapheme_width(grapheme);
+        }
+        out
+    }
+
+    /// Every (row, link) fragment in order.
+    fn fragments(rows: &[RenderLine]) -> Vec<(&RenderLine, &LinkSpan)> {
+        rows.iter().flat_map(|row| row.links.iter().map(move |link| (row, link))).collect()
+    }
+
+    /// Asserts `url` is linked on every fragment, which together cover exactly
+    /// its text, every cell resolving to it and the cell after the last not.
+    fn assert_fully_linked(rows: &[RenderLine], url: &str, min_rows: usize) {
+        let parts: Vec<_> = fragments(rows).into_iter().filter(|(_, l)| &*l.url == url).collect();
+        assert!(parts.len() >= min_rows, "{} fragments of {url} in {rows:#?}", parts.len());
+        let first = parts[0].1.url.clone();
+        let mut text = String::new();
+        for (row, link) in &parts {
+            assert!(Arc::ptr_eq(&first, &link.url), "fragments share one destination");
+            for cell in link.start..link.end {
+                assert_eq!(row.link_at(cell), Some(url), "cell {cell} of {:?}", row.text);
+            }
+            text.push_str(&covered(row, link));
+        }
+        assert_eq!(text, url);
+        let (last_row, last) = parts.last().unwrap();
+        assert_eq!(last_row.link_at(last.end - 1), Some(url), "the final char is clickable");
+        assert_eq!(last_row.link_at(last.end), None, "the cell after the URL is not");
+    }
+
+    #[test]
+    fn a_hard_split_explicit_link_keeps_exact_cells_on_every_row() {
+        let url = "https://example.com/abcdefghijklmnopqrstuvwxyz";
+        let rows = render(&format!("x [{url}]({url}) y"), 12);
+        assert_fully_linked(&rows, url, 4);
+    }
+
+    #[test]
+    fn a_bare_url_wrapped_over_many_rows_links_every_cell_of_every_fragment() {
+        let url = "https://example.com/a/really/long/path/to/something?x=1&y=%20#frag";
+        let rows = render(&format!("see {url} end"), 20);
+        assert_fully_linked(&rows, url, 3);
+        for (row, link) in fragments(&rows) {
+            let span = Span::new(link.start, link.end, Role::Link);
+            assert!(row.spans.contains(&span), "prose URLs are coloured: {:?}", row.spans);
+        }
+    }
+
+    #[test]
+    fn several_bare_urls_in_a_paragraph_stop_at_punctuation_and_parentheses() {
+        let rows = render("See https://a.com/x, and (https://b.com/y).", 80);
+        assert_eq!(
+            rows[0].links,
+            vec![LinkSpan::new(4, 19, "https://a.com/x"), LinkSpan::new(26, 41, "https://b.com/y")]
+        );
+        assert_eq!(
+            rows[0].spans,
+            vec![Span::new(4, 19, Role::Link), Span::new(26, 41, Role::Link)]
+        );
+    }
+
+    #[test]
+    fn explicit_links_take_precedence_over_bare_urls() {
+        let rows = render("[docs](https://real.com) https://real.com", 80);
+        assert_eq!(rows[0].text, "docs https://real.com");
+        assert_eq!(
+            rows[0].links,
+            vec![LinkSpan::new(0, 4, "https://real.com"), LinkSpan::new(5, 21, "https://real.com")]
+        );
+
+        let rows = render("[https://good.com](https://evil.com)", 80);
+        assert_eq!(rows[0].text, "https://good.com\u{26A0}");
+        assert_eq!(rows[0].links, vec![LinkSpan::new(0, 17, "https://evil.com")]);
+        assert_eq!(rows[0].spans, vec![Span::new(0, 17, Role::LinkDeceptive)]);
+    }
+
+    #[test]
+    fn a_url_in_inline_code_is_linked() {
+        let rows = render("run `https://e.com/c` now", 80);
+        assert_eq!(rows[0].text, "run https://e.com/c now");
+        assert_eq!(rows[0].links, vec![LinkSpan::new(4, 19, "https://e.com/c")]);
+    }
+
+    #[test]
+    fn a_url_in_a_table_cell_is_linked_across_wrapped_cell_rows_inside_the_borders() {
+        let url = "https://example.com/some/long/path";
+        let rows = render(&format!("| Link | Note |\n|---|---|\n| {url} | x |"), 30);
+        assert!(rows.iter().all(|row| text::width(&row.text) <= 30));
+        assert_fully_linked(&rows, url, 2);
+        for (row, link) in fragments(&rows) {
+            let text = covered(row, link);
+            assert!(!text.contains('\u{2502}') && !text.contains(' '), "{text:?}");
+            assert!(link.start >= 2, "the left border and inset are not the link");
+            assert!(row.spans.contains(&Span::new(link.start, link.end, Role::Link)));
+        }
+    }
+
+    #[test]
+    fn a_url_in_a_fenced_code_block_is_linked_without_recolouring() {
+        let line = "let u = \"https://e.com/q?a=1\";";
+        let rows = render(&format!("```rust\n{line}\n```"), 80);
+        let row = rows.iter().find(|r| r.text == line).expect("the code row");
+        assert_eq!(row.links, vec![LinkSpan::new(9, 28, "https://e.com/q?a=1")]);
+        let syntax = Tokenizer::new(Language::from_info_string("rust")).tokenize_line(line);
+        assert_eq!(row.spans, syntax, "syntax colours are untouched");
+        assert!(row.spans.iter().all(|s| s.role != Role::Link));
+    }
+
+    #[test]
+    fn a_wrapped_url_in_a_code_block_is_linked_on_every_row() {
+        let url = "https://example.com/a/b/c/d/e/f/g";
+        let rows = render(&format!("```\n  x = {url}\n```"), 12);
+        assert_fully_linked(&rows, url, 3);
+        assert!(rows.iter().all(|row| row.spans.is_empty()));
+    }
+
+    #[test]
+    fn a_url_after_a_stripped_escape_sequence_covers_only_visible_cells() {
+        let rows = render("\u{1b}[31mhttps://e.com\u{1b}[0m", 80);
+        assert_eq!(rows[0].text, "https://e.com");
+        assert_eq!(rows[0].links, vec![LinkSpan::new(0, 13, "https://e.com")]);
+    }
+
+    #[test]
+    fn wide_text_before_a_bare_url_shifts_it_by_cells() {
+        let rows = render("日本語 https://e.com/x", 80);
+        assert_eq!(rows[0].links, vec![LinkSpan::new(7, 22, "https://e.com/x")]);
+    }
+
+    #[test]
+    fn a_url_is_never_joined_with_the_text_on_the_next_line() {
+        for markdown in [
+            "```\nhttps://e.com/a\ncontinued\n```",
+            "https://e.com/a\n\ncontinued",
+            "https://e.com/a\ncontinued",
+        ] {
+            let rows = render(markdown, 80);
+            let urls: Vec<_> = fragments(&rows).iter().map(|(_, l)| l.url.to_string()).collect();
+            assert_eq!(urls, vec!["https://e.com/a"], "{markdown:?}");
+        }
+    }
+
+    #[test]
+    fn a_hard_split_url_in_a_list_item_excludes_the_marker_and_indent() {
+        let url = "https://example.com/a/really/long/path/segment";
+        let rows = render(&format!("- see {url}"), 20);
+        assert!(rows[0].text.starts_with("\u{2022} "));
+        assert_fully_linked(&rows, url, 3);
+        assert!(fragments(&rows).iter().all(|(_, link)| link.start >= 2));
+    }
+
+    #[test]
+    fn a_growing_url_at_the_end_of_a_stream_is_provisional() {
+        assert!(fragments(&render_streaming("go to https://exa", 80, false)).is_empty());
+        assert!(fragments(&render_streaming("go to https://example.com/path", 80, false)).is_empty());
+        let rows = render_streaming("go to https://example.com/path", 80, false);
+        assert!(rows[0].spans.is_empty(), "no colour for a provisional URL either");
+
+        let rows = render_streaming("go to https://example.com/path ", 80, false);
+        assert_eq!(rows[0].links, vec![LinkSpan::new(6, 30, "https://example.com/path")]);
+        let rows = render_streaming("go to https://example.com/path", 80, true);
+        assert_eq!(rows[0].links, vec![LinkSpan::new(6, 30, "https://example.com/path")]);
+    }
+
+    #[test]
+    fn streamed_deltas_end_in_one_full_target_and_never_a_partial_one() {
+        let full = "https://example.com/path";
+        let mut source = String::new();
+        for delta in ["see https://exa", "mple.com/pa", "th done"] {
+            source.push_str(delta);
+            let rows = render_streaming(&source, 80, false);
+            for (_, link) in fragments(&rows) {
+                assert_eq!(&*link.url, full, "after {source:?}");
+            }
+        }
+        assert_fully_linked(&render_streaming(&source, 80, false), full, 1);
+        assert_fully_linked(&render_streaming(&source, 80, true), full, 1);
+    }
+
+    #[test]
+    fn only_the_trailing_url_is_provisional() {
+        let rows = render_streaming("a https://a.com/x b https://b.com/y", 80, false);
+        assert_eq!(rows[0].links, vec![LinkSpan::new(2, 17, "https://a.com/x")]);
+    }
+
+    #[test]
+    fn a_growing_url_in_a_streaming_code_block_is_provisional() {
+        assert!(fragments(&render_streaming("```\nhttps://exa", 80, false)).is_empty());
+        let rows = render_streaming("```\nhttps://example.com\n", 80, false);
+        assert_eq!(fragments(&rows).len(), 1);
+        let rows = render_streaming("```\nhttps://exa", 80, true);
+        assert_eq!(fragments(&rows).len(), 1);
     }
 }

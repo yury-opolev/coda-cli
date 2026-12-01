@@ -3,6 +3,7 @@
 
 pub mod diff;
 pub mod line;
+pub mod links;
 pub mod markdown;
 pub mod syntax;
 pub mod text;
