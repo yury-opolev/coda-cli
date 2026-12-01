@@ -139,6 +139,14 @@ pub enum Action {
     None,
 }
 
+/// Ctrl+L, which repaints the screen. Exposed so the application can honour
+/// it ahead of open surfaces, which never bind it.
+pub fn is_repaint(key: KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release
+        && key.code == KeyCode::Char('l')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
 /// Resolves a key event to an action.
 pub fn resolve(key: KeyEvent, context: KeyContext) -> Action {
     // Windows reports both press and release; acting on both would double every

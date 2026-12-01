@@ -104,6 +104,12 @@ for limits, failure behavior, and compatibility with older logging flags.
     any tool calls planned after it in the same batch are skipped so the model re-plans.
     Waiting less **never kills** the command; `timeoutSeconds` is a separate, optional
     *work deadline* that kills the process tree after N seconds (no default).
+  - **Commands are non-interactive.** stdin is closed and stdout/stderr are captured;
+    on Windows the shell also runs without Coda's console (a hidden console of its own,
+    inherited by everything it starts), so no nested program can paint prompts over the
+    TUI or read your keystrokes. A command that waits for terminal input sees end-of-input
+    or fails with its own diagnostic; pipe the answer in or use the program's
+    non-interactive flags, or run it yourself in a separate terminal.
   - **Messages you send while a tool runs do not interrupt it** — your message reaches the
     model at the next boundary: when the command finishes or yields at its budget (at most
     30 s). To stop waiting immediately, background it explicitly with `Ctrl+B`.
@@ -252,7 +258,7 @@ cursor between the lines of a multi-line prompt · `Ctrl+Up`/`Ctrl+Down` step th
 twice within 1.5 s while the agent is working asks to stop the current turn — `Enter` then stops
 it and `Esc` keeps it going ·
 `Ctrl+C` copies the current transcript selection and, with nothing selected,
-exits on a **second** press · `/exit` (or `/quit`) exits — there is **no `Ctrl+D`** binding · `Ctrl+L` repaints the screen (use it if a tool that wrote to the terminal directly has left stray
+exits on a **second** press · `/exit` (or `/quit`) exits — there is **no `Ctrl+D`** binding · `Ctrl+L` repaints the screen — it clears the terminal and redraws every cell from the current state, keeping your draft, attachments, scroll position, open overlays and running work (use it if a program that wrote to the terminal directly has left stray
 characters behind) · `F2`
 switches between full-screen and inline · `Ctrl+B` **backgrounds now**: the agent stops waiting on the
 command or task it is running (which keeps running and reports back when it finishes) · `Ctrl+End` jumps to the newest transcript output (the scrollbar shows position).
@@ -391,7 +397,8 @@ governs what the agent may do on your behalf, and approving a command you just
 typed would be theatre — and its output is shown to you rather than silently
 added to the model's context. The agent has its own `run_command` tool for when
 it needs to run something. The shell matches that tool's: PowerShell on
-Windows, `sh` elsewhere.
+Windows, `sh` elsewhere — and, like it, runs non-interactively: stdin is closed,
+and on Windows the command gets a hidden console of its own instead of the TUI's.
 
 > **Tip:** append `--help` (or `-h`) to any command for its usage and examples, e.g. `/model --help`.
 

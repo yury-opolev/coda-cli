@@ -248,6 +248,13 @@ session and never reused: the engine issues `task-00000001`, `task-00000002`, �
 at minimum, wider past `task-99999999`), so clients must not parse them or assume a length.
 This is runtime discovery, not an archive of task logs from earlier engine processes.
 
+**Shell commands never touch the transport.** A `run_command` child gets a closed stdin and
+captured stdout/stderr — never the engine's — and on Windows it is started without the
+engine's console (a hidden console of its own, inherited by anything it starts), regardless
+of who launched `coda serve`. Its output reaches clients only as tool results and task
+notifications; a program that needs terminal input sees end-of-input or fails with its own
+diagnostic.
+
 **Task controls (non-blocking runtime).** Every `run_command` runs as a `shell` task (at most
 32 run at once; another is refused with an explanatory tool error), every long MCP tool call
 as a `tool` task, and

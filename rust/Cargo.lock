@@ -602,6 +602,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "coda-agent",
  "coda-auth",
  "coda-boot",
  "coda-client",
@@ -615,6 +616,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

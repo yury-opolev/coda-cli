@@ -66,7 +66,8 @@ pub(super) struct Output {
 /// apart would reorder a command's own diagnostics away from the output they
 /// describe.
 pub(super) async fn run(command: &str, working_dir: &std::path::Path) -> Output {
-    let mut child = match Command::new(shell_program())
+    let mut builder = Command::new(shell_program());
+    builder
         .args(shell_args(command))
         .current_dir(working_dir)
         // Inherited stdin is what makes an interactive command hang forever
@@ -75,9 +76,14 @@ pub(super) async fn run(command: &str, working_dir: &std::path::Path) -> Output 
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
+        .kill_on_drop(true);
+    // Not this terminal's console either: a nested program writing to the
+    // console directly (a `Read-Host` prompt, `echo > CON`) would otherwise
+    // paint over the screen behind the renderer's back. The shell gets a
+    // hidden console of its own, as the agent's `run_command` does.
+    #[cfg(windows)]
+    builder.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let mut child = match builder.spawn() {
         Ok(child) => child,
         Err(error) => {
             return Output { text: format!("Could not run the command: {error}"), failed: true };

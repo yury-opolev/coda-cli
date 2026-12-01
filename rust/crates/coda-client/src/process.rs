@@ -124,6 +124,14 @@ impl Engine {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // Deliberately *not* started without a console (CREATE_NO_WINDOW) on
+        // Windows, unlike the shells the engine runs. The engine hosts the
+        // Entra broker sign-in, whose interactive Windows (WAM) dialog is
+        // parented to `GetConsoleWindow()`'s root owner — the user's terminal.
+        // Without the console that returns no window and the dialog has no
+        // owner. Isolation is enforced where it matters instead: every shell
+        // the engine starts (`run_command`) gets a console of its own, which
+        // also protects engines launched by other clients.
 
         if let Some(dir) = &command.working_dir {
             builder.current_dir(dir);
