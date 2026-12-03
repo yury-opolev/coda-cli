@@ -278,6 +278,10 @@ pub struct App {
     surfaces: crate::surface::stack::SurfaceStack,
     /// Local Coda file locations for this session.
     paths: Paths,
+    /// Opt-in display of the routine "showing the most recent N of M
+    /// messages" paging notice. Read from settings at boot, updated by
+    /// `/settings`.
+    pub(super) show_history_paging_notice: bool,
     /// How the engine was launched, so it can be restarted in place.
     engine_command: EngineCommand,
     /// A freshly started engine waiting for the run loop to swap it in.

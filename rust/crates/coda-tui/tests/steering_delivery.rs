@@ -826,12 +826,13 @@ fn a_rebuild_that_shows_the_delivered_message_keeps_no_second_copy_of_it() {
 
 #[test]
 fn a_tail_page_still_covers_the_committed_prefix_it_announced_as_partly_unloaded() {
-    // The window this client asks for is the newest page, and when earlier
-    // entries are left out it says so ("showing the most recent N of M").
-    // Those entries are not missing — they are announced. A delivered message
+    // The window this client asks for is the newest page, and earlier entries
+    // are left out (an opted-in client says so: "showing the most recent N of
+    // M"). Those entries are not missing — they are known to be earlier.
+    // A delivered message
     // that belongs among them is part of the conversation either way, and
     // appending it at the *bottom* would place it after everything that came
-    // later, which is the one thing the announcement does not license.
+    // later, which the paging does not license.
     let mut state = stranded_after_rebuild(Some(HistoryCoverage::of_read(&{
         let mut paged = read(250);
         paged.entries = Vec::new();
