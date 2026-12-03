@@ -10,6 +10,7 @@ pub mod commands;
 pub mod composer;
 pub mod config;
 pub mod coverage;
+pub mod detail;
 pub mod diagnostics;
 pub mod exit;
 pub mod hint;
