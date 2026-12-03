@@ -459,7 +459,7 @@ and simply wider past `task-99999999`.
   and `m` are refused by the engine ("already finished").
 
 The detail page uses the window's full width. Model-written prose — task instructions and
-reports, and descriptions in the other browsers — is reflowed at word boundaries to the
+reports, and skill descriptions — is reflowed at word boundaries to the
 current width (and again on resize), while lists, headings, code blocks, tables and command
 output keep their lines; a long field value wraps under itself, and `End` reaches the last
 wrapped line in every browser.
