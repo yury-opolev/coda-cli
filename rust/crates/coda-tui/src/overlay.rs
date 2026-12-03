@@ -8,6 +8,7 @@
 //! Like the keymap, this is deliberately free of terminal and engine
 //! dependencies so all of its behaviour is testable without a screen.
 
+use crate::detail::DetailFormat;
 use coda_render::text;
 
 /// Rows moved by a page key.
@@ -36,6 +37,9 @@ pub struct Item {
     pub cells: Vec<String>,
     /// Lines shown in the detail view.
     pub detail: Vec<String>,
+    /// How each detail line is laid out, parallel to `detail`; a missing
+    /// entry is a field.
+    pub detail_formats: Vec<DetailFormat>,
     /// Active item, distinct from the row carrying keyboard focus.
     pub is_current: bool,
 }
@@ -46,12 +50,25 @@ impl Item {
             id: id.into(),
             cells,
             detail: Vec::new(),
+            detail_formats: Vec::new(),
             is_current: false,
         }
     }
 
     pub fn with_detail(mut self, detail: Vec<String>) -> Self {
         self.detail = detail;
+        self.detail_formats.clear();
+        self
+    }
+
+    /// Detail built from sections, each laid out in its own format.
+    pub fn with_detail_sections(mut self, sections: Vec<(DetailFormat, Vec<String>)>) -> Self {
+        self.detail.clear();
+        self.detail_formats.clear();
+        for (format, lines) in sections {
+            self.detail_formats.extend(std::iter::repeat_n(format, lines.len()));
+            self.detail.extend(lines);
+        }
         self
     }
 
@@ -293,6 +310,13 @@ impl Browser {
     /// Detail lines of the selected row.
     pub fn detail_lines(&self) -> &[String] {
         self.selected().map_or(&[], |item| item.detail.as_slice())
+    }
+
+    /// Detail line formats of the selected row, parallel to [`detail_lines`].
+    ///
+    /// [`detail_lines`]: Browser::detail_lines
+    pub fn detail_formats(&self) -> &[DetailFormat] {
+        self.selected().map_or(&[], |item| item.detail_formats.as_slice())
     }
 
     /// Formats a row's cells, truncated to each column's width.

@@ -11,6 +11,7 @@ use coda_proto::messages::{
 
 use crate::config::McpServer;
 use coda_proto::responses::TaskListResult;
+use crate::detail::DetailFormat;
 use crate::overlay::{Browser, Column, Item};
 
 /// Status glyphs shared across browsers.
@@ -218,10 +219,12 @@ pub fn skills(skills: &[WireSkill]) -> Browser {
                 if let Some(hint) = &skill.argument_hint {
                     detail.push(format!("arguments      {hint}"));
                 }
+                let mut sections = Vec::new();
                 if let Some(description) = &skill.description {
                     detail.push(String::new());
-                    detail.push(description.clone());
+                    sections.push((DetailFormat::Prose, vec![description.clone()]));
                 }
+                sections.insert(0, (DetailFormat::Field, detail));
 
                 Item::new(
                     &skill.name,
@@ -232,7 +235,7 @@ pub fn skills(skills: &[WireSkill]) -> Browser {
                         skill.description.clone().unwrap_or_default(),
                     ],
                 )
-                .with_detail(detail)
+                .with_detail_sections(sections)
             })
             .collect(),
     );
@@ -629,23 +632,29 @@ pub fn tasks(result: &TaskListResult, view: TaskView) -> Browser {
                 }
                 detail.push(String::new());
                 detail.push("Instructions".to_string());
-                if task.description.is_empty() {
-                    detail.push("(none recorded)".into());
+                let instructions = if task.description.is_empty() {
+                    vec!["(none recorded)".to_string()]
                 } else {
-                    detail.extend(task.description.lines().map(str::to_string));
-                }
+                    task.description.lines().map(str::to_string).collect()
+                };
+                let mut sections = vec![
+                    (DetailFormat::Field, detail),
+                    (DetailFormat::Prose, instructions),
+                ];
                 if let Some(report) = &task.report {
-                    detail.push(String::new());
-                    detail.push("report".to_string());
-                    detail.extend(report.lines().map(str::to_string));
+                    sections.push((DetailFormat::Field, vec![String::new(), "report".to_string()]));
+                    sections.push((DetailFormat::Prose, report.lines().map(str::to_string).collect()));
                 }
-                detail.push(String::new());
-                detail.push("output (tail)".to_string());
-                if task.output_tail.is_empty() {
-                    detail.push("(no output yet)".into());
+                sections.push((
+                    DetailFormat::Field,
+                    vec![String::new(), "output (tail)".to_string()],
+                ));
+                let output = if task.output_tail.is_empty() {
+                    vec!["(no output yet)".to_string()]
                 } else {
-                    detail.extend(task.output_tail.lines().map(str::to_string));
-                }
+                    task.output_tail.lines().map(str::to_string).collect()
+                };
+                sections.push((DetailFormat::Preformatted, output));
 
                 // Task ids restart per session, so the row id must include the
                 // session or two rows would be indistinguishable.
@@ -667,7 +676,7 @@ pub fn tasks(result: &TaskListResult, view: TaskView) -> Browser {
                         }),
                     ],
                 )
-                .with_detail(detail)
+                .with_detail_sections(sections)
             })
             .collect(),
     );
@@ -1101,6 +1110,9 @@ mod tests {
         assert!(detail.contains("pdf"));
         assert!(detail.contains("/x/SKILL.md"));
         assert!(detail.contains("PDF tools"));
+        let item = &browser.visible_items()[0];
+        assert_eq!(item.detail_formats.last(), Some(&crate::detail::DetailFormat::Prose));
+        assert_eq!(item.detail_formats[0], crate::detail::DetailFormat::Field);
     }
 
     #[test]
@@ -1321,6 +1333,29 @@ mod tests {
         let report = row.detail.iter().position(|line| line == "report").expect("report section");
         assert!(report > start + 3);
         assert!(browser.footer().contains("Enter details"), "{}", browser.footer());
+    }
+
+    #[test]
+    fn task_details_tag_instructions_and_reports_as_prose_and_output_as_preformatted() {
+        use crate::detail::DetailFormat::{Field, Preformatted, Prose};
+        let mut result = task_listing("s", "completed");
+        result.tasks[0].description = "Check the login flow.\n\nThen the token refresh.".into();
+        result.tasks[0].report = Some("all good".into());
+        result.tasks[0].output_tail = "line one\nline two".into();
+        let browser = tasks(&result, TaskView::History);
+        let row = &browser.visible_items()[0];
+        assert_eq!(row.detail_formats.len(), row.detail.len());
+        let format_of = |text: &str| {
+            row.detail_formats[row.detail.iter().position(|line| line == text).unwrap()]
+        };
+        assert_eq!(format_of("Instructions"), Field);
+        assert_eq!(format_of("Check the login flow."), Prose);
+        assert_eq!(format_of("Then the token refresh."), Prose);
+        assert_eq!(format_of("all good"), Prose);
+        assert_eq!(format_of("output (tail)"), Field);
+        assert_eq!(format_of("line one"), Preformatted);
+        assert_eq!(format_of("line two"), Preformatted);
+        assert!(row.detail_formats[..6].iter().all(|f| *f == Field));
     }
 
     #[test]

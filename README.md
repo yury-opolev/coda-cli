@@ -458,6 +458,12 @@ and simply wider past `task-99999999`.
   active/history · `r` reloads · `/` filters · `Esc` or `q` closes. On a finished task `b`, `x`
   and `m` are refused by the engine ("already finished").
 
+The detail page uses the window's full width. Model-written prose — task instructions and
+reports, and skill descriptions — is reflowed at word boundaries to the
+current width (and again on resize), while lists, headings, code blocks, tables and command
+output keep their lines; a long field value wraps under itself, and `End` reaches the last
+wrapped line in every browser.
+
 `/send <task-id> <message>` delivers a message to a running subagent's inbox: it is delivered
 at the subagent's next boundary (a wait on a running command ends within 30 s at most), or
 wakes it if it is parked. `/stop` interrupts the running turn and stops **every** running task. Everything here is
