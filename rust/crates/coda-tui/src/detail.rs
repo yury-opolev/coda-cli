@@ -39,7 +39,7 @@ pub fn layout(lines: &[String], formats: &[DetailFormat], width: usize) -> Vec<S
                 out.extend(prose(&std::mem::take(&mut pending), width));
             }
             match format {
-                DetailFormat::Preformatted => out.extend(text::wrap_preformatted(sub, width)),
+                DetailFormat::Preformatted => out.extend(hard_wrap(sub, width)),
                 _ => out.extend(field(sub, width)),
             }
         }
@@ -62,8 +62,13 @@ fn hang(prefix: &str, body: &str, indent: usize, width: usize) -> Vec<String> {
         return vec![String::new()];
     }
     let prefix_width = text::width(prefix);
-    if prefix_width >= width || indent >= width {
-        return text::wrap_preformatted(&format!("{prefix}{body}"), width);
+    let widest = body.graphemes(true).map(text::grapheme_width).max().unwrap_or(0);
+    let hanging = prefix_width.max(indent);
+    // When the indent leaves no room for the widest grapheme, drop it rather
+    // than overflow. Only a grapheme wider than the whole width can still
+    // overflow, alone on its row.
+    if hanging > 0 && (hanging >= width || hanging + widest > width) {
+        return hang("", &format!("{}{body}", prefix.trim_start()), 0, width);
     }
 
     let finish = |row: &str| row.trim_end().to_string();
@@ -118,6 +123,25 @@ fn hang(prefix: &str, body: &str, indent: usize, width: usize) -> Vec<String> {
     rows
 }
 
+/// Hard-wraps by grapheme. Unlike [`text::wrap_preformatted`], a grapheme
+/// wider than the width gets a row of its own without an empty row before it.
+fn hard_wrap(line: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut row_width = 0;
+    for grapheme in line.graphemes(true) {
+        let w = text::grapheme_width(grapheme);
+        if row_width + w > width && !row.is_empty() {
+            rows.push(std::mem::take(&mut row));
+            row_width = 0;
+        }
+        row.push_str(grapheme);
+        row_width += w;
+    }
+    rows.push(row);
+    rows
+}
+
 /// A `label      value` row wraps its value under the value; anything else
 /// keeps its leading indentation on every row.
 fn field(line: &str, width: usize) -> Vec<String> {
@@ -164,9 +188,18 @@ fn list_marker(trimmed: &str) -> Option<usize> {
     if ["- ", "* ", "+ "].iter().any(|m| trimmed.starts_with(m)) {
         return Some(2);
     }
+    // CommonMark allows nine digits, but a hard-wrapped sentence often starts a
+    // line with a year ("2024. It was"), so ordered markers stop at three.
     let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
     let rest = &trimmed.as_bytes()[digits..];
-    ((1..=9).contains(&digits) && matches!(rest, [b'.' | b')', b' ', ..])).then_some(digits + 2)
+    ((1..=3).contains(&digits) && matches!(rest, [b'.' | b')', b' ', ..])).then_some(digits + 2)
+}
+
+/// An ATX heading: one to six `#` then a space or the end of the line, so
+/// "#123 which" is text.
+fn is_heading(trimmed: &str) -> bool {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes) && matches!(trimmed.as_bytes().get(hashes), None | Some(b' '))
 }
 
 struct Paragraph {
@@ -179,23 +212,88 @@ struct Paragraph {
     last: String,
 }
 
-/// Lays out a block of model-written text.
-fn prose(lines: &[String], width: usize) -> Vec<String> {
+/// What the source's wrapping says about one contiguous run of non-blank
+/// lines, measured over only the lines that could be joined (plain prose,
+/// list items and their continuations), so a wide fence or table beside a
+/// paragraph does not hide that the paragraph was wrapped.
+#[derive(Clone, Copy, Default)]
+struct Run {
+    /// The widest joinable line: the column the source was most likely
+    /// wrapped at.
+    max: usize,
+    /// Joinable lines, other than the run's last, within [`NEAR`] cells of
+    /// `max`. A wrapper fills every row but the last close to its column.
+    full: usize,
+    /// Joinable lines in the run.
+    lines: usize,
+}
+
+/// How far below the wrap column a wrapped row can end: about one long word.
+const NEAR: usize = 8;
+
+/// Whether each line could be joined with its neighbours, mirroring the
+/// classification in [`prose`].
+fn joinable(lines: &[String]) -> Vec<bool> {
+    let mut in_fence = false;
+    let mut item_indent: Option<usize> = None;
+    lines
+        .iter()
+        .map(|line| {
+            let lead = leading(line);
+            let trimmed = &line[lead..];
+            if in_fence || is_fence(trimmed) {
+                in_fence = !in_fence || !is_fence(trimmed);
+                item_indent = None;
+                return false;
+            }
+            if trimmed.trim().is_empty()
+                || is_table(trimmed)
+                || is_heading(trimmed)
+                || trimmed.starts_with('>')
+            {
+                item_indent = None;
+                return false;
+            }
+            if let Some(marker) = list_marker(trimmed) {
+                item_indent = Some(text::width(&line[..lead + marker]));
+                return true;
+            }
+            let continues_item = item_indent.is_some_and(|indent| lead >= indent);
+            if !continues_item {
+                item_indent = None;
+            }
+            lead < 4 || continues_item
+        })
+        .collect()
+}
+
+fn runs(lines: &[String]) -> Vec<Run> {
+    let joinable = joinable(lines);
     let blank = |line: &str| line.trim().is_empty();
-    // The widest line in each contiguous run of non-blank lines: the column
-    // the source was most likely wrapped at.
-    let mut run_max = vec![0; lines.len()];
+    let mut runs = vec![Run::default(); lines.len()];
     let mut i = 0;
     while i < lines.len() {
         let end = (i..lines.len()).find(|&j| blank(&lines[j])).unwrap_or(lines.len());
-        let max = lines[i..end]
+        let widths: Vec<usize> = (i..end)
+            .filter(|&j| joinable[j])
+            .map(|j| text::width(lines[j].trim_end()))
+            .collect();
+        let max = widths.iter().copied().max().unwrap_or(0);
+        let full = widths
             .iter()
-            .map(|l| text::width(l.trim_end()))
-            .max()
-            .unwrap_or(0);
-        run_max[i..end].fill(max);
+            .take(widths.len().saturating_sub(1))
+            .filter(|&&w| w + NEAR >= max)
+            .count();
+        runs[i..end].fill(Run { max, full, lines: widths.len() });
         i = end + 1;
     }
+    runs
+}
+
+/// Lays out a block of model-written text.
+fn prose(lines: &[String], width: usize) -> Vec<String> {
+    let blank = |line: &str| line.trim().is_empty();
+    let runs = runs(lines);
 
     let mut out = Vec::new();
     let mut paragraph: Option<Paragraph> = None;
@@ -210,7 +308,7 @@ fn prose(lines: &[String], width: usize) -> Vec<String> {
         let trimmed = &line[lead..];
         if in_fence || is_fence(trimmed) {
             flush(&mut paragraph, &mut out);
-            out.extend(text::wrap_preformatted(line, width));
+            out.extend(hard_wrap(line, width));
             // An opener enters the fence; inside one, a fence line closes it.
             in_fence = !in_fence || !is_fence(trimmed);
             continue;
@@ -222,7 +320,7 @@ fn prose(lines: &[String], width: usize) -> Vec<String> {
         }
         if is_table(trimmed) {
             flush(&mut paragraph, &mut out);
-            out.extend(text::wrap_preformatted(line, width));
+            out.extend(hard_wrap(line, width));
             continue;
         }
         if let Some(marker) = list_marker(trimmed) {
@@ -238,7 +336,7 @@ fn prose(lines: &[String], width: usize) -> Vec<String> {
             });
             continue;
         }
-        if trimmed.starts_with('#') || trimmed.starts_with('>') {
+        if is_heading(trimmed) || trimmed.starts_with('>') {
             flush(&mut paragraph, &mut out);
             let extra = if trimmed.starts_with('>') { 2 } else { 0 };
             out.extend(hang(&line[..lead], trimmed.trim_end(), lead + extra, width));
@@ -250,11 +348,11 @@ fn prose(lines: &[String], width: usize) -> Vec<String> {
             .is_some_and(|indent| lead >= indent);
         if lead >= 4 && !continues_item {
             flush(&mut paragraph, &mut out);
-            out.extend(text::wrap_preformatted(line, width));
+            out.extend(hard_wrap(line, width));
             continue;
         }
         match paragraph.as_mut() {
-            Some(p) if can_join(&p.last, line, run_max[i]) => {
+            Some(p) if can_join(&p.last, line, runs[i], continues_item) => {
                 p.text.push(' ');
                 p.text.push_str(trimmed.trim_end());
                 p.last = line.clone();
@@ -277,12 +375,24 @@ fn prose(lines: &[String], width: usize) -> Vec<String> {
 
 /// Whether `next` continues the line before it: only where the source was
 /// evidently broken by a wrapper because the next word did not fit.
-fn can_join(previous: &str, next: &str, run_max: usize) -> bool {
+///
+/// The word not fitting is not enough on its own: after the widest line of a
+/// run it is always true. So a line ending in ':' (it introduces what follows,
+/// often an unmarked list) never joins, and the run must show it was wrapped:
+/// either at least two of its lines (not counting the last) end near the wrap
+/// column, or it is a single sentence over two lines whose second line starts
+/// in lowercase. A line hanging under a list item continues it by its indent.
+fn can_join(previous: &str, next: &str, run: Run, continues_item: bool) -> bool {
     let first_word = next.split_whitespace().next().unwrap_or_default();
-    run_max >= 40
+    let wrapped = continues_item
+        || run.full >= 2
+        || (run.lines == 2 && first_word.chars().next().is_some_and(char::is_lowercase));
+    run.max >= 40
+        && wrapped
         && !previous.ends_with("  ")
         && !previous.ends_with('\\')
-        && text::width(previous.trim_end()) + 1 + text::width(first_word) > run_max
+        && !previous.trim_end().ends_with(':')
+        && text::width(previous.trim_end()) + 1 + text::width(first_word) > run.max
 }
 
 #[cfg(test)]
@@ -431,6 +541,7 @@ mod tests {
         let paragraph = greedy(&words(60), 72);
         let mut lines = owned(&[
             "id          task-1",
+            "name        中文中文中文中文 🎉🎉",
             &format!("title       {}", words(40).join(" ")),
             "",
             "Instructions",
@@ -450,6 +561,9 @@ mod tests {
                 "```",
                 "| a | b |",
                 "    indented code",
+                "- 中文中文中文中文中文 with 🎉🎉🎉 emoji",
+                "  中文中文 continuation",
+                "> 中文中文中文",
             ]),
         ]
         .concat();
@@ -459,7 +573,9 @@ mod tests {
         formats.push(Preformatted);
         for width in 1..=200 {
             for row in layout(&lines, &formats, width) {
-                assert!(text::width(&row) <= width, "{width}: {row:?}");
+                // At width 1 a two-cell grapheme cannot fit; it gets a row alone.
+                let alone = width == 1 && row.graphemes(true).count() == 1;
+                assert!(text::width(&row) <= width || alone, "{width}: {row:?}");
             }
         }
     }
@@ -468,6 +584,86 @@ mod tests {
     fn embedded_newlines_split_and_escapes_are_stripped() {
         let lines = owned(&["first\nsecond", "\x1b[31mred\x1b[0m"]);
         assert_eq!(layout(&lines, &[], 80), ["first", "second", "red"]);
+    }
+
+    #[test]
+    fn a_colon_line_followed_by_an_unmarked_list_stays_separate() {
+        let src = [
+            "Fix the following issues in the authentication module please now:",
+            "Login fails",
+            "Token refresh",
+        ];
+        assert_eq!(prose(&src, 120), src);
+    }
+
+    #[test]
+    fn a_long_line_followed_by_a_short_capitalised_line_stays_separate() {
+        let src = [
+            "The deployment finished and every service reported healthy afterwards",
+            "Next steps",
+        ];
+        assert_eq!(prose(&src, 120), src);
+    }
+
+    #[test]
+    fn a_two_line_sentence_continuing_in_lowercase_joins() {
+        let src = [
+            "The deployment finished and every service reported healthy after the",
+            "rollout completed.",
+        ];
+        assert_eq!(prose(&src, 120), [format!("{} {}", src[0], src[1])]);
+    }
+
+    #[test]
+    fn a_paragraph_followed_by_a_wide_fence_still_reflows() {
+        let para = greedy(&words(60), 72);
+        let mut src: Vec<String> = para.clone();
+        src.push("```".into());
+        src.push("x".repeat(140));
+        src.push("```".into());
+        let out = layout(&src, &vec![Prose; src.len()], 150);
+        assert!(out.len() < src.len() - 1, "{out:#?}");
+        assert_eq!(words_of(&out[..out.len() - 3]), words(60));
+    }
+
+    #[test]
+    fn a_year_starting_a_line_is_not_a_list_marker() {
+        let src = [
+            "The migration plan was drafted by the platform team over the summer of",
+            "2024. It was then reviewed by everyone involved and approved for use by",
+            "the end of the year.",
+        ];
+        assert_eq!(prose(&src, 200), [src.join(" ")]);
+        assert_eq!(list_marker("2024. It"), None);
+        assert_eq!(list_marker("123. x"), Some(5));
+    }
+
+    #[test]
+    fn an_issue_number_starting_a_line_is_not_a_heading() {
+        let src = [
+            "The regression was introduced by the change that landed earlier in",
+            "#123 which touched the token refresh path in the session module code",
+            "last week.",
+        ];
+        assert_eq!(prose(&src, 200), [src.join(" ")]);
+        assert!(is_heading("## Title"));
+        assert!(is_heading("#"));
+        assert!(!is_heading("####### seven"));
+    }
+
+    #[test]
+    fn wide_graphemes_never_overflow_after_an_indent() {
+        let src = ["- 中文中文中文中文 and more 🎉🎉 text"];
+        for width in 2..=12 {
+            for row in prose(&src, width) {
+                assert!(text::width(&row) <= width, "{width}: {row:?}");
+                assert!(!row.is_empty(), "{width}: spurious empty row");
+            }
+        }
+        for row in prose(&src, 1) {
+            assert!(!row.is_empty(), "spurious empty row at width 1");
+        }
+        assert!(layout(&owned(&["中"]), &[Preformatted], 1) == ["中"]);
     }
 
     #[test]
