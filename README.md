@@ -1588,6 +1588,21 @@ uses `warm-ember`; an unknown name, a value that is not a name, or an unreadable
 $env:CODA_HOME = "$HOME\coda-work"; coda   # then /theme cool-dark once; later launches keep it
 ```
 
+### History paging notice
+
+Long conversations are displayed from their newest page: when a session is resumed or the transcript is
+rebuilt, only the most recent messages are loaded into the view and the earlier ones are not. This is
+display-only — it does not shrink what the model sees. The routine "Showing the most recent N of M
+messages" notice that describes this is **hidden by default**. To show it, set the client-local key in the
+user settings file (`~/.coda/settings.json`, read at startup):
+
+```json
+{ "showHistoryPagingNotice": true }
+```
+
+or toggle "History paging notice" in `/settings`, which applies immediately. Failures to load the
+conversation and warnings about incomplete history are always shown regardless of this setting.
+
 ### Telemetry & logging
 
 Structured logging is **off by default**. When enabled, Coda writes one JSON-lines
