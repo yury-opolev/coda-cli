@@ -221,15 +221,17 @@ struct Run {
     /// The widest joinable line: the column the source was most likely
     /// wrapped at.
     max: usize,
-    /// Joinable lines, other than the run's last, within [`NEAR`] cells of
-    /// `max`. A wrapper fills every row but the last close to its column.
+    /// Joinable lines, other than the run's last, after which the next
+    /// joinable line's first word would not have fit within `max`: where a
+    /// greedy wrapper would have broken the line.
     full: usize,
     /// Joinable lines in the run.
     lines: usize,
 }
 
-/// How far below the wrap column a wrapped row can end: about one long word.
-const NEAR: usize = 8;
+/// A run wider than this was not hard-wrapped: it is unwrapped source, such
+/// as one sentence per line.
+const WIDEST_WRAP: usize = 120;
 
 /// Whether each line could be joined with its neighbours, mirroring the
 /// classification in [`prose`].
@@ -274,17 +276,19 @@ fn runs(lines: &[String]) -> Vec<Run> {
     let mut i = 0;
     while i < lines.len() {
         let end = (i..lines.len()).find(|&j| blank(&lines[j])).unwrap_or(lines.len());
-        let widths: Vec<usize> = (i..end)
+        let joined: Vec<&str> = (i..end)
             .filter(|&j| joinable[j])
-            .map(|j| text::width(lines[j].trim_end()))
+            .map(|j| lines[j].trim_end())
             .collect();
-        let max = widths.iter().copied().max().unwrap_or(0);
-        let full = widths
-            .iter()
-            .take(widths.len().saturating_sub(1))
-            .filter(|&&w| w + NEAR >= max)
+        let max = joined.iter().map(|l| text::width(l)).max().unwrap_or(0);
+        let full = joined
+            .windows(2)
+            .filter(|pair| {
+                let next = pair[1].split_whitespace().next().unwrap_or_default();
+                text::width(pair[0]) + 1 + text::width(next) > max
+            })
             .count();
-        runs[i..end].fill(Run { max, full, lines: widths.len() });
+        runs[i..end].fill(Run { max, full, lines: joined.len() });
         i = end + 1;
     }
     runs
@@ -342,10 +346,8 @@ fn prose(lines: &[String], width: usize) -> Vec<String> {
             out.extend(hang(&line[..lead], trimmed.trim_end(), lead + extra, width));
             continue;
         }
-        let continues_item = paragraph
-            .as_ref()
-            .and_then(|p| p.item_indent)
-            .is_some_and(|indent| lead >= indent);
+        let item_indent = paragraph.as_ref().and_then(|p| p.item_indent);
+        let continues_item = item_indent.is_some_and(|indent| lead >= indent);
         if lead >= 4 && !continues_item {
             flush(&mut paragraph, &mut out);
             out.extend(hard_wrap(line, width));
@@ -363,7 +365,9 @@ fn prose(lines: &[String], width: usize) -> Vec<String> {
                     prefix: line[..lead].to_string(),
                     text: trimmed.trim_end().to_string(),
                     indent: lead,
-                    item_indent: None,
+                    // A continuation that starts a paragraph of its own is
+                    // still under the item, as are the lines after it.
+                    item_indent: item_indent.filter(|_| continues_item),
                     last: line.clone(),
                 });
             }
@@ -378,16 +382,18 @@ fn prose(lines: &[String], width: usize) -> Vec<String> {
 ///
 /// The word not fitting is not enough on its own: after the widest line of a
 /// run it is always true. So a line ending in ':' (it introduces what follows,
-/// often an unmarked list) never joins, and the run must show it was wrapped:
-/// either at least two of its lines (not counting the last) end near the wrap
-/// column, or it is a single sentence over two lines whose second line starts
-/// in lowercase. A line hanging under a list item continues it by its indent.
+/// often an unmarked list) never joins, a run wider than [`WIDEST_WRAP`] was
+/// never wrapped, and the run must show it was wrapped: either at least two of
+/// its lines (not counting the last) were followed by a word that would not
+/// have fit, or it is a single sentence over two lines whose second line
+/// starts in lowercase. A line hanging under a list item continues it by its
+/// indent.
 fn can_join(previous: &str, next: &str, run: Run, continues_item: bool) -> bool {
     let first_word = next.split_whitespace().next().unwrap_or_default();
     let wrapped = continues_item
         || run.full >= 2
         || (run.lines == 2 && first_word.chars().next().is_some_and(char::is_lowercase));
-    run.max >= 40
+    (40..=WIDEST_WRAP).contains(&run.max)
         && wrapped
         && !previous.ends_with("  ")
         && !previous.ends_with('\\')
@@ -594,6 +600,73 @@ mod tests {
             "Token refresh",
         ];
         assert_eq!(prose(&src, 120), src);
+    }
+
+    #[test]
+    fn a_wrapped_paragraph_never_joins_across_its_closing_colon() {
+        let src = [
+            "The rollout plan covers several services that the platform team owns and",
+            "maintains, and it was reviewed carefully by everyone involved before the",
+            "release, so these are the remaining follow-up issues we still need to fix:",
+            "Authentication",
+        ];
+        let max = src.iter().map(|l| text::width(l)).max().unwrap();
+        // Without the ':' rule the next word would not fit, so it would join.
+        assert!(text::width(src[2]) + 1 + text::width(src[3]) > max);
+        let out = prose(&src, 150);
+        assert_eq!(out.len(), 3, "{out:#?}");
+        assert!(out[1].ends_with("fix:"), "{out:#?}");
+        assert_eq!(out[2], "Authentication");
+        assert_eq!(words_of(&out), words_of(&owned(&src)));
+    }
+
+    #[test]
+    fn wrapped_prose_with_long_words_reflows() {
+        let text = "We moved token checks out of the handler so each request reaches the \
+            authentication middleware with valid configuration and the implementation splits \
+            responsibilities between modules.";
+        let source: Vec<String> = text.split_whitespace().map(String::from).collect();
+        for column in [72, 80] {
+            let src = greedy(&source, column);
+            assert_eq!(src.len(), 3);
+            // The wrapper left a non-final row well short of its column.
+            assert!(src[..2].iter().any(|r| r.len() + 8 < column), "{src:#?}");
+            let wide = layout(&src, &vec![Prose; src.len()], 150);
+            assert!(wide.len() < src.len(), "{column}: {wide:#?}");
+            assert_eq!(words_of(&wide), source);
+        }
+    }
+
+    #[test]
+    fn very_wide_lines_are_unwrapped_source() {
+        let src = [
+            "The deployment finished and every service reported healthy after the rollout, so nothing else needs to happen today.",
+            "Tomorrow we can look at the remaining dashboards and check whether the latency alerts still fire during the peak.",
+        ];
+        assert!(text::width(src[0]) > 115 && text::width(src[1]) > 110);
+        assert_eq!(prose(&src, 200), src);
+        let wide = [
+            "The deployment finished and every service reported healthy after the rollout was complete, so nothing else needs to happen",
+            "today and the team can go home; tomorrow we can look at the remaining dashboards and check whether the latency alerts still",
+            "fire during the peak.",
+        ];
+        assert!(wide[..2].iter().all(|l| text::width(l) > 120));
+        assert_eq!(prose(&wide, 200), wide);
+    }
+
+    #[test]
+    fn list_item_continuations_after_a_colon_keep_hanging() {
+        let src = [
+            "  - Do these:",
+            "    configure the authentication middleware before the first request",
+            "    arrives and document every remaining responsibility for reviewers",
+        ];
+        let source = words_of(&owned(&src));
+        for width in 25..=40 {
+            let out = prose(&src, width);
+            assert!(out.iter().all(|r| text::width(r) <= width), "{out:#?}");
+            assert_eq!(words_of(&out), source, "{width}: a word was split: {out:#?}");
+        }
     }
 
     #[test]
