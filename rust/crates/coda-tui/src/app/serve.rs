@@ -7822,6 +7822,28 @@ mod settings_gate_tests {
     }
 
     #[tokio::test]
+    async fn saving_the_settings_form_applies_the_paging_notice_switch_immediately() {
+        // Client-local, so an API-only session saves it too.
+        let (mut harness, _dir) = sandboxed(AccessMode::ApiOnly, ok);
+        let mut settings = crate::config::Settings::empty_at(harness.app.paths.settings());
+        settings.set_show_history_paging_notice(true);
+        harness
+            .app
+            .surfaces
+            .push(Box::new(crate::surface::settings::SettingsSurface::new(&settings)));
+        assert!(!harness.app.show_history_paging_notice);
+
+        harness
+            .app
+            .apply_surface_action(crate::surface::SurfaceAction::SaveSettings)
+            .await;
+
+        assert!(harness.app.show_history_paging_notice, "the switch must apply without a restart");
+        let reloaded = crate::config::Settings::load(&harness.app.paths).expect("reload");
+        assert!(reloaded.show_history_paging_notice(), "and it must be saved");
+    }
+
+    #[tokio::test]
     async fn a_local_settings_form_still_saves_every_value_it_always_did() {
         let (mut harness, dir) = sandboxed(AccessMode::TrustedLocal, ok);
         let settings = crate::config::Settings::empty_at(harness.app.paths.settings());

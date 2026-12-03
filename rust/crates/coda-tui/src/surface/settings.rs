@@ -27,6 +27,7 @@ mod index {
     pub const THEME: usize = 2;
     pub const TOOL_DISPLAY: usize = 3;
     pub const TELEMETRY: usize = 4;
+    pub const HISTORY_PAGING: usize = 5;
 }
 
 /// Finds `value` in `options`, falling back to the first entry.
@@ -80,6 +81,10 @@ fn build(settings: &Settings) -> Form {
             )),
         ),
         Box::new(Switch::new("Telemetry").with_value(settings.telemetry_enabled())),
+        Box::new(
+            Switch::new("History paging notice")
+                .with_value(settings.show_history_paging_notice()),
+        ),
     ])
 }
 
@@ -131,6 +136,14 @@ impl SettingsSurface {
         selected(self.form(), index::THEME).and_then(|i| Theme::names().get(i).copied())
     }
 
+    /// Whether the form has the history paging notice switched on.
+    pub fn history_paging_notice(&self) -> Option<bool> {
+        self.form()
+            .control(index::HISTORY_PAGING)
+            .and_then(|c| c.as_any().downcast_ref::<Switch>())
+            .map(Switch::is_on)
+    }
+
     pub fn form(&self) -> &Form {
         self.inner.form()
     }
@@ -148,6 +161,9 @@ impl SettingsSurface {
         }
         if let Some(i) = selected(form, index::TOOL_DISPLAY) {
             settings.set_tool_display_mode(TOOL_DISPLAY_MODES[i]);
+        }
+        if let Some(on) = self.history_paging_notice() {
+            settings.set_show_history_paging_notice(on);
         }
     }
 
@@ -326,6 +342,30 @@ mod tests {
     }
 
     #[test]
+    fn the_history_paging_switch_is_off_by_default_and_reflects_settings() {
+        assert_eq!(SettingsSurface::new(&settings()).history_paging_notice(), Some(false));
+
+        let mut s = settings();
+        s.set_show_history_paging_notice(true);
+        assert_eq!(SettingsSurface::new(&s).history_paging_notice(), Some(true));
+    }
+
+    #[test]
+    fn toggling_the_history_paging_switch_writes_the_client_local_flag() {
+        let mut surface = SettingsSurface::new(&settings());
+        for _ in 0..(index::HISTORY_PAGING - index::PERMISSION) {
+            surface.handle_key(key(KeyCode::Tab));
+        }
+        assert_eq!(surface.form().focused_index(), index::HISTORY_PAGING);
+        surface.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(surface.history_paging_notice(), Some(true));
+
+        let mut s = settings();
+        surface.apply_client_local(&mut s);
+        assert!(s.show_history_paging_notice());
+    }
+
+    #[test]
     fn every_control_index_points_at_the_type_apply_expects() {
         // Guards build() and index:: against drifting apart, which would write
         // a value into the wrong setting.
@@ -351,6 +391,12 @@ mod tests {
             .is_some());
         assert!(form
             .control(index::TELEMETRY)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Switch>()
+            .is_some());
+        assert!(form
+            .control(index::HISTORY_PAGING)
             .unwrap()
             .as_any()
             .downcast_ref::<Switch>()
