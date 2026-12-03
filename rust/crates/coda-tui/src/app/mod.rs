@@ -278,6 +278,10 @@ pub struct App {
     surfaces: crate::surface::stack::SurfaceStack,
     /// Local Coda file locations for this session.
     paths: Paths,
+    /// Opt-in display of the routine "showing the most recent N of M
+    /// messages" paging notice. Read from settings at boot, updated by
+    /// `/settings`.
+    pub(super) show_history_paging_notice: bool,
     /// How the engine was launched, so it can be restarted in place.
     engine_command: EngineCommand,
     /// A freshly started engine waiting for the run loop to swap it in.
@@ -1343,6 +1347,7 @@ impl App {
                 // saves only its own half and says which half that was.
                 settings_surface.apply_client_local(&mut settings);
                 let selected_theme = settings_surface.selected_theme();
+                let history_notice = settings_surface.history_paging_notice();
                 let engine_owned = self.owns_engine_settings();
                 if engine_owned {
                     settings_surface.apply_engine_owned(&mut settings);
@@ -1354,6 +1359,9 @@ impl App {
                         // must not leave the UI wearing an unsaved theme.
                         if let Some(theme) = selected_theme.and_then(Theme::by_name) {
                             self.theme = theme.with_depth(self.theme.depth());
+                        }
+                        if let Some(show) = history_notice {
+                            self.show_history_paging_notice = show;
                         }
                         if engine_owned {
                             self.notice(
