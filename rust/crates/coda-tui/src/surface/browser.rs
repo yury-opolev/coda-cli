@@ -152,8 +152,8 @@ pub struct BrowserSurface {
     browser: Browser,
     kind: BrowserKind,
     actions: RowActions,
-    /// The last task-detail viewport's wrapped-row limit, not its natural size.
-    task_detail_limit: Cell<Option<usize>>,
+    /// The last detail viewport's wrapped-row limit, not its natural size.
+    detail_limit: Cell<Option<usize>>,
 }
 
 impl BrowserSurface {
@@ -162,7 +162,7 @@ impl BrowserSurface {
             browser,
             kind,
             actions: RowActions::default(),
-            task_detail_limit: Cell::new(None),
+            detail_limit: Cell::new(None),
         }
     }
 
@@ -190,14 +190,17 @@ impl BrowserSurface {
         &mut self.browser
     }
 
+    /// Every detail row laid out at `width`, before the viewport is applied.
     fn wrapped_detail(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         let style = theme.style(Role::ComposerText);
-        self.browser
-            .detail_lines()
-            .iter()
-            .flat_map(|row| text::wrap_preformatted(&text::sanitize(row), width))
-            .map(|chunk| Line::from(Span::styled(chunk, style)))
-            .collect()
+        crate::detail::layout(
+            self.browser.detail_lines(),
+            self.browser.detail_formats(),
+            width,
+        )
+        .into_iter()
+        .map(|row| Line::from(Span::styled(row, style)))
+        .collect()
     }
 }
 
@@ -255,12 +258,11 @@ impl Surface for BrowserSurface {
                 };
             }
         }
-        let intent = if self.kind == BrowserKind::Tasks {
-            self.browser
-                .handle_with_detail_limit(key, self.task_detail_limit.get())
-        } else {
-            self.browser.handle(key)
-        };
+        // The limit is in wrapped rows, as rendered, so the tail of a long
+        // final line is reachable in every browser.
+        let intent = self
+            .browser
+            .handle_with_detail_limit(key, self.detail_limit.get());
         match intent {
             Intent::Redraw => SurfaceOutcome::Handled,
             Intent::Ignored => SurfaceOutcome::Ignored,
@@ -280,8 +282,9 @@ impl Surface for BrowserSurface {
 
     fn desired_size(&self, max_width: u16, theme: &Theme) -> (u16, u16) {
         let probe = Rect::new(0, 0, max_width.max(1), u16::MAX / 2);
-        let natural = if self.kind == BrowserKind::Tasks && self.browser.view() == View::Detail {
-            // Measure all sanitized, wrapped rows before applying the viewport.
+        let natural = if self.browser.view() == View::Detail {
+            // Measure all wrapped rows without a render, which would record
+            // this probe's viewport as the scroll limit.
             self.wrapped_detail(probe.width as usize, theme)
                 .len()
                 .min(u16::MAX as usize) as u16
@@ -308,25 +311,12 @@ impl Surface for BrowserSurface {
         let mut lines: Vec<Line<'static>> = Vec::new();
 
         match self.browser.view() {
-            View::Detail if self.kind == BrowserKind::Tasks => {
+            View::Detail => {
                 let wrapped = self.wrapped_detail(width, theme);
                 let last = wrapped.len().saturating_sub(height);
-                self.task_detail_limit.set(Some(last));
+                self.detail_limit.set(Some(last));
                 let scroll = self.browser.detail_scroll().min(last);
                 lines.extend(wrapped.into_iter().skip(scroll).take(height));
-            }
-            View::Detail => {
-                let style = theme.style(Role::ComposerText);
-                for row in self
-                    .browser
-                    .detail_lines()
-                    .iter()
-                    .skip(self.browser.detail_scroll())
-                {
-                    for chunk in text::wrap_preformatted(&text::sanitize(row), width) {
-                        lines.push(Line::from(Span::styled(chunk, style)));
-                    }
-                }
             }
             View::List => {
                 let items = self.browser.visible_items();
@@ -473,10 +463,14 @@ mod tests {
     }
 
     fn task_surface(instructions: &str, output: &str) -> BrowserSurface {
+        titled_task_surface("Review", instructions, output)
+    }
+
+    fn titled_task_surface(title: &str, instructions: &str, output: &str) -> BrowserSurface {
         let result = serde_json::from_value(serde_json::json!({
             "sessionId": "s",
             "tasks": [{
-                "id": "task-1", "kind": "subagent", "title": "Review",
+                "id": "task-1", "kind": "subagent", "title": title,
                 "description": instructions, "status": "running", "mode": "background",
                 "outputTail": output,
             }],
@@ -489,24 +483,221 @@ mod tests {
     }
 
     fn task_detail_stack(instructions: &str, output: &str) -> SurfaceStack {
+        titled_task_detail_stack("Review", instructions, output)
+    }
+
+    fn titled_task_detail_stack(title: &str, instructions: &str, output: &str) -> SurfaceStack {
         let mut stack = SurfaceStack::default();
-        stack.push(Box::new(task_surface(instructions, output)));
+        stack.push(Box::new(titled_task_surface(title, instructions, output)));
         stack.handle_key(key(KeyCode::Enter));
         stack
     }
 
     fn full_task_detail(stack: &SurfaceStack, width: u16) -> Vec<String> {
-        stack
+        let browser = stack
             .top()
             .unwrap()
             .as_any()
             .downcast_ref::<BrowserSurface>()
             .unwrap()
-            .browser()
-            .detail_lines()
-            .iter()
-            .flat_map(|row| text::wrap_preformatted(&text::sanitize(row), width as usize))
-            .collect()
+            .browser();
+        crate::detail::layout(browser.detail_lines(), browser.detail_formats(), width as usize)
+    }
+
+    #[test]
+    fn a_modal_browsers_last_wrapped_detail_row_is_reachable() {
+        let theme = Theme::default();
+        let mut s = surface();
+        let mut items = s.browser.items().to_vec();
+        items[0] = items[0].clone().with_detail_sections(vec![
+            (crate::detail::DetailFormat::Field, vec!["name           alpha".into(), String::new()]),
+            (
+                crate::detail::DetailFormat::Prose,
+                vec![format!("{}FINAL", "a long skill description ".repeat(40))],
+            ),
+        ]);
+        s.browser.set_items(items);
+        let mut stack = SurfaceStack::default();
+        stack.push(Box::new(s));
+        stack.handle_key(key(KeyCode::Enter));
+        let area = Rect::new(0, 0, 60, 16);
+        let initial = stack.render(area, &theme).remove(0);
+        let full = full_task_detail(&stack, initial.content.width);
+        assert!(full.len() > initial.content.height as usize);
+        stack.handle_key(key(KeyCode::End));
+        let bottom = stack.render(area, &theme).remove(0);
+        assert_eq!(bottom.region, initial.region);
+        assert_eq!(bottom.lines.last().unwrap().to_string(), *full.last().unwrap());
+        assert!(full.last().unwrap().ends_with("FINAL"));
+    }
+
+    mod rendered_task_detail {
+        use super::*;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        const LOREM: &str = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod \
+            tempor incididunt ut labore et dolore magna aliqua enim ad minim veniam quis nostrud \
+            exercitation ullamco laboris nisi aliquip ex ea commodo consequat";
+        const CODE: [&str; 3] = [
+            "name        value    unit",
+            "latency     12.5     ms",
+            "throughput  9000     req/s",
+        ];
+
+        fn title() -> String {
+            let mut title = String::from("Investigate");
+            for word in "the intermittent failures in the nightly integration suite across \
+                every supported platform and summarise the root causes with concrete reproduction \
+                steps and proposed fixes for each affected component"
+                .split_whitespace()
+            {
+                title.push(' ');
+                title.push_str(word);
+            }
+            title
+        }
+
+        /// A paragraph hard-wrapped at 72 columns, as a model writes one.
+        fn paragraph() -> Vec<String> {
+            let mut rows: Vec<String> = Vec::new();
+            let mut row = String::new();
+            for word in LOREM.split_whitespace().cycle().take(90) {
+                if !row.is_empty() && row.len() + 1 + word.len() > 72 {
+                    rows.push(std::mem::take(&mut row));
+                }
+                if !row.is_empty() {
+                    row.push(' ');
+                }
+                row.push_str(word);
+            }
+            rows.push(row);
+            rows
+        }
+
+        fn instructions() -> String {
+            let mut lines = paragraph();
+            lines.push(String::new());
+            lines.extend(
+                ["- check the first suite", "- check the second suite", "- write the summary"]
+                    .map(String::from),
+            );
+            lines.push(String::new());
+            lines.push("```text".into());
+            lines.extend(CODE.map(String::from));
+            lines.push("```".into());
+            lines.join("\n")
+        }
+
+        fn log() -> Vec<String> {
+            (0..12)
+                .map(|i| format!("2026-12-03 12:00:{i:02}  INFO   worker-{}   started", i % 4))
+                .chain(["2026-12-03 12:00:59  INFO   worker-9   finished".to_string()])
+                .collect()
+        }
+
+        fn stack() -> SurfaceStack {
+            titled_task_detail_stack(&title(), &instructions(), &log().join("\n"))
+        }
+
+        /// Draws the surface and returns every buffer row.
+        fn draw(rendered: &crate::surface::stack::RenderedSurface, area: Rect) -> Vec<String> {
+            let theme = Theme::default();
+            let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+            terminal
+                .draw(|frame| crate::render::draw::draw_surface(frame, rendered, &theme))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            for y in 0..area.height {
+                for x in 0..area.width {
+                    let inside = rendered.region.contains(ratatui::layout::Position { x, y });
+                    assert!(
+                        inside || buffer[(x, y)].symbol().trim().is_empty(),
+                        "drawn outside the surface at ({x}, {y})"
+                    );
+                }
+            }
+            (0..area.height)
+                .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
+                .collect()
+        }
+
+        fn rows(rendered: &crate::surface::stack::RenderedSurface) -> Vec<String> {
+            rendered.lines.iter().map(ToString::to_string).collect()
+        }
+
+        #[test]
+        fn task_details_use_the_width_and_keep_code_and_logs_verbatim() {
+            let theme = Theme::default();
+            for width in [80u16, 120, 160] {
+                let area = Rect::new(0, 0, width, 40);
+                let mut stack = stack();
+                let rendered = stack.render(area, &theme).remove(0);
+                let lines = rows(&rendered);
+                assert!(lines.iter().all(|l| text::width(l) <= rendered.content.width as usize));
+
+                let start = lines.iter().position(|l| l.starts_with("title       ")).unwrap();
+                let end = lines[start + 1..]
+                    .iter()
+                    .position(|l| !l.starts_with(&" ".repeat(12)))
+                    .map_or(lines.len(), |n| start + 1 + n);
+                if width >= 120 {
+                    assert!(text::width(&lines[start]) > 100, "{width}: {:?}", lines[start]);
+                }
+                let words: Vec<&str> =
+                    lines[start..end].iter().flat_map(|l| l.split_whitespace()).collect();
+                let expected = title();
+                assert_eq!(words[1..], expected.split_whitespace().collect::<Vec<_>>()[..]);
+
+                let opening = &paragraph()[0][..20];
+                let first = lines.iter().find(|l| l.starts_with(opening)).unwrap();
+                if width == 160 {
+                    assert!(text::width(first) > 80, "{first:?}");
+                }
+
+                let screen = draw(&rendered, area);
+                for code in CODE {
+                    assert!(screen.iter().any(|row| row.contains(code)), "{width}: {code:?}");
+                }
+
+                stack.handle_key(key(KeyCode::End));
+                let bottom = stack.render(area, &theme).remove(0);
+                let screen = draw(&bottom, area);
+                let log = log();
+                assert!(screen.iter().any(|row| row.contains(log.last().unwrap().as_str())));
+                for row in &screen {
+                    if let Some(stamp) = row.find("2026-12-03") {
+                        assert!(log.iter().any(|l| row[stamp..].starts_with(l.as_str())), "{row:?}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn resizing_rewraps_and_the_end_stays_reachable_with_a_fixed_frame() {
+            let theme = Theme::default();
+            let mut stack = stack();
+            let mut counts = Vec::new();
+            for width in [160u16, 80, 120] {
+                let area = Rect::new(0, 0, width, 40);
+                let initial = stack.render(area, &theme).remove(0);
+                counts.push(full_task_detail(&stack, initial.content.width).len());
+                for code in [KeyCode::Down, KeyCode::PageDown, KeyCode::End] {
+                    stack.handle_key(key(code));
+                    let rendered = stack.render(area, &theme).remove(0);
+                    assert_eq!(rendered.region, initial.region, "{width}: {code:?}");
+                }
+                let bottom = stack.render(area, &theme).remove(0);
+                assert_eq!(rows(&bottom).last().unwrap(), log().last().unwrap());
+                draw(&bottom, area);
+                for code in [KeyCode::Up, KeyCode::Home] {
+                    stack.handle_key(key(code));
+                    let rendered = stack.render(area, &theme).remove(0);
+                    assert_eq!(rendered.region, initial.region, "{width}: {code:?}");
+                }
+            }
+            assert!(counts[1] > counts[0], "{counts:?}");
+        }
     }
 
     #[test]
