@@ -2630,9 +2630,10 @@ impl UiState {
         let shown_late = self.materialize_all(placed);
         self.note_late_placement(shown_late, corrected);
         // Nothing is said for a receipt the rebuilt conversation already
-        // accounts for: the message is on screen — or honestly announced as
-        // part of an earlier page that was not loaded — and a notice here
-        // would be describing a problem that does not exist.
+        // accounts for: the message is on screen — or belongs to an earlier
+        // page that was not loaded (announced only when the opt-in paging
+        // notice is on) — and a notice here would be describing a problem
+        // that does not exist.
 
         if !not_delivered.is_empty() {
             let n = not_delivered.len();

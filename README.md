@@ -1600,8 +1600,10 @@ user settings file (`~/.coda/settings.json`, read at startup):
 { "showHistoryPagingNotice": true }
 ```
 
-or toggle "History paging notice" in `/settings`, which applies immediately. Failures to load the
-conversation and warnings about incomplete history are always shown regardless of this setting.
+or toggle "History paging notice" in `/settings`. The saved switch takes effect the next time the
+conversation is rebuilt (on resume, reconnect or a transcript rebuild); notices already on screen are not
+added or removed retroactively. Failures to load the conversation and warnings about incomplete history
+are always shown regardless of this setting.
 
 ### Telemetry & logging
 

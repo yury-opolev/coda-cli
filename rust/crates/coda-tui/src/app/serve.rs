@@ -1615,6 +1615,7 @@ impl App {
 
         let mut app =
             Self::attach(connection, &initialized, session_id, theme, access_mode, command);
+        // An unreadable settings file must not block launch; off (the default) is the safe fallback.
         app.show_history_paging_notice = crate::config::Settings::load(&app.paths)
             .map(|settings| settings.show_history_paging_notice())
             .unwrap_or(false);
@@ -4893,6 +4894,36 @@ pub(in crate::app) mod tests {
     }
 
     #[tokio::test]
+    async fn an_incomplete_history_warning_is_shown_with_the_paging_notice_off() {
+        const TOTAL: i64 = 250;
+        let mut harness = app_answering(crate::local::AccessMode::TrustedLocal, |method, params| {
+            match method {
+                "session/getState" => Ok(snapshot_value(9, TOTAL, 500)),
+                "session/getHistory" => history_page(params, TOTAL, 9, 500).map(|mut page| {
+                    page["liveEntries"] = json!([]);
+                    page["liveTruncated"] = json!(true);
+                    page
+                }),
+                _ => Ok(json!({})),
+            }
+        });
+        let app = &mut harness.app;
+        assert!(!app.show_history_paging_notice, "the paging notice is off by default");
+
+        app.settle_with_engine_at(std::time::Instant::now()).await;
+
+        let notices = notices(app);
+        assert!(
+            notices.iter().any(|n| n.contains("Part of the running turn is not shown")),
+            "incomplete history must be reported regardless of the paging setting: {notices:?}"
+        );
+        assert!(
+            !notices.iter().any(|n| n.contains("most recent")),
+            "the routine paging notice stays hidden: {notices:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_failed_conversation_read_is_still_reported() {
         let mut harness = app_answering(crate::local::AccessMode::TrustedLocal, |method, _| {
             match method {
@@ -7841,6 +7872,32 @@ mod settings_gate_tests {
         assert!(harness.app.show_history_paging_notice, "the switch must apply without a restart");
         let reloaded = crate::config::Settings::load(&harness.app.paths).expect("reload");
         assert!(reloaded.show_history_paging_notice(), "and it must be saved");
+    }
+
+    #[tokio::test]
+    async fn a_failed_settings_form_save_leaves_the_paging_notice_switch_alone() {
+        let (mut harness, _dir) = sandboxed(AccessMode::TrustedLocal, ok);
+        assert!(!harness.app.show_history_paging_notice);
+        // A directory where the file belongs makes the save fail.
+        std::fs::create_dir(harness.app.paths.settings()).expect("block the settings path");
+        let mut settings = crate::config::Settings::empty_at(harness.app.paths.settings());
+        settings.set_show_history_paging_notice(true);
+        harness
+            .app
+            .surfaces
+            .push(Box::new(crate::surface::settings::SettingsSurface::new(&settings)));
+
+        harness
+            .app
+            .apply_surface_action(crate::surface::SurfaceAction::SaveSettings)
+            .await;
+
+        assert!(!harness.app.show_history_paging_notice, "an unsaved switch must not apply");
+        assert!(
+            !notices_at(&harness.app, NoticeLevel::Error).is_empty(),
+            "{:?}",
+            notices(&harness.app)
+        );
     }
 
     #[tokio::test]
