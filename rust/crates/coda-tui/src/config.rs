@@ -318,6 +318,22 @@ impl Settings {
             .insert("theme".into(), Value::String(theme.to_string()));
     }
 
+    /// Whether the routine "showing the most recent N of M messages" notice is
+    /// shown after the conversation is rebuilt. Client-local; off unless `true`.
+    pub fn show_history_paging_notice(&self) -> bool {
+        self.root
+            .get("showHistoryPagingNotice")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_show_history_paging_notice(&mut self, show: bool) {
+        self.root
+            .as_object_mut()
+            .expect("object")
+            .insert("showHistoryPagingNotice".into(), Value::Bool(show));
+    }
+
     pub fn tool_display_mode(&self) -> Option<&str> {
         self.root.get("toolDisplayMode")?.as_str()
     }
@@ -1470,6 +1486,28 @@ mod tests {
             Settings::load(&paths),
             Err(ConfigError::Parse { .. })
         ));
+    }
+
+    #[test]
+    fn the_history_paging_notice_is_off_unless_set_to_true() {
+        let (_dir, paths) = temp_paths();
+        let settings = Settings::load(&paths).expect("load");
+        assert!(!settings.show_history_paging_notice());
+
+        write(&paths.settings(), json!({ "showHistoryPagingNotice": "yes" }));
+        let settings = Settings::load(&paths).expect("load");
+        assert!(!settings.show_history_paging_notice(), "a non-bool value reads as off");
+    }
+
+    #[test]
+    fn the_history_paging_notice_setting_survives_a_save() {
+        let (_dir, paths) = temp_paths();
+        let mut settings = Settings::load(&paths).expect("load");
+        settings.set_show_history_paging_notice(true);
+        settings.save().expect("save");
+
+        let reloaded = Settings::load(&paths).expect("reload");
+        assert!(reloaded.show_history_paging_notice());
     }
 
     #[test]
