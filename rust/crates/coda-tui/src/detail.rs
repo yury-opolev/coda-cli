@@ -150,12 +150,13 @@ fn is_fence(trimmed: &str) -> bool {
     trimmed.starts_with("```") || trimmed.starts_with("~~~")
 }
 
+/// Whether a line is a table row or box drawing (U+2500 to U+257F).
 fn is_table(trimmed: &str) -> bool {
     trimmed.starts_with('|')
         || trimmed
             .chars()
             .next()
-            .is_some_and(|c| ('\u{2500}'..='\u{257F}').contains(&c))
+            .is_some_and(|c| (0x2500..=0x257F).contains(&u32::from(c)))
 }
 
 /// Byte length of a list marker and its space at the start of `trimmed`.
