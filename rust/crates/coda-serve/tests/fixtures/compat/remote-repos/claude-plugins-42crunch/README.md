@@ -1,0 +1,1 @@
+Placeholder repository root standing in for a `git-subdir` catalog source (fixture).

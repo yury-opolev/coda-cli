@@ -287,6 +287,19 @@ async fn an_api_only_session_manages_plugins_without_touching_this_machine() {
 }
 
 #[tokio::test]
+async fn plugin_marketplace_routes_to_the_marketplace_command() {
+    let mut fx = Fixture::new(AccessMode::TrustedLocal, false, false);
+    let market = fx.market.display().to_string();
+    fx.run(&format!("/plugin marketplace add \"{market}\" --path --id mk")).await;
+    assert!(fx.errors().is_empty(), "{}", fx.said());
+    assert!(fx.engine_settings()["plugins"]["marketplaces"]["mk"].is_object(), "{}", fx.said());
+    assert_eq!(fx.requests("marketplaces/add").await.len(), 1);
+    fx.run("/plugin install alpha@mk").await;
+    assert!(fx.errors().is_empty(), "{}", fx.said());
+    assert_eq!(fx.engine_settings()["plugins"]["enabled"]["alpha"], true);
+}
+
+#[tokio::test]
 async fn engine_refusals_are_errors_with_their_kind() {
     let mut fx = Fixture::new(AccessMode::TrustedLocal, false, false);
     fx.run("/plugin enable nope").await;

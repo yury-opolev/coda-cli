@@ -18,12 +18,18 @@ use super::manifest::{self, PluginManifest};
 use super::trust::{ExecComponent, PluginTrustStore, KIND_HOOK, KIND_LSP_SERVER, KIND_MCP_SERVER};
 use super::{PluginDescriptor, PluginSet};
 
+/// Reported when a plugin ships GitHub Copilot CLI hooks.
+pub const COPILOT_HOOKS_UNSUPPORTED: &str =
+    "Copilot CLI hook format (hooks.json version 1) is not supported; these hooks will not run";
+
 /// Reads every executable component a manifest declares (or the plugin
-/// ships in the default locations). Problems are pushed to `errors`.
+/// ships in the default locations). Problems are pushed to `errors`;
+/// features Coda recognises but does not run are pushed to `unsupported`.
 pub fn exec_components(
     root: &Path,
     m: &PluginManifest,
     errors: &mut Vec<String>,
+    unsupported: &mut Vec<String>,
 ) -> Vec<ExecComponent> {
     let mut out = Vec::new();
 
@@ -39,9 +45,17 @@ pub fn exec_components(
         });
     }
 
-    let hooks = match &m.hooks {
-        Some(decl) => declared_map(root, decl, "hooks", errors),
-        None => default_file(root, "hooks/hooks.json", "hooks", errors),
+    let hooks_doc = match &m.hooks {
+        Some(decl) => declared_object(root, decl, "hooks", errors),
+        None => default_object(root, "hooks/hooks.json", "hooks", errors),
+    };
+    let hooks = match hooks_doc {
+        Some(doc) if is_copilot_hooks(&doc) => {
+            unsupported.push(COPILOT_HOOKS_UNSUPPORTED.to_owned());
+            Map::new()
+        }
+        Some(doc) => unwrap_key(&doc, "hooks"),
+        None => Map::new(),
     };
     if !hooks.is_empty() {
         out.push(ExecComponent {
@@ -79,32 +93,56 @@ fn declared_map(
     key: &str,
     errors: &mut Vec<String>,
 ) -> Map<String, Value> {
+    declared_object(root, decl, key, errors)
+        .map(|obj| unwrap_key(&obj, key))
+        .unwrap_or_default()
+}
+
+/// The declared document as written (inline, or read from a contained
+/// relative path), before unwrapping `key`.
+fn declared_object(
+    root: &Path,
+    decl: &Value,
+    key: &str,
+    errors: &mut Vec<String>,
+) -> Option<Map<String, Value>> {
     match decl {
-        Value::Object(obj) => unwrap_key(obj, key),
+        Value::Object(obj) => Some(obj.clone()),
         Value::String(rel) => match manifest::resolve_contained(root, rel) {
-            Ok(path) => read_map(&path, key, errors),
+            Ok(path) => read_object(&path, key, errors),
             Err(e) => {
                 errors.push(format!("{key}: {e}"));
-                Map::new()
+                None
             }
         },
         _ => {
             errors.push(format!("{key} must be an object or a relative path"));
-            Map::new()
+            None
         }
     }
 }
 
 fn default_file(root: &Path, rel: &str, key: &str, errors: &mut Vec<String>) -> Map<String, Value> {
+    default_object(root, rel, key, errors)
+        .map(|obj| unwrap_key(&obj, key))
+        .unwrap_or_default()
+}
+
+fn default_object(
+    root: &Path,
+    rel: &str,
+    key: &str,
+    errors: &mut Vec<String>,
+) -> Option<Map<String, Value>> {
     let path = root.join(rel);
     if path.is_file() {
-        read_map(&path, key, errors)
+        read_object(&path, key, errors)
     } else {
-        Map::new()
+        None
     }
 }
 
-fn read_map(path: &Path, key: &str, errors: &mut Vec<String>) -> Map<String, Value> {
+fn read_object(path: &Path, key: &str, errors: &mut Vec<String>) -> Option<Map<String, Value>> {
     let parsed = std::fs::read_to_string(path)
         .map_err(|e| e.to_string())
         .and_then(|t| {
@@ -112,19 +150,41 @@ fn read_map(path: &Path, key: &str, errors: &mut Vec<String>) -> Map<String, Val
                 .map_err(|e| e.to_string())
         });
     match parsed {
-        Ok(Value::Object(obj)) => unwrap_key(&obj, key),
+        Ok(Value::Object(obj)) => Some(obj),
         Ok(_) => {
             errors.push(format!(
                 "{key}: {} must contain a JSON object",
                 path.display()
             ));
-            Map::new()
+            None
         }
         Err(e) => {
             errors.push(format!("{key}: cannot read {}: {e}", path.display()));
-            Map::new()
+            None
         }
     }
+}
+
+/// The GitHub Copilot CLI hooks file: a numeric top-level `version` *and*
+/// at least one event entry that is itself a handler (`powershell`/`bash`,
+/// or `type: "command"`) rather than a Claude matcher group with a nested
+/// `hooks` array. A Claude hooks file with a `version` metadata key is
+/// still a Claude hooks file.
+fn is_copilot_hooks(doc: &Map<String, Value>) -> bool {
+    if !doc.get("version").is_some_and(Value::is_number) {
+        return false;
+    }
+    unwrap_key(doc, "hooks")
+        .values()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_object)
+        .any(|entry| {
+            let nested = entry.get("hooks").is_some_and(Value::is_array);
+            entry.contains_key("powershell")
+                || entry.contains_key("bash")
+                || (!nested && entry.get("type").and_then(Value::as_str) == Some("command"))
+        })
 }
 
 fn unwrap_key(obj: &Map<String, Value>, key: &str) -> Map<String, Value> {
@@ -309,7 +369,10 @@ mod tests {
         write(&root.join(".claude-plugin/plugin.json"), manifest);
         let (m, _) = manifest::load(root).unwrap().unwrap();
         let mut errors = Vec::new();
-        (exec_components(root, &m, &mut errors), errors)
+        (
+            exec_components(root, &m, &mut errors, &mut Vec::new()),
+            errors,
+        )
     }
 
     #[test]
@@ -348,6 +411,60 @@ mod tests {
         let (exec, errors) = exec_of(root, r#"{"name":"p","mcpServers":"../escape.json"}"#);
         assert!(exec.iter().all(|c| c.kind != KIND_MCP_SERVER));
         assert!(errors[0].contains("escapes"), "{errors:?}");
+    }
+
+    /// The Copilot CLI hook format (`{"version":1,"hooks":{"sessionStart":
+    /// [{"type":"command","powershell":…}]}}`) is reported, never misread as
+    /// Claude hooks and never offered for approval.
+    #[test]
+    fn copilot_cli_hooks_are_reported_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let copilot = r#"{"version":1,"hooks":{"sessionStart":[
+            {"type":"command","powershell":"./scripts/x.ps1","bash":"./scripts/x.sh","timeoutSec":120}]}}"#;
+        write(&root.join("hooks/hooks.json"), copilot);
+        write(&root.join(".claude-plugin/plugin.json"), r#"{"name":"p"}"#);
+        let (m, _) = manifest::load(root).unwrap().unwrap();
+        let mut errors = Vec::new();
+        let mut unsupported = Vec::new();
+        let exec = exec_components(root, &m, &mut errors, &mut unsupported);
+        assert!(exec.iter().all(|c| c.kind != KIND_HOOK), "{exec:?}");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            unsupported,
+            vec![COPILOT_HOOKS_UNSUPPORTED.to_owned()],
+            "{unsupported:?}"
+        );
+        assert!(COPILOT_HOOKS_UNSUPPORTED.contains("hooks.json version 1"));
+
+        // Declared inline, with Copilot handlers and a numeric `version`.
+        let inline = r#"{"name":"p","hooks":{"version":1,"hooks":{"sessionStart":[{"type":"command","bash":"x"}]}}}"#;
+        write(&root.join(".claude-plugin/plugin.json"), inline);
+        let (m, _) = manifest::load(root).unwrap().unwrap();
+        let mut unsupported = Vec::new();
+        let exec = exec_components(root, &m, &mut Vec::new(), &mut unsupported);
+        assert!(exec.is_empty());
+        assert_eq!(unsupported.len(), 1);
+    }
+
+    /// `version` alone does not make a hooks file Copilot's: Claude hooks
+    /// that carry it as metadata still load.
+    #[test]
+    fn claude_hooks_with_a_version_key_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for doc in [
+            r#"{"version":1,"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"x"}]}]}}"#,
+            r#"{"version":"1.0","hooks":{"SessionStart":[{"type":"command","bash":"x"}]}}"#,
+        ] {
+            write(&root.join("hooks/hooks.json"), doc);
+            write(&root.join(".claude-plugin/plugin.json"), r#"{"name":"p"}"#);
+            let (m, _) = manifest::load(root).unwrap().unwrap();
+            let mut unsupported = Vec::new();
+            let exec = exec_components(root, &m, &mut Vec::new(), &mut unsupported);
+            assert!(unsupported.is_empty(), "{doc}: {unsupported:?}");
+            assert!(exec.iter().any(|c| c.kind == KIND_HOOK), "{doc}: {exec:?}");
+        }
     }
 
     fn one_plugin(manifest: &str) -> (tempfile::TempDir, tempfile::TempDir, PluginSet) {

@@ -1,0 +1,4 @@
+{
+  "name": "other",
+  "description": "A sibling plugin that must not be installed with the subdirectory (fixture)."
+}

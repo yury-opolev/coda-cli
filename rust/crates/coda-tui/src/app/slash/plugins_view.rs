@@ -153,6 +153,14 @@ pub(crate) fn parse_marketplace(args: &str) -> Result<MarketplaceCommand, String
     }
 }
 
+/// `/plugin marketplace <args…>` (Claude Code's spelling): the arguments
+/// for `/marketplace`, or `None` for any other `/plugin` command.
+pub(crate) fn marketplace_alias(args: &str) -> Option<&str> {
+    let trimmed = args.trim_start();
+    let rest = trimmed.strip_prefix("marketplace")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim_start())
+}
+
 pub(crate) fn parse_plugin(args: &str) -> Result<PluginCommand, String> {
     let words = words_or_usage(args, PLUGIN_USAGE)?;
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -861,6 +869,20 @@ mod tests {
         for bad in ["install a --prompt", "enable", "approve", "prune", "reload now"] {
             assert_eq!(parse_plugin(bad), Err(PLUGIN_USAGE.to_string()), "{bad}");
         }
+        assert_eq!(
+            parse_plugin("install owner/repo").unwrap(),
+            PluginCommand::Install("owner/repo".into())
+        );
+    }
+
+    #[test]
+    fn plugin_marketplace_is_an_alias_for_marketplace() {
+        assert_eq!(marketplace_alias("marketplace add owner/repo"), Some("add owner/repo"));
+        assert_eq!(marketplace_alias("  marketplace"), Some(""));
+        assert_eq!(marketplace_alias("marketplace   list"), Some("list"));
+        assert_eq!(marketplace_alias("marketplaces"), None);
+        assert_eq!(marketplace_alias("install a@m"), None);
+        assert_eq!(marketplace_alias(""), None);
     }
 
     #[test]

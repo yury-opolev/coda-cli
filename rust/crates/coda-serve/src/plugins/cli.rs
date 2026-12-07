@@ -346,6 +346,9 @@ fn update(
 ) -> Result<(), PluginError> {
     let markets = svc.marketplace_list()?;
     let mut updated = 0;
+    // `svc.update` refreshes the marketplaces it needs itself (all git
+    // marketplaces when updating everything); only an explicitly named
+    // marketplace is updated here.
     let plugin_named = match name {
         Some(n) => {
             let ids: Vec<String> = markets
@@ -360,21 +363,16 @@ fn update(
                 Err(e) => return Err(e),
             }
         }
-        None => {
-            let ids: Vec<String> = markets
-                .iter()
-                .filter(|m| m.kind == "git")
-                .map(|m| m.id.clone())
-                .collect();
-            updated += update_marketplaces(env, svc, &ids, yes, true)?;
-            true
-        }
+        None => true,
     };
     if plugin_named {
         let r = svc.update(name)?;
         report_migrations(env, &r);
         for w in &r.warnings {
             writeln!(env.out, "{w}.").ok();
+            if w.starts_with("updated marketplace ") {
+                updated += 1;
+            }
         }
         if r.status != "unchanged" {
             for p in &r.plugins {
@@ -382,6 +380,8 @@ fn update(
                 writeln!(env.out, "Updated '{}' to {}.", p.name, short(commit)).ok();
                 updated += 1;
             }
+        } else if let Some(n) = name {
+            writeln!(env.out, "'{n}' is up to date.").ok();
         }
         approve_all(env, svc, &r, yes)?;
     }

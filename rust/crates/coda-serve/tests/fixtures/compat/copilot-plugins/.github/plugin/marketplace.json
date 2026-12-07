@@ -1,0 +1,52 @@
+{
+  "name": "copilot-plugins",
+  "metadata": {
+    "description": "Placeholder description (fixture).",
+    "version": "1.0.0"
+  },
+  "owner": {
+    "name": "GitHub",
+    "email": "copilot@github.com"
+  },
+  "plugins": [
+    {
+      "name": "workiq",
+      "description": "Placeholder description (fixture).",
+      "version": "1.0.0",
+      "author": {
+        "name": "Microsoft",
+        "url": "https://www.microsoft.com"
+      },
+      "homepage": "https://github.com/microsoft/work-iq",
+      "keywords": ["workiq"],
+      "license": "MIT",
+      "repository": "https://github.com/microsoft/work-iq",
+      "source": {
+        "source": "github",
+        "repo": "microsoft/work-iq",
+        "path": "plugins/workiq"
+      }
+    },
+    {
+      "name": "spark",
+      "source": "./plugins/spark",
+      "description": "Placeholder description (fixture).",
+      "version": "1.0.0",
+      "skills": ["./skills/spark"]
+    },
+    {
+      "name": "build-perf-cpp",
+      "source": "./plugins/build-perf-cpp",
+      "description": "Placeholder description (fixture).",
+      "version": "1.0.0",
+      "author": {
+        "name": "Fixture Author",
+        "url": "https://github.com/github"
+      },
+      "homepage": "https://github.com/github/copilot-plugins/tree/main/plugins/build-perf-cpp",
+      "repository": "https://github.com/github/copilot-plugins",
+      "keywords": ["cpp"],
+      "license": "MIT"
+    }
+  ]
+}

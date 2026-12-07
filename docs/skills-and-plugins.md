@@ -1,8 +1,8 @@
 # Skills and plugins reference
 
 Skills are single Markdown files that package a reusable prompt with optional argument, tool,
-model, and routing metadata. Plugins bundle skills, commands, agents, hooks, themes, and other
-components under one manifest so they can be installed, versioned, and trusted as a unit.
+model, and routing metadata. Plugins bundle skills, commands, agents, MCP servers, LSP servers and
+hooks under one manifest so they can be installed, versioned, and trusted as a unit.
 
 This document is the authoring reference for both. It covers the on-disk formats, discovery and
 precedence rules, the trust model, the `/skills`, `/plugin`, and `/marketplace` commands, the
@@ -27,6 +27,8 @@ serve-protocol surface, and worked examples.
   - [Variable interpolation](#variable-interpolation)
 - [Marketplaces](#marketplaces)
 - [Trust model](#trust-model)
+- [Compatibility](#compatibility)
+- [Installing from instructions written for Claude Code or Copilot CLI](#installing-from-instructions-written-for-claude-code-or-copilot-cli)
 - [Commands](#commands)
   - [`/skills`](#skills-command)
   - [`/plugin`](#plugin-command)
@@ -138,7 +140,8 @@ is overridable with `CODA_USER_SKILLS_DIR`.
 ## Plugins
 
 A plugin is a directory in the Claude plugin format: a manifest at `.claude-plugin/plugin.json`
-(a root `plugin.json` is accepted too) plus component folders. The same directory works in other
+(GitHub Copilot CLI's `.github/plugin/plugin.json` and a root `plugin.json` are accepted too, in
+that order) plus component folders. The same directory works in other
 Claude-format CLIs and in Coda, and it is **read in place** — nothing is copied, so a skill can
 reference sibling files by relative path and a local checkout can be edited and tested directly.
 
@@ -159,14 +162,17 @@ Plugins are discovered once per engine instance (no hot reload: start a new sess
 changes), in this order — a later plugin with the same name replaces an earlier one, and the
 replacement is reported in `plugins/list` `notes`:
 
-1. **User:** `~/.coda/plugins/<dir>/` (honours `CODA_HOME`). Git installs land here.
+1. **User:** `~/.coda/plugins/<dir>/` (honours `CODA_HOME`). Git installs — direct and from
+   remote catalogue entries — land here.
 2. **Settings paths:** each `plugins.paths` entry is a plugin directory, or a directory whose
    children are plugin directories.
 3. **Marketplaces:** each `plugins.marketplaces.<id>` — a local directory (`source: "directory"`)
    or a git repository (`source: "git"`, cloned to `~/.coda/marketplaces/<id>`). The plugins it
-   offers are the relative `source` entries of `.claude-plugin/marketplace.json`, or every plugin
-   under `<path>/plugins/` when there is no catalogue file. Remote (`github`, `url`) entries in a
-   catalogue are reported as errors.
+   offers in place are the relative `source` entries of its catalogue
+   (`.claude-plugin/marketplace.json` or `.github/plugin/marketplace.json`), or every plugin
+   under `<path>/plugins/` when there is no catalogue file. Remote entries (`github`, `url`,
+   `git-subdir`, `git`) are not loaded from the marketplace: `install <name>@<id>` clones them
+   into `~/.coda/plugins/<entry name>` (step 1). See [Marketplaces](#marketplaces).
 4. **Project:** `<project>/.coda/plugins/<dir>/` — untrusted, like project skills.
 
 One malformed plugin never hides the others: it is listed with its `errors` and contributes
@@ -320,22 +326,82 @@ directories, git URLs and `owner/repo` are git, and any other existing directory
 Ids Coda creates directories for must also avoid a trailing `.` and Windows device names (`CON`,
 `NUL`, `COM1`, …).
 
-`coda plugin update` fetches git marketplaces — only clones under `~/.coda/marketplaces/` whose
-`origin` is still the configured URL; a git entry whose `path` points elsewhere is a checkout you
-manage and is never reset. Updating everything continues past a failing marketplace or plugin and
-reports it. `coda plugin marketplace remove` deletes only a clone Coda made
+The catalogue is `.claude-plugin/marketplace.json` (Claude Code) or
+`.github/plugin/marketplace.json` (GitHub Copilot CLI); a catalogue file checked out as a git
+symlink placeholder (Windows without symlink support) is followed to its target inside the
+marketplace. Each `plugins[]` entry is classified on its own, so one bad entry never hides the
+others:
+
+- **Relative** (`"./plugins/x"`, `"."`; a bare `"x"` is resolved under `metadata.pluginRoot`) —
+  loaded in place from the marketplace; `install <name>@<id>` only enables it. Paths must stay
+  inside the marketplace.
+- **Git** — `{ "source": "github", "repo": "owner/repo" }`, `{ "source": "url", "url": … }`,
+  `{ "source": "git-subdir", "url": …, "path": … }` or `{ "source": "git", "url": … }`, each with
+  an optional `ref`, `sha` (a full 40-hex commit; wins over `ref`) and `path` (the plugin's
+  directory in the repository). `install <name>@<id>` clones it at that commit into
+  `~/.coda/plugins/<entry name>`, keeps only `path` when given, writes the `.coda-plugin.json`
+  receipt (including the marketplace, the entry and the pinned commit) and enables it. The
+  directory is named after the catalogue entry, but plugins are discovered — and enabled — by
+  their manifest name: when the two differ, the plugin is enabled under its manifest name and the
+  install result says so, and either name already in use (an existing directory or an installed
+  plugin) is a conflict. `update` re-resolves the entry as the catalogue lists it now.
+
+  Which `url`s an entry may use depends on where the catalogue came from. `https://`, `http://`,
+  `ssh://`, `git://` and scp-style `user@host:path` are always accepted (and `owner/repo` where
+  the source type allows it: `github`'s `repo`, `git-subdir`'s `url`). Local forms — `file://`,
+  absolute paths, Windows drive paths and relative paths such as `.` or `../repo` — are accepted
+  only from a **local** marketplace (a directory marketplace, or a git marketplace cloned from a
+  `file://` URL or a local path); a relative path is resolved against the marketplace root, never
+  the engine's working directory. From a remote marketplace such an entry is listed with
+  `supported: false` and the reason `a remote catalog may not point at local paths`. Git transport
+  helpers (`<transport>::<address>`, e.g. `ext::…`, `fd::…`) and other schemes are always refused.
+  A `ref` (here, in a marketplace's settings, in a receipt or as `url#ref`) must be a plausible
+  git ref: non-empty, not starting with `-`, without whitespace, control characters, `:` `^` `~`
+  `?` `*` `[` `\`, `..` or `@{`, and not ending in `.lock` or `/`. An entry whose name cannot be a
+  directory name (`CON`, `name.`, …) is listed as unsupported.
+- **Anything else** (`npm`, `pip`, archives, commands, …) is listed with its source kind and
+  `supported: false` and refused by `install` with `unsupportedSource`.
+
+When a plugin directory has no `plugin.json`, the catalogue entry itself is its manifest (noted
+as `manifest taken from the marketplace entry`). Keys that describe the listing rather than the
+plugin (`name`, `source`, `strict`, `category`, `tags`, `displayName`, `featured`, `id`,
+`relevance`, `defaultEnabled`, `metadata`, `headers`, `headersHelper`) are not part of that
+manifest and are not reported; `dependencies` (not resolved) and `engines` (not checked) are
+plugin requirements Coda does not act on, so they are reported as unsupported. When the plugin
+has a `plugin.json`, component fields in the entry (`skills`, `mcpServers`, …) are ignored and
+reported as unsupported; if the entry also says `"strict": false` (under which Claude Code treats
+the overlap as a conflict), that is reported too: `strict:false catalog entry conflicts are not
+enforced by Coda; plugin.json is used`.
+
+`coda plugin update`, `/plugin update` and `plugins/update` refresh catalogues before updating
+plugins: updating one plugin installed from a git catalogue entry first updates that
+marketplace, and updating everything first updates every git marketplace. Only clones under
+`~/.coda/marketplaces/` whose `origin` is still the configured URL are fetched; a git entry whose
+`path` points elsewhere is a checkout you manage and is never reset. An install already at the
+target commit is left alone and reported unchanged (a pinned `sha` is compared directly; a
+tracked ref is first resolved with `git ls-remote`, and re-cloned if that fails). Updating
+everything continues past a failing marketplace or plugin and reports it. A replaced install is
+moved aside and restored if the new one cannot be moved in; on Windows a move that is refused
+(`PermissionDenied`) is retried a few times, and if it still fails the error asks you to close
+running Coda engines or sessions that use the plugin (their servers may hold files). Leftover
+`.old-*` and `.staging-*` directories older than an hour are swept by the next plugin change.
+`coda plugin marketplace remove` deletes only a clone Coda made
 (`~/.coda/marketplaces/<id>` of a git entry); any other marketplace is just unregistered and its
 files are left in place.
 
 Git always runs non-interactively: stdin is closed, terminal and credential-manager prompts are
 off, ssh runs with `BatchMode=yes` (unless you set `GIT_SSH_COMMAND`, `GIT_SSH` or git's
-`core.sshCommand`), the `ext::`
-transport is refused, and a git command running longer than `CODA_GIT_TIMEOUT_SECS` seconds
-(default 300) is killed. Private repositories therefore need credentials that work without a
-prompt (a credential helper with stored credentials, or an ssh agent).
+`core.sshCommand`), only the `https`, `http`, `ssh`, `git` and `file` transports are allowed
+(`protocol.allow=never` with an allow-list and `GIT_PROTOCOL_FROM_USER=0`, so `ext::`, `fd::`
+and other transport helpers are refused; `file` is reachable from catalogues only as described
+above), URLs are passed after `--`, and a git command running longer than
+`CODA_GIT_TIMEOUT_SECS` seconds (default 300) is killed. Private repositories therefore need
+credentials that work without a prompt (a credential helper with stored credentials, or an ssh
+agent).
 
 A catalogue that exists but is
-not valid JSON or has no `plugins` array is refused, as is a directory with neither a catalogue,
+not valid JSON or has no `plugins` array is refused, as is one that (through a symlink) resolves
+to a file outside the marketplace, and a directory with neither a catalogue,
 `plugins/<name>/` plugin directories nor a root plugin. A legacy top-level `marketplaces` key
 (written by older TUIs) is still read and migrated (see [Settings](#settings)); the TUI's
 `/marketplace` command now registers marketplaces through the engine like everything else.
@@ -366,6 +432,96 @@ Coda never silently runs third-party code:
 
 ---
 
+## Compatibility
+
+Coda reads the Claude Code plugin format and the GitHub Copilot CLI layout natively. What is
+supported (✔), what is reported but not run (✘ reported), and what is not supported (✘):
+
+| Area | Item | Status |
+| --- | --- | --- |
+| Catalogue location | `.claude-plugin/marketplace.json` | ✔ |
+| | `.github/plugin/marketplace.json` | ✔ |
+| | Catalogue file that is a git symlink (placeholder file on Windows) | ✔ followed inside the marketplace |
+| Plugin manifest | `.claude-plugin/plugin.json` | ✔ (checked first) |
+| | `.github/plugin/plugin.json` | ✔ |
+| | `plugin.json` at the plugin root | ✔ |
+| | No manifest: the catalogue entry is the manifest | ✔ |
+| Catalogue entry source | relative (`./plugins/x`, `.`) | ✔ loaded in place |
+| | bare name under `metadata.pluginRoot` | ✔ |
+| | `github` (`repo`, optional `path`) | ✔ cloned |
+| | `url` | ✔ cloned |
+| | `git-subdir` (`url`, `path`) | ✔ cloned |
+| | `git` (`url`) | ✔ cloned |
+| | local `url`s (`file://`, paths) | ✔ from a local marketplace only |
+| | `ref` / `sha` pinning | ✔ (`sha` wins) |
+| | `strict: false` | ✘ not enforced (`plugin.json` is used; reported) |
+| | `npm`, `pip` | ✘ |
+| | archives, `command` and other types | ✘ |
+| Components | skills | ✔ |
+| | commands | ✔ |
+| | agents | ✔ |
+| | MCP servers | ✔ after approval |
+| | LSP servers | ✔ after approval |
+| | hooks (Claude format, with or without a `version` key) | ✔ after approval |
+| | Copilot CLI hooks (numeric `version` and `powershell`/`bash`/`type: "command"` handlers directly in the event arrays) | ✘ reported |
+| | `outputStyles`, `themes`, `userConfig`, `channels`, `dependencies`, `engines` and other unknown manifest keys | ✘ reported as unsupported |
+| Variables | `${CLAUDE_PLUGIN_ROOT}`, `${CODA_PLUGIN_ROOT}` | ✔ ([interpolation](#variable-interpolation)) |
+| | `${CLAUDE_SKILL_DIR}` (skill bodies) | ✔ |
+
+"Reported" means the plugin is listed with the item under `unsupported` (`plugins/inventory`,
+`/plugin list`, `coda plugin list`) and the rest of the plugin still loads.
+
+**Deliberate differences from Claude Code:**
+
+- **No plugin cache.** Git installs live in `~/.coda/plugins/<entry name>` (or
+  `~/.coda/plugins/<name>` for a direct git install) with a `.coda-plugin.json`
+  receipt; marketplace plugins with relative sources load in place from the marketplace
+  directory or clone.
+- **No strict-mode merge.** Component fields in a catalogue entry are not merged into an existing
+  `plugin.json`; they are ignored and reported, and `strict: false` conflicts are not enforced.
+  (Without a `plugin.json` the entry is used as the manifest.)
+- **No dependency resolution or engine checks.** `dependencies` and `engines` are reported, not
+  acted on.
+- **No hot reload** (`/reload-plugins`). Plugins load when an engine starts; use `/plugin reload`
+  (TUI) or a new session.
+- **Settings key.** Enablement lives in `plugins.enabled` in `~/.coda/settings.json`, not
+  `enabledPlugins`.
+- **No reserved-name enforcement** for marketplace or plugin names.
+- **No bundled or default marketplaces**, and no implicit trust for well-known ones: every
+  marketplace is registered explicitly and every executable component needs approval.
+- **Git never prompts** for credentials (see [Marketplaces](#marketplaces)).
+
+---
+
+## Installing from instructions written for Claude Code or Copilot CLI
+
+| Instruction | Coda (TUI) | Coda (terminal) |
+| --- | --- | --- |
+| `claude plugin marketplace add owner/repo`, `/plugin marketplace add owner/repo`, `copilot plugin marketplace add owner/repo` | `/marketplace add owner/repo` (or `/plugin marketplace add owner/repo`: `/plugin marketplace …` is routed to `/marketplace …`) | `coda plugin marketplace add <id> --git owner/repo` |
+| …with a git URL or a local directory | `/marketplace add <url>` / `/marketplace add <dir>` | `--git <url>` / `--path <dir>` |
+| `claude plugin install p@m`, `/plugin install p@m`, `copilot plugin install p@m` | `/plugin install p@m` | `coda plugin install p@m` |
+| `copilot plugin install owner/repo` (a repository that is itself a plugin) | `/plugin install https://github.com/owner/repo.git` | `coda plugin install https://github.com/owner/repo.git` |
+| `/plugin enable` / `disable` / `uninstall` | `/plugin enable` / `disable` / `remove` | `coda plugin enable` / `disable` / `remove` |
+| `/reload-plugins` | `/plugin reload` | start a new session |
+
+A marketplace URL pointing at a raw `marketplace.json` over HTTP is not supported; register the
+repository instead. The assistant does the same mapping when asked in a conversation (its
+`plugin_manage` tool), so pasting such an instruction into the chat works too.
+
+What each step does — and does not — mean:
+
+1. **Cloning a repository or reading a skill file is not installing.** Reading a `SKILL.md`
+   from a checkout only puts its text in the conversation.
+2. **Install / enable** registers the plugin on the engine host (`plugins.enabled`, a
+   `plugins.paths` entry or a git install under `~/.coda/plugins/`).
+3. **Approve.** Executable components (MCP and LSP servers, hooks) stay pending until you approve
+   them (`/plugin approve <name>`, `coda plugin approve <name>`, `plugins/approve`). The assistant
+   can never approve.
+4. **Load.** Nothing changes in the running engine: `/plugin reload` or a new session loads it.
+   A plugin is active only when `plugins/inventory` (or `/plugin list`) reports it loaded.
+
+---
+
 ## Commands
 
 ### `/skills` command {#skills-command}
@@ -388,8 +544,11 @@ Coda never silently runs third-party code:
 
 ```
 /plugin [list | info <name> | install <source> | enable <name> | disable <name>
-         | update [<name>] | remove <name> | approve <name> [--yes] | deny <name> | reload]
+         | update [<name>] | remove <name> | approve <name> [--yes] | deny <name> | reload
+         | marketplace <args>]
 ```
+
+`/plugin marketplace <args>` is the same as `/marketplace <args>` (Claude Code's spelling).
 
 Every subcommand calls the engine's plugin methods (`plugins/inventory`, `plugins/install`, …), so
 the change is made by the **engine host's** plugin service — the same one `coda plugin` uses — and
@@ -402,7 +561,7 @@ engine and an API-only (remote) one: a remote engine changes its own host's `~/.
 | `info <name>` | Full status: origin (url, ref, commit, marketplace), components, and every pending executable component with its definition. The pending components shown are remembered for `approve --yes`. |
 | `install <source>` | `<name>@<marketplace>`, a git URL (`url[#ref]`) or a directory on the engine host. Says it is working first (a clone can take a while). Never prompts: pending executable components are listed with the exact `/plugin approve <name> --yes` to run. |
 | `enable <name>` / `disable <name>` | Sets `plugins.enabled.<name>` on the engine host. |
-| `update [<name>]` | Fetches git installs (all when no name); components whose approval no longer matches are reported pending again, grouped by plugin. Updating all reports how many plugins failed. |
+| `update [<name>]` | Refreshes git marketplaces (the plugin's own, or all when no name), then fetches git installs (all when no name); an install already at the target commit is reported unchanged. Components whose approval no longer matches are reported pending again, grouped by plugin. Updating all reports how many plugins failed. |
 | `remove <name>` | Removes a git install Coda made, drops a path reference, or disables a marketplace plugin. |
 | `approve <name>` | Shows the pending components with their full definitions and remembers them; nothing is approved. |
 | `approve <name> --yes` | Approves exactly the keys last shown for that plugin (by `approve <name>`, `info`, or an install/update/enable result) — never a list read afresh. Refused until the components have been shown. If they changed since, the engine refuses (`approvalChanged`) and nothing is approved; review them again. |
@@ -427,10 +586,10 @@ The command line equivalent is `coda plugin`:
 | --- | --- |
 | `coda plugin list [--json]` | Discovered plugins with source, root, state, trust, components, unsupported manifest features and errors (`--json` prints the plugin inventory: `plugins`, `marketplaces`, `errors`, `management`, `migrationsPending`). |
 | `coda plugin install <path>` | Adds the directory to `plugins.paths` (loaded in place). |
-| `coda plugin install <git-url>[#ref]` | Clones into `~/.coda/plugins/<name>/` and writes `.coda-plugin.json` (`source`, `url`, `ref`, `commit`, `installedAt`, `contentHash`). |
-| `coda plugin install <name>@<marketplace>` | Enables a plugin a registered marketplace offers. |
+| `coda plugin install <git-url>[#ref]` | Clones into `~/.coda/plugins/<name>/` (the plugin's manifest name; a `#ref` that is a full 40-hex commit checks out that commit) and writes `.coda-plugin.json` (`source`, `url`, `ref`, `commit`, `installedAt`, `contentHash`). |
+| `coda plugin install <name>@<marketplace>` | Enables a relative plugin a registered marketplace offers, or clones a git catalogue entry into `~/.coda/plugins/<entry name>/` (with a receipt) and enables it under its manifest name. |
 | `coda plugin enable|disable <name>` | Sets `plugins.enabled.<name>`. |
-| `coda plugin update [<name>] [--yes]` | Fetches git installs to their ref's latest commit (updating the receipt) and pulls git marketplaces, then asks again for any executable component whose approval no longer matches. |
+| `coda plugin update [<name>] [--yes]` | Refreshes git marketplaces (the plugin's own, or all), then fetches git installs to their ref's latest commit (updating the receipt; one already there is left alone), then asks again for any executable component whose approval no longer matches. A `<name>` that is a marketplace id updates that marketplace. |
 | `coda plugin remove <name>` | Deletes a git install Coda made (a `~/.coda/plugins/` directory with Coda's git receipt), drops a `plugins.paths` reference, or disables a marketplace plugin. Project plugins and hand-placed `~/.coda/plugins/` directories are never deleted: the error names the directory to delete yourself. |
 | `coda plugin approve <name> [--yes]` | Shows and approves pending executable components. |
 | `coda plugin marketplace add <id> --path <dir> \| --git <url\|owner/repo\|repo-path> [--ref <ref>]` | Registers a marketplace: `--path` reads an existing directory in place; `--git` always clones (at `--ref` when given). |

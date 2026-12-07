@@ -19,6 +19,7 @@
 //! plugin's `errors` and discovery carries on; a malformed plugin is still
 //! listed, it just contributes nothing.
 
+pub mod catalog;
 pub mod cli;
 pub mod components;
 pub mod install;
@@ -85,6 +86,9 @@ pub struct PluginDescriptor {
     pub errors: Vec<String>,
     /// Informational notes, e.g. that this plugin replaced another.
     pub notes: Vec<String>,
+    /// Features found but not supported (beyond unknown manifest keys, which
+    /// are derived from `manifest_bytes`), e.g. Copilot CLI hooks.
+    pub unsupported: Vec<String>,
     /// Existing skill directories (each holds `<skill>/SKILL.md`).
     pub skill_dirs: Vec<PathBuf>,
     /// Existing command directories (each holds `*.md`).
@@ -149,10 +153,10 @@ pub fn discover_from_settings(workspace: &Path, coda_dir: &Path, settings: &Valu
 /// The discovery step. See the module documentation for the order.
 pub fn discover_plugins(workspace: &Path, coda_dir: &Path, settings: &PluginSettings) -> PluginSet {
     let mut errors = Vec::new();
-    let mut candidates: Vec<(PathBuf, PluginSource)> = Vec::new();
+    let mut candidates: Vec<(PathBuf, PluginSource, Option<ManifestFallback>)> = Vec::new();
 
-    for root in plugin_children(&coda_dir.join("plugins")) {
-        candidates.push((root, PluginSource::User));
+    for (root, fallback) in user_plugin_dirs(&coda_dir.join("plugins")) {
+        candidates.push((root, PluginSource::User, fallback));
     }
 
     for path in &settings.paths {
@@ -161,14 +165,14 @@ pub fn discover_plugins(workspace: &Path, coda_dir: &Path, settings: &PluginSett
             continue;
         }
         if manifest::manifest_path(path).is_some() {
-            candidates.push((path.clone(), PluginSource::Path));
+            candidates.push((path.clone(), PluginSource::Path, None));
             continue;
         }
         let children = plugin_children(path);
         if children.is_empty() {
             errors.push(format!("no plugin found at {}", path.display()));
         }
-        candidates.extend(children.into_iter().map(|c| (c, PluginSource::Path)));
+        candidates.extend(children.into_iter().map(|c| (c, PluginSource::Path, None)));
     }
 
     for market in &settings.marketplaces {
@@ -176,19 +180,23 @@ pub fn discover_plugins(workspace: &Path, coda_dir: &Path, settings: &PluginSett
         match marketplace_plugins(market) {
             Ok((roots, problems)) => {
                 errors.extend(problems);
-                candidates.extend(roots.into_iter().map(|r| (r, source.clone())));
+                candidates.extend(
+                    roots
+                        .into_iter()
+                        .map(|(r, fallback)| (r, source.clone(), fallback)),
+                );
             }
             Err(e) => errors.push(e),
         }
     }
 
     for root in plugin_children(&workspace.join(".coda").join("plugins")) {
-        candidates.push((root, PluginSource::Project));
+        candidates.push((root, PluginSource::Project, None));
     }
 
     let mut by_name: BTreeMap<String, PluginDescriptor> = BTreeMap::new();
-    for (root, source) in candidates {
-        let mut descriptor = load_descriptor(&root, source, settings);
+    for (root, source, fallback) in candidates {
+        let mut descriptor = load_descriptor(&root, source, settings, fallback.as_ref());
         let key = descriptor.name.to_ascii_lowercase();
         if let Some(previous) = by_name.remove(&key) {
             if previous.root == descriptor.root {
@@ -229,10 +237,70 @@ pub(crate) fn plugin_children(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Plugin roots offered by a marketplace: the entries of
-/// `.claude-plugin/marketplace.json` with relative sources, or every plugin
-/// under `<path>/plugins/` when there is no catalogue file.
-fn marketplace_plugins(market: &MarketplaceRef) -> Result<(Vec<PathBuf>, Vec<String>), String> {
+/// The manifest to use when a plugin directory has no plugin.json: a
+/// marketplace entry, or the entry a git install stored in its receipt.
+#[derive(Debug, Clone)]
+pub(crate) struct ManifestFallback {
+    /// The manifest document (an object with `name`), canonical.
+    pub value: Value,
+    /// Component fields the catalog entry declares, reported as ignored when
+    /// the plugin has its own plugin.json.
+    pub entry_components: Vec<String>,
+    /// The entry says `"strict": false`.
+    pub non_strict: bool,
+}
+
+impl ManifestFallback {
+    pub fn from_entry(entry: &catalog::CatalogEntry) -> Self {
+        Self {
+            value: entry.manifest_value(),
+            entry_components: entry.component_fields(),
+            non_strict: entry.is_non_strict(),
+        }
+    }
+}
+
+/// The `catalogEntry` a git install stored in its receipt, if any.
+pub(crate) fn receipt_manifest(root: &Path) -> Option<Value> {
+    install::read_receipt(root)
+        .filter(|r| r.get("source").and_then(Value::as_str) == Some("git"))
+        .and_then(|r| r.get("catalogEntry").filter(|e| e.is_object()).cloned())
+        .map(|e| catalog::canonical_json(&e))
+}
+
+/// User plugin directories: those with a plugin.json, plus git installs
+/// whose receipt carries the catalog entry as their manifest.
+fn user_plugin_dirs(dir: &Path) -> Vec<(PathBuf, Option<ManifestFallback>)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(PathBuf, Option<ManifestFallback>)> = entries
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| e.path())
+        .filter_map(|p| {
+            let fallback = receipt_manifest(&p).map(|value| ManifestFallback {
+                value,
+                entry_components: Vec::new(),
+                non_strict: false,
+            });
+            (manifest::manifest_path(&p).is_some() || fallback.is_some()).then_some((p, fallback))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Plugin roots a marketplace provides in place: its catalog's relative
+/// entries (a directory without plugin.json takes its manifest from the
+/// entry), or every plugin under `<path>/plugins/` when there is no catalog
+/// file. Git entries are installed separately; unsupported entries are
+/// listed by the service; invalid entries are reported here.
+#[allow(clippy::type_complexity)]
+fn marketplace_plugins(
+    market: &MarketplaceRef,
+) -> Result<(Vec<(PathBuf, Option<ManifestFallback>)>, Vec<String>), String> {
     if !market.path.is_dir() {
         return Err(match &market.kind {
             MarketplaceKind::Directory => {
@@ -248,54 +316,63 @@ fn marketplace_plugins(market: &MarketplaceRef) -> Result<(Vec<PathBuf>, Vec<Str
             ),
         });
     }
-    let catalogue = market.path.join(".claude-plugin").join("marketplace.json");
-    if !catalogue.is_file() {
+    let catalog = catalog::read(&market.path, market.locality())
+        .map_err(|e| format!("marketplace '{}': {e}", market.id))?;
+    let Some(catalog) = catalog else {
         let mut roots = plugin_children(&market.path.join("plugins"));
         if roots.is_empty() && manifest::manifest_path(&market.path).is_some() {
             roots.push(market.path.clone());
         }
-        return Ok((roots, Vec::new()));
-    }
-    let text = std::fs::read_to_string(&catalogue).map_err(|e| {
-        format!(
-            "marketplace '{}': cannot read marketplace.json: {e}",
-            market.id
-        )
-    })?;
-    let doc: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-        .map_err(|e| format!("marketplace '{}': invalid marketplace.json: {e}", market.id))?;
+        return Ok((roots.into_iter().map(|r| (r, None)).collect(), Vec::new()));
+    };
     let mut roots = Vec::new();
     let mut problems = Vec::new();
-    for entry in doc
-        .get("plugins")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let name = entry.get("name").and_then(Value::as_str).unwrap_or("?");
-        match entry.get("source") {
-            Some(Value::String(rel)) => match manifest::resolve_contained(&market.path, rel) {
-                Ok(root) if manifest::manifest_path(&root).is_some() => roots.push(root),
-                Ok(root) => problems.push(format!(
-                    "marketplace '{}': plugin '{name}' has no plugin.json at {}",
-                    market.id,
-                    root.display()
-                )),
-                Err(e) => problems.push(format!("marketplace '{}': plugin '{name}': {e}", market.id)),
-            },
-            _ => problems.push(format!(
-                "marketplace '{}': plugin '{name}' uses a remote source; only relative directory sources are supported",
+    for entry in &catalog.entries {
+        let name = &entry.name;
+        match &entry.source {
+            catalog::EntrySource::Relative(_) => {
+                match entry.relative_root(&market.path).expect("relative entry") {
+                    Ok(root) if root.is_dir() => {
+                        roots.push((root, Some(ManifestFallback::from_entry(entry))))
+                    }
+                    Ok(root) => problems.push(format!(
+                        "marketplace '{}': plugin '{name}' not found at {}",
+                        market.id,
+                        root.display()
+                    )),
+                    Err(e) => {
+                        problems.push(format!("marketplace '{}': plugin '{name}': {e}", market.id))
+                    }
+                }
+            }
+            catalog::EntrySource::Invalid { reason, .. } => problems.push(format!(
+                "marketplace '{}': plugin '{name}': {reason}",
                 market.id
             )),
+            catalog::EntrySource::Git { .. } | catalog::EntrySource::Unsupported { .. } => {}
         }
     }
     Ok((roots, problems))
 }
 
+/// The note on a plugin whose manifest is its catalog entry.
+pub const ENTRY_MANIFEST_NOTE: &str = "manifest taken from the marketplace entry";
+
+/// Reported when a catalog entry declares components for a plugin that has
+/// its own plugin.json.
+pub const ENTRY_COMPONENTS_IGNORED: &str =
+    "catalog entry component fields are ignored when plugin.json exists";
+
+/// Reported when such an entry also says `"strict": false`, under which
+/// Claude Code would treat the overlap as a conflict.
+pub const NON_STRICT_NOT_ENFORCED: &str =
+    "strict:false catalog entry conflicts are not enforced by Coda; plugin.json is used";
+
 fn load_descriptor(
     root: &Path,
     source: PluginSource,
     settings: &PluginSettings,
+    fallback: Option<&ManifestFallback>,
 ) -> PluginDescriptor {
     let root = canonical(root);
     let dir_name = root
@@ -313,12 +390,32 @@ fn load_descriptor(
         enabled: false,
         errors: Vec::new(),
         notes: Vec::new(),
+        unsupported: Vec::new(),
         skill_dirs: Vec::new(),
         command_dirs: Vec::new(),
         agent_dirs: Vec::new(),
         exec: Vec::new(),
     };
-    match manifest::load(&root) {
+    let loaded = match manifest::load(&root) {
+        Some(result) => {
+            if let Some(fb) = fallback.filter(|f| !f.entry_components.is_empty()) {
+                descriptor.unsupported.push(format!(
+                    "{ENTRY_COMPONENTS_IGNORED}: {}",
+                    fb.entry_components.join(", ")
+                ));
+                if fb.non_strict {
+                    descriptor.unsupported.push(NON_STRICT_NOT_ENFORCED.into());
+                }
+            }
+            Some(result)
+        }
+        None => fallback.map(|fb| {
+            descriptor.notes.push(ENTRY_MANIFEST_NOTE.into());
+            let bytes = serde_json::to_vec(&fb.value).unwrap_or_default();
+            manifest::parse(&fb.value).map(|m| (m, bytes))
+        }),
+    };
+    match loaded {
         Some(Ok((m, bytes))) => {
             descriptor.name = m.name.clone();
             descriptor.version = m.version.clone();
@@ -329,7 +426,12 @@ fn load_descriptor(
                 component_dirs(&root, "commands", &m.commands, &mut descriptor.errors);
             descriptor.agent_dirs =
                 component_dirs(&root, "agents", &m.agents, &mut descriptor.errors);
-            descriptor.exec = components::exec_components(&root, &m, &mut descriptor.errors);
+            descriptor.exec = components::exec_components(
+                &root,
+                &m,
+                &mut descriptor.errors,
+                &mut descriptor.unsupported,
+            );
             descriptor.manifest = Some(m);
             descriptor.manifest_bytes = bytes;
         }
@@ -561,7 +663,128 @@ mod tests {
         let set = discover_plugins(ws.path(), home.path(), &s);
         assert_eq!(set.plugins.len(), 1);
         assert!(set.plugins[0].enabled);
-        assert_eq!(set.errors.len(), 2, "{:?}", set.errors);
+        assert_eq!(set.errors.len(), 1, "{:?}", set.errors);
+        assert!(set.errors[0].contains("'escape'"), "{:?}", set.errors);
+    }
+
+    fn market_ref(id: &str, path: &Path) -> MarketplaceRef {
+        MarketplaceRef {
+            id: id.into(),
+            kind: MarketplaceKind::Directory,
+            path: path.into(),
+            git_ref: None,
+            legacy: false,
+        }
+    }
+
+    /// GitHub Copilot catalogs may omit plugin.json: the entry is the manifest.
+    #[test]
+    fn a_catalog_entry_without_plugin_json_is_its_own_manifest() {
+        let ws = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let m = tempfile::tempdir().unwrap();
+        write(
+            &m.path().join("plugins/spark/skills/app/SKILL.md"),
+            "---\nname: app\ndescription: d\n---\nbody\n",
+        );
+        let catalog = m.path().join(".github/plugin/marketplace.json");
+        let entry = |version: &str| {
+            format!(
+                r#"{{"name":"c","plugins":[{{"name":"spark","source":"./plugins/spark",
+                    "version":"{version}","skills":["./skills/spark"],"category":"x"}}]}}"#
+            )
+        };
+        write(&catalog, &entry("1.0.0"));
+        let mut s = settings();
+        s.marketplaces = vec![market_ref("c", m.path())];
+        let set = discover_plugins(ws.path(), home.path(), &s);
+        let spark = set.find("spark").expect("discovered");
+        assert!(spark.manifest.is_some());
+        assert_eq!(spark.version.as_deref(), Some("1.0.0"));
+        assert_eq!(spark.skill_dirs.len(), 1, "the default skills dir");
+        assert!(spark
+            .notes
+            .iter()
+            .any(|n| n.contains("manifest taken from the marketplace entry")));
+        assert!(
+            spark.errors.iter().any(|e| e.contains("./skills/spark")),
+            "{:?}",
+            spark.errors
+        );
+        let bytes = spark.manifest_bytes.clone();
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["name"], "spark");
+        assert!(doc.get("category").is_none());
+
+        write(&catalog, &entry("1.0.1"));
+        let set = discover_plugins(ws.path(), home.path(), &s);
+        assert_ne!(set.find("spark").unwrap().manifest_bytes, bytes);
+    }
+
+    #[test]
+    fn entry_component_fields_are_reported_when_plugin_json_exists() {
+        let ws = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let m = tempfile::tempdir().unwrap();
+        plugin(&m.path().join("plugins/a"), "a");
+        write(
+            &m.path().join(".claude-plugin/marketplace.json"),
+            r#"{"name":"m","plugins":[{"name":"a","source":"./plugins/a","commands":["./x"]}]}"#,
+        );
+        let mut s = settings();
+        s.marketplaces = vec![market_ref("m", m.path())];
+        let set = discover_plugins(ws.path(), home.path(), &s);
+        let a = set.find("a").unwrap();
+        assert!(
+            a.unsupported.iter().any(|u| u
+                .contains("catalog entry component fields are ignored when plugin.json exists")
+                && u.contains("commands")),
+            "{:?}",
+            a.unsupported
+        );
+        assert!(a.notes.is_empty(), "{:?}", a.notes);
+        assert!(
+            !a.unsupported.iter().any(|u| u.contains("strict:false")),
+            "{:?}",
+            a.unsupported
+        );
+
+        write(
+            &m.path().join(".claude-plugin/marketplace.json"),
+            r#"{"name":"m","plugins":[{"name":"a","source":"./plugins/a","strict":false,"commands":["./x"]}]}"#,
+        );
+        let set = discover_plugins(ws.path(), home.path(), &s);
+        let a = set.find("a").unwrap();
+        assert!(
+            a.unsupported.iter().any(|u| u
+                == "strict:false catalog entry conflicts are not enforced by Coda; plugin.json is used"),
+            "{:?}",
+            a.unsupported
+        );
+    }
+
+    /// A git install of an entry without plugin.json keeps the entry in its
+    /// receipt; discovery uses it as the manifest.
+    #[test]
+    fn a_user_plugin_may_take_its_manifest_from_its_receipt() {
+        let ws = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("plugins/spark");
+        write(
+            &root.join("skills/app/SKILL.md"),
+            "---\nname: app\ndescription: d\n---\nbody\n",
+        );
+        write(
+            &root.join(install::RECEIPT_FILE),
+            r#"{"source":"git","url":"u","catalogEntry":{"name":"spark","version":"2.0.0"}}"#,
+        );
+        write(&home.path().join("plugins/stray/README.md"), "not a plugin");
+        let set = discover_plugins(ws.path(), home.path(), &settings());
+        assert_eq!(set.plugins.len(), 1, "{:?}", set.plugins);
+        let spark = set.find("spark").unwrap();
+        assert!(spark.is_active());
+        assert_eq!(spark.version.as_deref(), Some("2.0.0"));
+        assert_eq!(spark.skill_dirs.len(), 1);
     }
 
     #[test]

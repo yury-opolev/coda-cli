@@ -497,11 +497,12 @@ fn details(name: &str) -> Option<&'static str> {
   install <source>         <name>@<marketplace>, a git URL (url[#ref]) or a directory
   enable <name>            enable an installed plugin
   disable <name>           disable an installed plugin
-  update [<name>]          fetch git installs (all when no name)
+  update [<name>]          refresh git marketplaces, then fetch git installs (all when no name)
   remove <name>            remove or disable a plugin
   approve <name> [--yes]   review pending executable components; --yes approves exactly those
   deny <name>              decline pending components (nothing is recorded)
   reload                   restart the engine on this conversation to load plugin changes
+  marketplace <args>       the same as /marketplace <args> (Claude Code's spelling)
   Changes are made by the engine host and load in a new engine (/plugin reload).",
         ),
         "marketplace" => Some(
