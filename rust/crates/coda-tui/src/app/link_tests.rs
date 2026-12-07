@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use coda_boot::browser::{BrowserLaunchError, LinkOpenMode};
 use coda_proto::Correlation;
 use coda_render::tool::{CallStatus, ToolActivity, ToolCall, ToolDisplayMode};
-use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 use serde_json::json;
 
@@ -439,9 +441,26 @@ async fn a_surface_opening_between_press_and_release_cancels_the_click() {
     let app = &mut harness.app;
     app.on_mouse(mouse(press(), column, row)).await;
     app.open_link_menu(URL.into(), (0, 0));
-    app.apply_input(InputAction::FocusGained).await;
+    // A key release reaches `apply_input` but the bindings ignore it, so only
+    // the open-surface guard there can cancel the press.
+    let key =
+        KeyEvent::new_with_kind(KeyCode::Char('x'), KeyModifiers::NONE, KeyEventKind::Release);
+    app.apply_input(InputAction::Key(key)).await;
     app.surfaces.pop();
     app.on_mouse(mouse(release(), column, row)).await;
+    assert!(recorder.take().is_empty());
+}
+
+#[tokio::test]
+async fn a_release_on_the_link_while_a_surface_is_open_opens_nothing() {
+    let (mut harness, recorder, (column, row)) = link_app();
+    let app = &mut harness.app;
+    app.on_mouse(mouse(press(), column, row)).await;
+    app.open_link_menu(URL.into(), (0, 0));
+    // Driven past `on_mouse`: the menu would take this release itself (it
+    // dismisses on a release outside it) and cancel the press there, so only
+    // the transcript path can reach the guard in `release_link_press`.
+    app.decide_pointer_action(mouse(release(), column, row));
     assert!(recorder.take().is_empty());
 }
 
