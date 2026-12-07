@@ -15,8 +15,10 @@
 //! }
 //! ```
 //!
-//! `management` is `"enabled"` (the default) or `"disabled"`; when disabled
-//! the plugin service refuses every change (discovery is unaffected).
+//! `management` is `"enabled"` (the default when absent); any other value —
+//! `"disabled"`, `false`, a typo — disables it (fail closed), and so does a
+//! settings file that cannot be read. When disabled the plugin service
+//! refuses every change (discovery is unaffected).
 //!
 //! Legacy shapes are still read so nothing a user configured disappears:
 //! top-level `marketplaces.<id> = "<source>"` (a directory, a git URL with an
@@ -314,7 +316,7 @@ pub fn git_marketplace_dir(coda_dir: &Path, id: &str) -> PathBuf {
 }
 
 /// Expands a leading `~` to the profile root.
-fn expand_home(p: &str) -> PathBuf {
+pub(crate) fn expand_home(p: &str) -> PathBuf {
     if let Some(rest) = p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
         return coda_auth::coda_home().join(rest);
     }

@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 #[cfg(test)]
 use super::install;
 use super::service::{
-    MarketplaceAddParams, PluginError, PluginErrorKind, PluginOpResult, PluginService, PluginStatus,
+    MarketplaceAddParams, MarketplaceSourceKind, PluginError, PluginErrorKind, PluginOpResult,
+    PluginService, PluginStatus,
 };
 
 #[derive(Debug, Args)]
@@ -67,9 +68,10 @@ pub enum MarketplaceCommand {
     /// Register a marketplace: a local directory or a git repository.
     Add {
         id: String,
+        /// A local directory, read in place.
         #[arg(long, conflicts_with = "git", required_unless_present = "git")]
         path: Option<PathBuf>,
-        /// A git URL or a GitHub `owner/repo`.
+        /// A git URL, a GitHub `owner/repo` or a local repository path; cloned.
         #[arg(long)]
         git: Option<String>,
         /// Branch or tag to track (git marketplaces).
@@ -78,7 +80,7 @@ pub enum MarketplaceCommand {
     },
     /// List registered marketplaces.
     List,
-    /// Unregister a marketplace (a git clone is deleted).
+    /// Unregister a marketplace (a clone Coda made is deleted; directories are left alone).
     Remove { id: String },
     /// Pull git marketplaces (all when no id).
     Update { id: Option<String> },
@@ -303,16 +305,25 @@ fn short(commit: Option<&str>) -> &str {
     c.get(..12).unwrap_or(c)
 }
 
-/// Updates the given marketplaces; returns how many were fetched.
+/// Updates the given marketplaces; returns how many were fetched. With
+/// `keep_going`, a failing marketplace is reported and the rest continue.
 fn update_marketplaces(
     env: &mut CliEnv,
     svc: &PluginService,
     ids: &[String],
     yes: bool,
+    keep_going: bool,
 ) -> Result<usize, PluginError> {
     let mut updated = 0;
     for id in ids {
-        let r = svc.marketplace_update(Some(id))?;
+        let r = match svc.marketplace_update(Some(id)) {
+            Ok(r) => r,
+            Err(e) if keep_going => {
+                writeln!(env.out, "warning: marketplace '{id}' was not updated: {e}").ok();
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         report_migrations(env, &r);
         for w in &r.warnings {
             writeln!(env.out, "{w}.").ok();
@@ -342,7 +353,7 @@ fn update(
                 .filter(|m| m.id == n)
                 .map(|m| m.id.clone())
                 .collect();
-            updated += update_marketplaces(env, svc, &ids, yes)?;
+            updated += update_marketplaces(env, svc, &ids, yes, false)?;
             match svc.status(n) {
                 Ok(_) => true,
                 Err(e) if e.kind == PluginErrorKind::UnknownPlugin && !ids.is_empty() => false,
@@ -355,7 +366,7 @@ fn update(
                 .filter(|m| m.kind == "git")
                 .map(|m| m.id.clone())
                 .collect();
-            updated += update_marketplaces(env, svc, &ids, yes)?;
+            updated += update_marketplaces(env, svc, &ids, yes, true)?;
             true
         }
     };
@@ -419,17 +430,12 @@ fn marketplace(
             git,
             git_ref,
         } => {
-            let source = match (path, git) {
-                (Some(path), _) => {
-                    if !path.is_dir() {
-                        return Err(PluginError::new(
-                            PluginErrorKind::InvalidParams,
-                            format!("not a directory: {}", path.display()),
-                        ));
-                    }
-                    path.to_string_lossy().into_owned()
-                }
-                (None, Some(url)) => url,
+            let (source, kind) = match (path, git) {
+                (Some(path), _) => (
+                    path.to_string_lossy().into_owned(),
+                    MarketplaceSourceKind::Directory,
+                ),
+                (None, Some(url)) => (url, MarketplaceSourceKind::Git),
                 (None, None) => {
                     return Err(PluginError::new(
                         PluginErrorKind::InvalidParams,
@@ -441,6 +447,7 @@ fn marketplace(
                 source,
                 id: Some(id.clone()),
                 git_ref,
+                kind: Some(kind),
             })?;
             report_migrations(env, &r);
             let offered: Vec<&str> = r
@@ -482,10 +489,15 @@ fn marketplace(
             for w in &r.warnings {
                 writeln!(env.out, "warning: {w}").ok();
             }
-            writeln!(env.out, "Removed marketplace '{id}'.").ok();
+            if r.status == "unregistered" {
+                writeln!(env.out, "Unregistered marketplace '{id}'.").ok();
+            } else {
+                writeln!(env.out, "Removed marketplace '{id}'.").ok();
+            }
             Ok(())
         }
         MarketplaceCommand::Update { id } => {
+            let keep_going = id.is_none();
             let ids: Vec<String> = match id {
                 Some(id) => vec![id],
                 None => svc
@@ -495,7 +507,7 @@ fn marketplace(
                     .map(|m| m.id)
                     .collect(),
             };
-            if update_marketplaces(env, svc, &ids, false)? == 0 && ids.is_empty() {
+            if update_marketplaces(env, svc, &ids, false, keep_going)? == 0 && ids.is_empty() {
                 writeln!(env.out, "No git marketplaces to update.").ok();
             }
             Ok(())
@@ -712,6 +724,49 @@ mod tests {
         let mut h = Harness::new();
         let err = h.run(&["enable", "ghost"]).unwrap_err();
         assert!(err.contains("no plugin named 'ghost'"), "{err}");
+    }
+
+    #[test]
+    fn a_local_repository_given_with_git_is_cloned() {
+        if install::git(None, &["--version"]).is_err() {
+            return;
+        }
+        let mut h = Harness::new();
+        let repo = tempfile::tempdir().unwrap();
+        plugin(&repo.path().join("plugins/a"), "alpha");
+        let g = |args: &[&str]| install::git(Some(repo.path()), args).unwrap();
+        g(&["init", "--quiet"]);
+        g(&["-c", "user.email=t@t", "-c", "user.name=t", "add", "."]);
+        g(&[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "--quiet",
+            "-m",
+            "one",
+        ]);
+        let out = h
+            .run(&[
+                "marketplace",
+                "add",
+                "local-git",
+                "--git",
+                &repo.path().to_string_lossy(),
+            ])
+            .unwrap();
+        assert!(out.contains("offering: alpha"), "{out}");
+        assert_eq!(
+            h.settings()["plugins"]["marketplaces"]["local-git"]["source"],
+            "git"
+        );
+        assert!(h.coda.join("marketplaces/local-git/plugins/a").is_dir());
+
+        let err = h
+            .run(&["marketplace", "add", "d", "--path", "o/r"])
+            .unwrap_err();
+        assert!(err.contains("not a directory"), "{err}");
     }
 
     #[test]

@@ -51,11 +51,52 @@ pub fn migrate(settings: &Value, plugin_state: Option<&Value>) -> Migration {
         );
         return out;
     }
-    migrate_marketplaces(root, &mut out.notes, &mut out.unmigrated);
+    if malformed(root, "marketplaces") {
+        if root.get("marketplaces").is_some_and(Value::is_object) {
+            out.unmigrated.push(
+                "settings `plugins.marketplaces` is not an object; legacy marketplaces were left in place"
+                    .into(),
+            );
+        }
+    } else {
+        migrate_marketplaces(root, &mut out.notes, &mut out.unmigrated);
+    }
     if let Some(state) = plugin_state {
-        out.plugin_state = migrate_plugin_state(root, state, &mut out.notes);
+        if malformed(root, "enabled") {
+            if has_legacy_lists(state) {
+                out.unmigrated.push(
+                    "settings `plugins.enabled` is not an object; plugin-state.json lists were left in place"
+                        .into(),
+                );
+            }
+        } else {
+            out.plugin_state = migrate_plugin_state(root, state, &mut out.notes);
+        }
     }
     out
+}
+
+/// `plugins.<key>` exists but is not an object: never replace it.
+fn malformed(root: &Map<String, Value>, key: &str) -> bool {
+    root.get("plugins")
+        .and_then(|p| p.get(key))
+        .is_some_and(|v| !v.is_object())
+}
+
+fn has_legacy_lists(state: &Value) -> bool {
+    state
+        .as_object()
+        .is_some_and(|d| d.contains_key("disabledPlugins") || d.contains_key("explicitlyEnabled"))
+}
+
+/// A legacy directory as it is stored: a relative path is resolved against
+/// the working directory now, since settings are read from anywhere later.
+fn stored_directory(path: String) -> String {
+    let p = std::path::Path::new(&path);
+    if !path.starts_with('~') && p.is_relative() && p.is_dir() {
+        return super::canonical(p).to_string_lossy().into_owned();
+    }
+    path
 }
 
 fn sub_object<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
@@ -94,22 +135,24 @@ fn migrate_marketplaces(
             ));
             continue;
         }
-        let entry = if !super::manifest::is_valid_name(id) {
-            None
-        } else {
-            match classify_legacy_source(src) {
-                Some(LegacySource::Directory(path)) => {
-                    Some(json!({"source": "directory", "path": path}))
-                }
-                Some(LegacySource::Git { url, git_ref }) => {
-                    let mut e = json!({"source": "git", "url": url});
-                    if let Some(r) = git_ref {
-                        e["ref"] = Value::String(r);
-                    }
-                    Some(e)
-                }
-                None => None,
+        if !super::manifest::is_valid_name(id) {
+            unmigrated.push(format!(
+                "legacy marketplace '{id}' ({src}) has an invalid id; left in place"
+            ));
+            continue;
+        }
+        let entry = match classify_legacy_source(src) {
+            Some(LegacySource::Directory(path)) => {
+                Some(json!({"source": "directory", "path": stored_directory(path)}))
             }
+            Some(LegacySource::Git { url, git_ref }) => {
+                let mut e = json!({"source": "git", "url": url});
+                if let Some(r) = git_ref {
+                    e["ref"] = Value::String(r);
+                }
+                Some(e)
+            }
+            None => None,
         };
         match entry {
             Some(entry) => {
@@ -249,6 +292,60 @@ mod tests {
         assert!(m.settings["plugins"]["marketplaces"]["team"].is_object());
         assert_eq!(m.unmigrated.len(), 1);
         assert!(m.unmigrated[0].contains("catalog"));
+    }
+
+    #[test]
+    fn malformed_targets_are_never_replaced() {
+        let settings = json!({
+            "marketplaces": {"team": "https://example.com/t.git"},
+            "plugins": {"marketplaces": "oops", "enabled": ["x"]}
+        });
+        let m = migrate(&settings, Some(&json!({"disabledPlugins": ["a"]})));
+        assert_eq!(m.settings, settings, "nothing is replaced");
+        assert!(m.plugin_state.is_none(), "plugin-state.json is left as is");
+        assert!(m.notes.is_empty(), "{:?}", m.notes);
+        assert_eq!(m.unmigrated.len(), 2, "{:?}", m.unmigrated);
+        assert!(m
+            .unmigrated
+            .iter()
+            .any(|u| u.contains("plugins.marketplaces")));
+        assert!(m.unmigrated.iter().any(|u| u.contains("plugins.enabled")));
+
+        let m = migrate(
+            &json!({"plugins": 3, "marketplaces": {"team": "https://e/t.git"}}),
+            Some(&json!({"disabledPlugins": ["a"]})),
+        );
+        assert_eq!(m.settings["plugins"], 3);
+        assert!(m.plugin_state.is_none() && !m.changed());
+        assert_eq!(m.unmigrated.len(), 1);
+    }
+
+    #[test]
+    fn invalid_legacy_ids_are_reported_as_such() {
+        let m = migrate(
+            &json!({"marketplaces": {"bad id": "https://example.com/t.git"}}),
+            None,
+        );
+        assert_eq!(m.unmigrated.len(), 1);
+        assert!(m.unmigrated[0].contains("invalid id"), "{:?}", m.unmigrated);
+        assert!(!m.unmigrated[0].contains("unsupported source"));
+    }
+
+    /// Settings are read from any working directory, so a relative legacy
+    /// path is stored as the absolute directory it named when migrating.
+    #[test]
+    fn relative_legacy_directories_are_stored_absolute() {
+        assert!(std::path::Path::new("src").is_dir());
+        let m = migrate(&json!({"marketplaces": {"local": "src"}}), None);
+        let path = m.settings["plugins"]["marketplaces"]["local"]["path"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            std::path::PathBuf::from(&path),
+            crate::plugins::canonical(std::path::Path::new("src"))
+        );
+        assert!(std::path::Path::new(&path).is_absolute());
     }
 
     #[test]

@@ -171,14 +171,29 @@ impl PluginTrustStore {
         }
     }
 
-    /// Writes the store, preserving every key it does not own.
+    /// Writes the store, preserving every key it does not own. Approvals are
+    /// only ever added, so the ones on disk (perhaps saved by another
+    /// process since this store was loaded) are merged in, not overwritten.
     pub fn save(&self) -> std::io::Result<()> {
         let mut doc = read_doc(&self.path);
         if !doc.is_object() {
             doc = Value::Object(Map::new());
         }
-        let approvals: Map<String, Value> = self
-            .approvals
+        let mut merged = self.approvals.clone();
+        if let Some(on_disk) = doc.get("pluginApprovals").and_then(Value::as_object) {
+            for (key, kinds) in on_disk {
+                let entry = merged.entry(key.clone()).or_default();
+                entry.extend(
+                    kinds
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned),
+                );
+            }
+        }
+        let approvals: Map<String, Value> = merged
             .iter()
             .map(|(k, kinds)| {
                 (
@@ -284,6 +299,24 @@ mod tests {
             approval_key(&u, &server("x")),
             approval_key(&v, &server("x"))
         );
+    }
+
+    #[test]
+    fn concurrent_approvals_are_merged_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = plugin("{}", PluginSource::User, vec![server("a"), server("b")]);
+        let mut first = PluginTrustStore::load(dir.path());
+        let mut second = PluginTrustStore::load(dir.path());
+        first.approve(&p, &p.exec[0].clone());
+        first.save().unwrap();
+        second.approve(&p, &p.exec[1].clone());
+        second.save().unwrap();
+        let reloaded = PluginTrustStore::load(dir.path());
+        assert!(
+            reloaded.is_approved(&p, &p.exec[0]),
+            "the first approval survives"
+        );
+        assert!(reloaded.is_approved(&p, &p.exec[1]));
     }
 
     #[test]

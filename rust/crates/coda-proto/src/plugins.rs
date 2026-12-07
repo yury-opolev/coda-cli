@@ -237,6 +237,18 @@ pub struct PluginInventoryResult {
     pub migrations_pending: Vec<String>,
 }
 
+/// How a marketplace source is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum MarketplaceSourceKind {
+    /// An existing local directory, read in place (never cloned).
+    Directory,
+    /// A git repository (URL, GitHub `owner/repo` or local repository path),
+    /// cloned under the host's marketplaces directory.
+    Git,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -247,6 +259,9 @@ pub struct MarketplaceAddParams {
     pub id: Option<String>,
     #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
     pub git_ref: Option<String>,
+    /// How to read `source`; detected from its shape when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<MarketplaceSourceKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -302,6 +317,14 @@ mod tests {
         let params: MarketplaceAddParams =
             serde_json::from_value(json!({"source": "o/r", "ref": "v1"})).unwrap();
         assert_eq!(params.git_ref.as_deref(), Some("v1"));
+        assert_eq!(params.kind, None);
+        let params: MarketplaceAddParams =
+            serde_json::from_value(json!({"source": "D:/m", "kind": "directory"})).unwrap();
+        assert_eq!(params.kind, Some(MarketplaceSourceKind::Directory));
+        assert_eq!(
+            serde_json::to_value(MarketplaceSourceKind::Git).unwrap(),
+            json!("git")
+        );
         let origin = PluginOrigin {
             kind: "git".into(),
             git_ref: Some("main".into()),

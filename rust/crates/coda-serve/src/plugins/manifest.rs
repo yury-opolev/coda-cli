@@ -165,6 +165,22 @@ pub fn is_valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+/// A valid name that is also safe as a directory name Coda creates: no
+/// trailing `.`, not only dots, and not a Windows reserved device name
+/// (`CON`, `NUL`, `COM1`, … with or without an extension).
+pub fn is_safe_dir_name(name: &str) -> bool {
+    if !is_valid_name(name) || name.ends_with('.') || name.chars().all(|c| c == '.') {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|p| {
+            stem.strip_prefix(p)
+                .is_some_and(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9'))
+        });
+    !reserved
+}
+
 fn string_field(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str)
         .map(str::to_owned)
@@ -225,6 +241,40 @@ mod tests {
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn safe_dir_names_exclude_windows_pitfalls() {
+        for ok in [
+            "team",
+            "a.b",
+            "my-plugin_2",
+            ".hidden",
+            "console",
+            "com10",
+            "lpt0",
+        ] {
+            assert!(is_safe_dir_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "...",
+            "name.",
+            "CON",
+            "con",
+            "Nul.txt",
+            "aux.tar.gz",
+            "com1",
+            "LPT9",
+            "prn",
+            "a/b",
+            "COM1.x",
+        ] {
+            assert!(!is_safe_dir_name(bad), "{bad}");
+        }
+        assert!(is_valid_name("name."), "is_valid_name is unchanged");
     }
 
     #[test]
