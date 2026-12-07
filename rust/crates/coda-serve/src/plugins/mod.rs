@@ -19,6 +19,7 @@
 //! plugin's `errors` and discovery carries on; a malformed plugin is still
 //! listed, it just contributes nothing.
 
+pub mod catalog;
 pub mod cli;
 pub mod components;
 pub mod install;

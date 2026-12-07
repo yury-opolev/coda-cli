@@ -257,6 +257,43 @@ pub fn clone(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<(), String
     git(None, &args).map(|_| ())
 }
 
+/// `true` for a full 40-hex-digit commit hash.
+pub fn is_full_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Checks a repository out into `dest`: the pinned commit `sha` when given
+/// (it wins over `git_ref`), else `git_ref` (or the default branch),
+/// shallowly where the server allows it.
+pub fn clone_at(
+    url: &str,
+    git_ref: Option<&str>,
+    sha: Option<&str>,
+    dest: &Path,
+) -> Result<(), String> {
+    let Some(sha) = sha else {
+        return clone(url, git_ref, dest);
+    };
+    check_arg("URL", url)?;
+    if !is_full_sha(sha) {
+        return Err(format!("invalid commit '{sha}': expected 40 hex digits"));
+    }
+    let dest_s = dest.to_string_lossy().into_owned();
+    git(None, &["init", "--quiet", dest_s.as_str()])?;
+    git(Some(dest), &["remote", "add", "origin", url])?;
+    if git(
+        Some(dest),
+        &["fetch", "--depth", "1", "--quiet", "origin", sha],
+    )
+    .is_err()
+    {
+        // Servers that refuse fetching an unadvertised commit: fetch it all.
+        git(Some(dest), &["fetch", "--quiet", "origin"])?;
+    }
+    git(Some(dest), &["checkout", "--quiet", "--detach", sha])?;
+    Ok(())
+}
+
 /// Moves a checkout to the commit `git_ref` (or the remote's default branch)
 /// currently points at. Returns the new commit.
 pub fn fetch_and_reset(dir: &Path, git_ref: Option<&str>) -> Result<String, String> {
@@ -340,14 +377,28 @@ pub fn write_receipt(
     git_ref: Option<&str>,
     commit: &str,
 ) -> Result<(), String> {
-    let receipt = json!({
-        "source": "git",
-        "url": url,
-        "ref": git_ref,
-        "commit": commit,
-        "installedAt": chrono::Utc::now().to_rfc3339(),
-        "contentHash": content_hash(root),
-    });
+    write_receipt_fields(
+        root,
+        json!({
+            "url": url,
+            "ref": git_ref,
+            "commit": commit,
+        }),
+    )
+}
+
+/// Writes a git receipt with `fields` (an object: `url`, `ref`, `sha`,
+/// `subdir`, `marketplace`, `entry`, `commit`, `catalogEntry`, …) plus
+/// `source`, `installedAt` and `contentHash`.
+pub fn write_receipt_fields(root: &Path, fields: Value) -> Result<(), String> {
+    let mut receipt = json!({"source": "git"});
+    if let Value::Object(map) = fields {
+        for (k, v) in map {
+            receipt[k] = v;
+        }
+    }
+    receipt["installedAt"] = Value::String(chrono::Utc::now().to_rfc3339());
+    receipt["contentHash"] = Value::String(content_hash(root));
     std::fs::write(
         root.join(RECEIPT_FILE),
         serde_json::to_string_pretty(&receipt).unwrap_or_default(),
@@ -503,6 +554,80 @@ mod tests {
             .unwrap_err()
             .contains("not a git checkout of its own"));
         assert!(is_own_checkout(repo.path()));
+    }
+
+    #[test]
+    fn full_shas_are_forty_hex_digits() {
+        assert!(is_full_sha("99f40fddc9a3945daac1137a3298822f86c09861"));
+        assert!(is_full_sha("99F40FDDC9A3945DAAC1137A3298822F86C09861"));
+        assert!(!is_full_sha("99f40fd"));
+        assert!(!is_full_sha("zzf40fddc9a3945daac1137a3298822f86c09861"));
+        assert!(!is_full_sha("main"));
+    }
+
+    fn commit_file(repo: &Path, file: &str, text: &str) -> String {
+        std::fs::write(repo.join(file), text).unwrap();
+        let g = |args: &[&str]| git(Some(repo), args).unwrap();
+        g(&["-c", "user.email=t@t", "-c", "user.name=t", "add", "-A"]);
+        g(&[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "--quiet",
+            "-m",
+            text,
+        ]);
+        head_commit(repo).unwrap()
+    }
+
+    /// A pinned commit is checked out even after the branch moved on.
+    #[test]
+    fn clone_at_checks_out_a_pinned_commit() {
+        if git(None, &["--version"]).is_err() {
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        git(Some(repo.path()), &["init", "--quiet"]).unwrap();
+        let first = commit_file(repo.path(), "a.txt", "one");
+        let second = commit_file(repo.path(), "a.txt", "two");
+        let url = format!(
+            "file://{}",
+            repo.path().to_string_lossy().replace('\\', "/")
+        );
+
+        let out = tempfile::tempdir().unwrap();
+        let pinned = out.path().join("pinned");
+        clone_at(&url, Some("ignored-branch"), Some(&first), &pinned).unwrap();
+        assert_eq!(head_commit(&pinned).unwrap(), first);
+        assert_eq!(
+            std::fs::read_to_string(pinned.join("a.txt")).unwrap(),
+            "one"
+        );
+
+        let tip = out.path().join("tip");
+        clone_at(&url, None, None, &tip).unwrap();
+        assert_eq!(head_commit(&tip).unwrap(), second);
+
+        assert!(clone_at(&url, None, Some("not-a-sha"), &out.path().join("x")).is_err());
+    }
+
+    #[test]
+    fn a_receipt_records_the_given_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "x").unwrap();
+        write_receipt_fields(
+            dir.path(),
+            json!({"url": "u", "subdir": "s", "marketplace": "m", "entry": "e", "commit": "c"}),
+        )
+        .unwrap();
+        let r = read_receipt(dir.path()).unwrap();
+        assert_eq!(r["source"], "git");
+        assert_eq!(r["subdir"], "s");
+        assert_eq!(r["marketplace"], "m");
+        assert_eq!(r["contentHash"], content_hash(dir.path()));
+        assert!(r["installedAt"].is_string());
     }
 
     #[test]
