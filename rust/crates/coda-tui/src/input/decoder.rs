@@ -246,6 +246,11 @@ pub struct Decoder {
     inner_high: Option<u16>,
     key_high: Option<u16>,
     buttons: MouseButtonsPressed,
+    /// Latched by the first SGR mouse report. A console could deliver one
+    /// click both as MOUSE_EVENT records and as VT reports, so once the VT
+    /// transport is known to work native mouse records are ignored; consoles
+    /// that only send native records (legacy conhost) never latch it.
+    vt_mouse: bool,
     txn: u64,
     last_input: Option<Instant>,
 }
@@ -524,6 +529,7 @@ impl Decoder {
                 if let Some(rest) = params.strip_prefix('<') {
                     if matches!(final_byte, 'M' | 'm') {
                         if let Some(event) = sgr_mouse(rest, final_byte == 'M') {
+                            self.vt_mouse = true;
                             self.push(InputAction::Mouse(event));
                         }
                     }
@@ -593,6 +599,9 @@ impl Decoder {
 
     /// A port of crossterm's Windows `parse_mouse_event_record`.
     fn native_mouse(&mut self, record: MouseRecord) {
+        if self.vt_mouse {
+            return;
+        }
         let left = record.buttons & FROM_LEFT_1ST_BUTTON_PRESSED != 0;
         let right = record.buttons & RIGHTMOST_BUTTON_PRESSED != 0;
         let middle = record.buttons & FROM_LEFT_2ND_BUTTON_PRESSED != 0;
@@ -1013,6 +1022,34 @@ mod tests {
                 InputAction::Resize(80, 24),
                 InputAction::FocusGained,
                 InputAction::FocusLost,
+            ]
+        );
+    }
+
+    /// Once an SGR report has been seen, native records are dropped. The
+    /// reverse order on the very first click (native press, then SGR) can
+    /// still yield one extra press; the app-level gesture absorbs it, since a
+    /// release only opens a link a press armed and a repeat press re-arms it.
+    #[test]
+    fn a_click_delivered_both_natively_and_as_sgr_is_decoded_once() {
+        let native = |buttons| {
+            Record::Mouse(MouseRecord {
+                column: 4,
+                row: 2,
+                buttons,
+                flags: 0,
+                state: 0,
+            })
+        };
+        let mut records = raw("\x1b[<0;5;3M");
+        records.push(native(1));
+        records.extend(raw("\x1b[<0;5;3m"));
+        records.push(native(0));
+        assert_eq!(
+            decode(records),
+            vec![
+                mouse(MouseEventKind::Down(MouseButton::Left), 4, 2),
+                mouse(MouseEventKind::Up(MouseButton::Left), 4, 2),
             ]
         );
     }
