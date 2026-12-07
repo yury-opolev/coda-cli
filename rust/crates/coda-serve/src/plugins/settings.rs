@@ -57,6 +57,18 @@ pub struct MarketplaceRef {
     pub legacy: bool,
 }
 
+impl MarketplaceRef {
+    /// What this marketplace's catalog may point at: a directory, or a
+    /// clone of a local repository, is local; anything cloned from a
+    /// remote is not.
+    pub fn locality(&self) -> super::catalog::Locality {
+        match &self.kind {
+            MarketplaceKind::Directory => super::catalog::Locality::Local,
+            MarketplaceKind::Git { url } => super::catalog::Locality::of_git_url(url),
+        }
+    }
+}
+
 /// What a legacy top-level `marketplaces.<id>` string names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LegacySource {

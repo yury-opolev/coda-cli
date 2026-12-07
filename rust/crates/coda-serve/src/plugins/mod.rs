@@ -246,6 +246,8 @@ pub(crate) struct ManifestFallback {
     /// Component fields the catalog entry declares, reported as ignored when
     /// the plugin has its own plugin.json.
     pub entry_components: Vec<String>,
+    /// The entry says `"strict": false`.
+    pub non_strict: bool,
 }
 
 impl ManifestFallback {
@@ -253,6 +255,7 @@ impl ManifestFallback {
         Self {
             value: entry.manifest_value(),
             entry_components: entry.component_fields(),
+            non_strict: entry.is_non_strict(),
         }
     }
 }
@@ -280,6 +283,7 @@ fn user_plugin_dirs(dir: &Path) -> Vec<(PathBuf, Option<ManifestFallback>)> {
             let fallback = receipt_manifest(&p).map(|value| ManifestFallback {
                 value,
                 entry_components: Vec::new(),
+                non_strict: false,
             });
             (manifest::manifest_path(&p).is_some() || fallback.is_some()).then_some((p, fallback))
         })
@@ -312,8 +316,8 @@ fn marketplace_plugins(
             ),
         });
     }
-    let catalog =
-        catalog::read(&market.path).map_err(|e| format!("marketplace '{}': {e}", market.id))?;
+    let catalog = catalog::read(&market.path, market.locality())
+        .map_err(|e| format!("marketplace '{}': {e}", market.id))?;
     let Some(catalog) = catalog else {
         let mut roots = plugin_children(&market.path.join("plugins"));
         if roots.is_empty() && manifest::manifest_path(&market.path).is_some() {
@@ -359,6 +363,11 @@ pub const ENTRY_MANIFEST_NOTE: &str = "manifest taken from the marketplace entry
 pub const ENTRY_COMPONENTS_IGNORED: &str =
     "catalog entry component fields are ignored when plugin.json exists";
 
+/// Reported when such an entry also says `"strict": false`, under which
+/// Claude Code would treat the overlap as a conflict.
+pub const NON_STRICT_NOT_ENFORCED: &str =
+    "strict:false catalog entry conflicts are not enforced by Coda; plugin.json is used";
+
 fn load_descriptor(
     root: &Path,
     source: PluginSource,
@@ -394,6 +403,9 @@ fn load_descriptor(
                     "{ENTRY_COMPONENTS_IGNORED}: {}",
                     fb.entry_components.join(", ")
                 ));
+                if fb.non_strict {
+                    descriptor.unsupported.push(NON_STRICT_NOT_ENFORCED.into());
+                }
             }
             Some(result)
         }
@@ -731,6 +743,24 @@ mod tests {
             a.unsupported
         );
         assert!(a.notes.is_empty(), "{:?}", a.notes);
+        assert!(
+            !a.unsupported.iter().any(|u| u.contains("strict:false")),
+            "{:?}",
+            a.unsupported
+        );
+
+        write(
+            &m.path().join(".claude-plugin/marketplace.json"),
+            r#"{"name":"m","plugins":[{"name":"a","source":"./plugins/a","strict":false,"commands":["./x"]}]}"#,
+        );
+        let set = discover_plugins(ws.path(), home.path(), &s);
+        let a = set.find("a").unwrap();
+        assert!(
+            a.unsupported.iter().any(|u| u
+                == "strict:false catalog entry conflicts are not enforced by Coda; plugin.json is used"),
+            "{:?}",
+            a.unsupported
+        );
     }
 
     /// A git install of an entry without plugin.json keeps the entry in its

@@ -165,23 +165,25 @@ fn read_object(path: &Path, key: &str, errors: &mut Vec<String>) -> Option<Map<S
     }
 }
 
-/// The GitHub Copilot CLI hooks file: a top-level `version`, or handlers
-/// (`powershell`/`bash`/`command`) directly in the event arrays instead of
-/// Claude's nested `hooks` arrays.
+/// The GitHub Copilot CLI hooks file: a numeric top-level `version` *and*
+/// at least one event entry that is itself a handler (`powershell`/`bash`,
+/// or `type: "command"`) rather than a Claude matcher group with a nested
+/// `hooks` array. A Claude hooks file with a `version` metadata key is
+/// still a Claude hooks file.
 fn is_copilot_hooks(doc: &Map<String, Value>) -> bool {
-    if doc.contains_key("version") {
-        return true;
+    if !doc.get("version").is_some_and(Value::is_number) {
+        return false;
     }
     unwrap_key(doc, "hooks")
         .values()
         .filter_map(Value::as_array)
         .flatten()
         .filter_map(Value::as_object)
-        .any(|group| {
-            !group.contains_key("hooks")
-                && ["powershell", "bash", "command"]
-                    .iter()
-                    .any(|k| group.contains_key(*k))
+        .any(|entry| {
+            let nested = entry.get("hooks").is_some_and(Value::is_array);
+            entry.contains_key("powershell")
+                || entry.contains_key("bash")
+                || (!nested && entry.get("type").and_then(Value::as_str) == Some("command"))
         })
 }
 
@@ -435,15 +437,34 @@ mod tests {
         );
         assert!(COPILOT_HOOKS_UNSUPPORTED.contains("hooks.json version 1"));
 
-        // Declared inline without `version`, but with Copilot handlers.
-        let inline =
-            r#"{"name":"p","hooks":{"hooks":{"sessionStart":[{"type":"command","bash":"x"}]}}}"#;
+        // Declared inline, with Copilot handlers and a numeric `version`.
+        let inline = r#"{"name":"p","hooks":{"version":1,"hooks":{"sessionStart":[{"type":"command","bash":"x"}]}}}"#;
         write(&root.join(".claude-plugin/plugin.json"), inline);
         let (m, _) = manifest::load(root).unwrap().unwrap();
         let mut unsupported = Vec::new();
         let exec = exec_components(root, &m, &mut Vec::new(), &mut unsupported);
         assert!(exec.is_empty());
         assert_eq!(unsupported.len(), 1);
+    }
+
+    /// `version` alone does not make a hooks file Copilot's: Claude hooks
+    /// that carry it as metadata still load.
+    #[test]
+    fn claude_hooks_with_a_version_key_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for doc in [
+            r#"{"version":1,"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"x"}]}]}}"#,
+            r#"{"version":"1.0","hooks":{"SessionStart":[{"type":"command","bash":"x"}]}}"#,
+        ] {
+            write(&root.join("hooks/hooks.json"), doc);
+            write(&root.join(".claude-plugin/plugin.json"), r#"{"name":"p"}"#);
+            let (m, _) = manifest::load(root).unwrap().unwrap();
+            let mut unsupported = Vec::new();
+            let exec = exec_components(root, &m, &mut Vec::new(), &mut unsupported);
+            assert!(unsupported.is_empty(), "{doc}: {unsupported:?}");
+            assert!(exec.iter().any(|c| c.kind == KIND_HOOK), "{doc}: {exec:?}");
+        }
     }
 
     fn one_plugin(manifest: &str) -> (tempfile::TempDir, tempfile::TempDir, PluginSet) {

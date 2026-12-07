@@ -70,13 +70,29 @@ fn git_timeout() -> Duration {
 ///
 /// Git never prompts: stdin is closed, terminal and credential-manager
 /// prompts are off, ssh runs in batch mode (unless the user configured
-/// their own ssh command) and the `ext::` transport is refused. A command
-/// that runs longer than [`GIT_TIMEOUT_ENV`] seconds (default 300) is killed.
+/// their own ssh command). Only the `https`, `http`, `ssh`, `git` and `file`
+/// transports are allowed (`protocol.allow=never` plus an allow-list, and
+/// `GIT_PROTOCOL_FROM_USER=0`), so `ext::`, `fd::` and other transport
+/// helpers are refused. Local paths reach git only from local catalogs (see
+/// [`super::catalog`]). A command that runs longer than [`GIT_TIMEOUT_ENV`]
+/// seconds (default 300) is killed.
 pub fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.args([
         "-c",
         "credential.interactive=never",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "protocol.http.allow=always",
+        "-c",
+        "protocol.ssh.allow=always",
+        "-c",
+        "protocol.git.allow=always",
+        "-c",
+        "protocol.file.allow=always",
         "-c",
         "protocol.ext.allow=never",
     ]);
@@ -85,7 +101,8 @@ pub fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
     }
     cmd.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never");
+        .env("GCM_INTERACTIVE", "never")
+        .env("GIT_PROTOCOL_FROM_USER", "0");
     if wants_batch_ssh(|k| std::env::var_os(k).is_some(), configured_ssh_command) {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
     }
@@ -224,12 +241,40 @@ fn collect_until(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Vec<u8> {
     }
 }
 
-/// Refuses refs and URLs git would read as options (`--upload-pack=…`).
+/// Refuses URLs git would read as options (`--upload-pack=…`).
 fn check_arg(kind: &str, value: &str) -> Result<(), String> {
     if value.is_empty() || value.starts_with('-') {
         return Err(format!("invalid git {kind}: '{value}'"));
     }
     Ok(())
+}
+
+/// Checks a branch, tag or commit name: non-empty, no leading `-`, no
+/// whitespace or control characters, none of `: ^ ~ ? * [ \`, no `..`, no
+/// `@{`, and not ending in `.lock` or `/`. Applied to marketplace refs,
+/// catalog refs, receipt refs and `url#ref` sources.
+pub fn check_ref(r: &str) -> Result<(), String> {
+    let why = if r.is_empty() {
+        Some("it is empty")
+    } else if r.starts_with('-') {
+        Some("it starts with '-'")
+    } else if r.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        Some("it contains whitespace or control characters")
+    } else if r.contains([':', '^', '~', '?', '*', '[', '\\']) {
+        Some("it contains one of : ^ ~ ? * [ \\")
+    } else if r.contains("..") {
+        Some("it contains '..'")
+    } else if r.contains("@{") {
+        Some("it contains '@{'")
+    } else if r.ends_with(".lock") || r.ends_with('/') {
+        Some("it ends with '.lock' or '/'")
+    } else {
+        None
+    };
+    match why {
+        Some(why) => Err(format!("invalid git ref '{}': {why}", r.escape_debug())),
+        None => Ok(()),
+    }
 }
 
 /// `true` when `dir` is the top level of its own git checkout. Never act on
@@ -246,14 +291,14 @@ pub fn is_own_checkout(dir: &Path) -> bool {
 pub fn clone(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<(), String> {
     check_arg("URL", url)?;
     if let Some(r) = git_ref {
-        check_arg("ref", r)?;
+        check_ref(r)?;
     }
     let dest_s = dest.to_string_lossy().into_owned();
     let mut args = vec!["clone", "--depth", "1", "--quiet"];
     if let Some(r) = git_ref {
         args.extend(["--branch", r]);
     }
-    args.extend([url, dest_s.as_str()]);
+    args.extend(["--", url, dest_s.as_str()]);
     git(None, &args).map(|_| ())
 }
 
@@ -279,8 +324,8 @@ pub fn clone_at(
         return Err(format!("invalid commit '{sha}': expected 40 hex digits"));
     }
     let dest_s = dest.to_string_lossy().into_owned();
-    git(None, &["init", "--quiet", dest_s.as_str()])?;
-    git(Some(dest), &["remote", "add", "origin", url])?;
+    git(None, &["init", "--quiet", "--", dest_s.as_str()])?;
+    git(Some(dest), &["remote", "add", "origin", "--", url])?;
     if git(
         Some(dest),
         &["fetch", "--depth", "1", "--quiet", "origin", sha],
@@ -307,7 +352,7 @@ pub fn clone_ref(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<(), St
 /// currently points at. Returns the new commit.
 pub fn fetch_and_reset(dir: &Path, git_ref: Option<&str>) -> Result<String, String> {
     if let Some(r) = git_ref {
-        check_arg("ref", r)?;
+        check_ref(r)?;
     }
     if !is_own_checkout(dir) {
         return Err(format!(
@@ -332,6 +377,40 @@ pub fn fetch_and_reset(dir: &Path, git_ref: Option<&str>) -> Result<String, Stri
 
 pub fn head_commit(dir: &Path) -> Result<String, String> {
     git(Some(dir), &["rev-parse", "HEAD"])
+}
+
+/// The commit `git_ref` (or the default branch) names on the remote `url`
+/// right now: `Ok(None)` when the remote has no such ref. A full commit hash
+/// is returned as is, without asking the remote.
+pub fn remote_commit(url: &str, git_ref: Option<&str>) -> Result<Option<String>, String> {
+    check_arg("URL", url)?;
+    if let Some(r) = git_ref {
+        if is_full_sha(r) {
+            return Ok(Some(r.to_ascii_lowercase()));
+        }
+        check_ref(r)?;
+    }
+    let want = git_ref.unwrap_or("HEAD");
+    let peeled = format!("{want}^{{}}");
+    let out = git(None, &["ls-remote", "--", url, want, &peeled])?;
+    Ok(pick_ls_remote(&out, want))
+}
+
+/// The commit for `want` among `ls-remote` lines: a branch, then a peeled
+/// (annotated) tag, then a tag, then an exact name, then the first line.
+fn pick_ls_remote(out: &str, want: &str) -> Option<String> {
+    let lines: Vec<(&str, &str)> = out
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(sha, _)| is_full_sha(sha))
+        .collect();
+    let named = |name: String| lines.iter().find(|(_, n)| *n == name).map(|(s, _)| *s);
+    named(format!("refs/heads/{want}"))
+        .or_else(|| named(format!("refs/tags/{want}^{{}}")))
+        .or_else(|| named(format!("refs/tags/{want}")))
+        .or_else(|| named(want.to_owned()))
+        .or_else(|| lines.first().map(|(s, _)| *s))
+        .map(str::to_ascii_lowercase)
 }
 
 /// SHA-256 over every file's relative path and bytes (sorted; `.git` and the
@@ -563,6 +642,99 @@ mod tests {
             .unwrap_err()
             .contains("not a git checkout of its own"));
         assert!(is_own_checkout(repo.path()));
+    }
+
+    #[test]
+    fn refs_follow_git_ref_rules() {
+        for ok in ["main", "v1.5.5", "feature/x", "release-2.0", "a@b", "HEAD"] {
+            assert!(check_ref(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "", "-x", "--upload-pack=x", "a b", "a\tb", "a\u{7}", "a:b", "a^", "a~1", "a?",
+            "a*", "a[b", "a\\b", "a..b", "a@{1}", "x.lock", "x/",
+        ] {
+            let err = check_ref(bad).unwrap_err();
+            assert!(err.contains("invalid git ref"), "{bad}: {err}");
+        }
+        assert!(clone("https://x/r.git", Some("a..b"), Path::new("unused")).is_err());
+        assert!(fetch_and_reset(Path::new("unused"), Some("x@{1}")).is_err());
+        assert!(remote_commit("https://x/r.git", Some("a b")).is_err());
+    }
+
+    /// `fd::`, `foo::` and other transport helpers never run.
+    #[test]
+    fn transport_helpers_are_refused_by_git() {
+        if git(None, &["--version"]).is_err() {
+            eprintln!("skipping: git not available");
+            return;
+        }
+        let out = tempfile::tempdir().unwrap();
+        for url in ["fd::17", "foo::bar"] {
+            let err = clone(url, None, &out.path().join("c")).unwrap_err();
+            assert!(err.contains("not allowed"), "{url}: {err}");
+            let err = clone_at(
+                url,
+                None,
+                Some("99f40fddc9a3945daac1137a3298822f86c09861"),
+                &out.path().join(format!("p{}", url.len())),
+            )
+            .unwrap_err();
+            assert!(err.contains("not allowed"), "{url}: {err}");
+        }
+    }
+
+    #[test]
+    fn ls_remote_output_prefers_branches_then_peeled_tags() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let c = "c".repeat(40);
+        let out = format!(
+            "{a}\tHEAD\n{b}\trefs/heads/main\n{c}\trefs/tags/v1\n{a}\trefs/tags/v1^{{}}\n"
+        );
+        assert_eq!(pick_ls_remote(&out, "main"), Some(b.clone()));
+        assert_eq!(pick_ls_remote(&out, "v1"), Some(a.clone()));
+        assert_eq!(pick_ls_remote(&out, "HEAD"), Some(a.clone()));
+        assert_eq!(pick_ls_remote("", "main"), None);
+        assert_eq!(
+            remote_commit("https://x/r.git", Some(&c.to_uppercase())).unwrap(),
+            Some(c)
+        );
+    }
+
+    #[test]
+    fn remote_commit_asks_the_remote() {
+        if git(None, &["--version"]).is_err() {
+            eprintln!("skipping: git not available");
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        git(Some(repo.path()), &["init", "--quiet"]).unwrap();
+        let first = commit_file(repo.path(), "a.txt", "one");
+        git(
+            Some(repo.path()),
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "-c",
+                "tag.gpgsign=false",
+                "tag",
+                "-a",
+                "v1",
+                "-m",
+                "v1",
+            ],
+        )
+        .unwrap();
+        let second = commit_file(repo.path(), "a.txt", "two");
+        let url = format!(
+            "file://{}",
+            repo.path().to_string_lossy().replace('\\', "/")
+        );
+        assert_eq!(remote_commit(&url, None).unwrap(), Some(second));
+        assert_eq!(remote_commit(&url, Some("v1")).unwrap(), Some(first));
+        assert_eq!(remote_commit(&url, Some("no-such")).unwrap(), None);
     }
 
     #[test]

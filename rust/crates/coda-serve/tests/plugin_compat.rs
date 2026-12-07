@@ -36,13 +36,23 @@ fn copy_dir(src: &Path, dst: &Path) {
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
-    let mut all = vec!["-c", "user.email=t@t", "-c", "user.name=t"];
+    let mut all = vec![
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "tag.gpgsign=false",
+    ];
     all.extend_from_slice(args);
     install::git(Some(repo), &all).unwrap()
 }
 
 /// Commits everything on `main` (initialising the repository first) and
-/// returns the new commit.
+/// returns the new commit. Signing is off: a developer's
+/// `commit.gpgsign`/`tag.gpgsign` must not make the fixtures prompt or fail.
 fn commit_all(repo: &Path, message: &str) -> String {
     if !repo.join(".git").exists() {
         git(repo, &["init", "--quiet"]);
@@ -192,6 +202,7 @@ fn installed(env: &Env, source: &str) -> PluginStatus {
 #[test]
 fn the_official_claude_catalog_offers_and_installs_every_supported_kind() {
     if !has_git() {
+        eprintln!("skipping: git not available");
         return;
     }
     let env = Env::new();
@@ -310,6 +321,7 @@ fn the_official_claude_catalog_offers_and_installs_every_supported_kind() {
 #[test]
 fn the_copilot_catalog_installs_entry_manifests_and_reports_copilot_hooks() {
     if !has_git() {
+        eprintln!("skipping: git not available");
         return;
     }
     let env = Env::new();
@@ -399,6 +411,7 @@ fn the_copilot_catalog_installs_entry_manifests_and_reports_copilot_hooks() {
 #[test]
 fn a_remote_entry_without_plugin_json_is_installed_with_its_entry() {
     if !has_git() {
+        eprintln!("skipping: git not available");
         return;
     }
     let env = Env::new();
@@ -437,11 +450,12 @@ fn a_remote_entry_without_plugin_json_is_installed_with_its_entry() {
 #[test]
 fn updates_follow_the_catalog_pin_and_re_ask_for_changed_approvals() {
     if !has_git() {
+        eprintln!("skipping: git not available");
         return;
     }
     let env = Env::new();
     let fx = claude_market(&env);
-    let id = env.add_git(&fx.market);
+    env.add_git(&fx.market);
     let r = env
         .svc
         .install("ai-plugins@claude-plugins-official")
@@ -460,8 +474,10 @@ fn updates_follow_the_catalog_pin_and_re_ask_for_changed_approvals() {
         "42crunch-api-security-testing@claude-plugins-official",
     );
 
-    // Nothing changed upstream yet: re-resolving keeps the approval.
+    // Nothing changed upstream yet: nothing is re-cloned and the approval
+    // is kept.
     let r = env.svc.update(Some("ai-plugins")).unwrap();
+    assert_eq!(r.status, "unchanged", "{r:?}");
     assert!(r.approval.unwrap().pending.is_empty());
 
     // Upstream changes the MCP server and the subdirectory plugin.
@@ -484,7 +500,8 @@ fn updates_follow_the_catalog_pin_and_re_ask_for_changed_approvals() {
     write_json(&catalog, &doc);
     commit_all(&fx.market, "bump pins");
 
-    env.svc.marketplace_update(Some(&id)).unwrap();
+    // Updating a plugin refreshes its marketplace first (no separate
+    // `marketplace_update`), so the bumped pin is followed.
     let r = env.svc.update(Some("ai-plugins")).unwrap();
     assert_eq!(r.status, "approvalRequired", "{r:?}");
     let p = r.plugin.unwrap();

@@ -5,7 +5,15 @@
 //! protocol, these fail rather than the UI silently misbehaving.
 //!
 //! They skip when no engine is installed, so the suite still runs on a machine
-//! without Coda.
+//! without Coda. To run them against the engine built from this workspace:
+//!
+//! ```text
+//! cargo build --release -p coda
+//! CODA_ENGINE=<target>\release\coda.exe cargo test -p coda-tui --test engine_contract
+//! ```
+//!
+//! where `<target>` is the cargo target directory (`CARGO_TARGET_DIR`, or
+//! `rust\target`); `coda` on `PATH` is used when `CODA_ENGINE` is unset.
 
 use std::time::Duration;
 
@@ -324,36 +332,14 @@ fn file_url(path: &std::path::Path) -> String {
     }
 }
 
-/// Writes a committed git marketplace offering one plugin (`alpha`) with a
-/// skill and an MCP server that needs approval. `None` when git is missing.
-fn fixture_marketplace(dir: &std::path::Path) -> Option<()> {
-    let write = |rel: &str, text: &str| {
+/// Writes `files` (relative path, text) into `dir` and commits them as a new
+/// git repository. `None` when git is missing.
+fn committed_repo(dir: &std::path::Path, files: &[(&str, String)]) -> Option<()> {
+    for (rel, text) in files {
         let path = dir.join(rel);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         std::fs::write(path, text).expect("write fixture");
-    };
-    write(
-        ".claude-plugin/marketplace.json",
-        &json!({
-            "name": "fixture-market",
-            "owner": { "name": "t" },
-            "plugins": [{ "name": "alpha", "source": "./plugins/alpha" }]
-        })
-        .to_string(),
-    );
-    write(
-        "plugins/alpha/.claude-plugin/plugin.json",
-        &json!({ "name": "alpha", "version": "2.3.4" }).to_string(),
-    );
-    write(
-        "plugins/alpha/skills/hello/SKILL.md",
-        "---\nname: hello\ndescription: Says hello.\n---\n\nSay hello.\n",
-    );
-    write(
-        "plugins/alpha/.mcp.json",
-        &json!({ "mcpServers": { "srv": { "command": "definitely-not-a-real-binary" } } })
-            .to_string(),
-    );
+    }
     let ok = |args: &[&str]| git(dir, args).is_some_and(|o| o.status.success());
     (ok(&["init", "--quiet"])
         && ok(&["add", "."])
@@ -370,6 +356,60 @@ fn fixture_marketplace(dir: &std::path::Path) -> Option<()> {
             "fixture",
         ]))
     .then_some(())
+}
+
+/// A committed git repository holding the plugin `beta` at its root.
+fn fixture_beta(dir: &std::path::Path) -> Option<()> {
+    committed_repo(
+        dir,
+        &[
+            (
+                ".claude-plugin/plugin.json",
+                json!({ "name": "beta", "version": "0.1.0" }).to_string(),
+            ),
+            (
+                "skills/greet/SKILL.md",
+                "---\nname: greet\ndescription: Greets.\n---\n\nGreet.\n".to_string(),
+            ),
+        ],
+    )
+}
+
+/// Writes a committed git marketplace offering `alpha` (a relative entry
+/// with a skill and an MCP server that needs approval) and `beta` (a
+/// remote-style `url` entry pointing at `beta_url`). `None` when git is
+/// missing.
+fn fixture_marketplace(dir: &std::path::Path, beta_url: &str) -> Option<()> {
+    committed_repo(
+        dir,
+        &[
+            (
+                ".claude-plugin/marketplace.json",
+                json!({
+                    "name": "fixture-market",
+                    "owner": { "name": "t" },
+                    "plugins": [
+                        { "name": "alpha", "source": "./plugins/alpha" },
+                        { "name": "beta", "source": { "source": "url", "url": beta_url } }
+                    ]
+                })
+                .to_string(),
+            ),
+            (
+                "plugins/alpha/.claude-plugin/plugin.json",
+                json!({ "name": "alpha", "version": "2.3.4" }).to_string(),
+            ),
+            (
+                "plugins/alpha/skills/hello/SKILL.md",
+                "---\nname: hello\ndescription: Says hello.\n---\n\nSay hello.\n".to_string(),
+            ),
+            (
+                "plugins/alpha/.mcp.json",
+                json!({ "mcpServers": { "srv": { "command": "definitely-not-a-real-binary" } } })
+                    .to_string(),
+            ),
+        ],
+    )
 }
 
 async fn call(
@@ -421,8 +461,11 @@ async fn installs_a_git_marketplace_plugin_headlessly_and_the_next_engine_loads_
     let home = tempfile::tempdir().expect("home");
     let workspace = tempfile::tempdir().expect("workspace");
     let market = tempfile::tempdir().expect("market");
-    if fixture_marketplace(market.path()).is_none() {
-        eprintln!("skipping: git is unavailable");
+    let beta = tempfile::tempdir().expect("beta");
+    if fixture_beta(beta.path()).is_none()
+        || fixture_marketplace(market.path(), &file_url(beta.path())).is_none()
+    {
+        eprintln!("skipping: git not available");
         return;
     }
     let isolation = Isolation {
@@ -480,6 +523,19 @@ async fn installs_a_git_marketplace_plugin_headlessly_and_the_next_engine_loads_
     .expect("plugins/approve deny");
     assert_eq!(denied["status"], "nothingPending", "{denied}");
 
+    // A remote-style `url` entry: allowed to point at a `file://` repository
+    // because the marketplace itself is local.
+    let beta_installed = call(
+        &connection,
+        method::PLUGINS_INSTALL,
+        json!({ "source": "beta@fixture-market" }),
+    )
+    .await
+    .expect("plugins/install beta");
+    assert_eq!(beta_installed["status"], "installed", "{beta_installed}");
+    assert_eq!(beta_installed["plugin"]["version"], "0.1.0", "{beta_installed}");
+    assert_eq!(beta_installed["plugin"]["origin"]["kind"], "git", "{beta_installed}");
+
     assert_eq!(
         error_kind(
             call(
@@ -523,6 +579,12 @@ async fn installs_a_git_marketplace_plugin_headlessly_and_the_next_engine_loads_
     assert_eq!(alpha["enabled"], true, "{alpha}");
     assert_eq!(alpha["version"], "2.3.4", "{alpha}");
     assert_eq!(alpha["trust"], "approved", "{alpha}");
+    let beta = listed["plugins"]
+        .as_array()
+        .and_then(|ps| ps.iter().find(|p| p["name"] == "beta"))
+        .unwrap_or_else(|| panic!("beta is not loaded: {listed}"));
+    assert_eq!(beta["enabled"], true, "{beta}");
+    assert_eq!(beta["version"], "0.1.0", "{beta}");
 
     let skills = call(&connection, method::SKILLS_LIST, json!({}))
         .await
@@ -532,6 +594,12 @@ async fn installs_a_git_marketplace_plugin_headlessly_and_the_next_engine_loads_
             .as_array()
             .is_some_and(|s| s.iter().any(|s| s["name"] == "alpha:hello")),
         "the plugin skill is not listed: {skills}"
+    );
+    assert!(
+        skills["skills"]
+            .as_array()
+            .is_some_and(|s| s.iter().any(|s| s["name"] == "beta:greet")),
+        "the remote entry's skill is not listed: {skills}"
     );
 
     let inventory = call(&connection, method::PLUGINS_INVENTORY, json!({}))

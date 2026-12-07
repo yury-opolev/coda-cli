@@ -14,6 +14,13 @@
 //!
 //! Every entry is classified on its own: one bad entry never fails the
 //! catalog. Only an unreadable or malformed catalog file is an error.
+//!
+//! Git URLs a catalog names are restricted by where the catalog itself came
+//! from (its [`Locality`]): `https://`, `http://`, `ssh://`, `git://` and
+//! scp-style `user@host:path` are always accepted; local forms (`file://`,
+//! absolute paths, relative paths) only in a local marketplace, where a
+//! relative path is resolved against the marketplace root. Transport
+//! helpers (`<transport>::<address>`) and other schemes are refused.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -27,7 +34,12 @@ pub const CATALOG_PATHS: &[&str] = &[
     ".github/plugin/marketplace.json",
 ];
 
-/// Entry keys that describe the entry itself rather than the plugin.
+/// Entry keys that describe the entry (its listing, its source, how a
+/// marketplace UI shows it) rather than the plugin, so they are neither
+/// part of an entry manifest nor reported as unsupported. `dependencies`
+/// and `engines` are deliberately absent: they are plugin requirements Coda
+/// neither resolves nor checks, so they stay in the manifest and are
+/// reported as unsupported.
 const ENTRY_ONLY_KEYS: &[&str] = &[
     "name",
     "source",
@@ -35,7 +47,112 @@ const ENTRY_ONLY_KEYS: &[&str] = &[
     "category",
     "tags",
     "displayName",
+    "featured",
+    "id",
+    "relevance",
+    "defaultEnabled",
+    "metadata",
+    "headers",
+    "headersHelper",
 ];
+
+/// Where a marketplace's files come from. A remote catalog (a clone of a
+/// remote repository) may not point at local paths on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Locality {
+    /// A directory marketplace, or a git marketplace cloned from a local
+    /// repository (`file://` or a path).
+    Local,
+    Remote,
+}
+
+impl Locality {
+    /// The locality of a git marketplace cloned from `url`.
+    pub fn of_git_url(url: &str) -> Self {
+        match url_form(url.trim()) {
+            UrlForm::LocalAbsolute | UrlForm::LocalRelative => Locality::Local,
+            UrlForm::Remote | UrlForm::Bad(_) => Locality::Remote,
+        }
+    }
+}
+
+/// How git would read a URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UrlForm {
+    /// `https://`, `http://`, `ssh://`, `git://` or `user@host:path`.
+    Remote,
+    /// `file://`, a rooted path or a Windows drive path.
+    LocalAbsolute,
+    /// Any other path (`.`, `../x`, `x`).
+    LocalRelative,
+    /// Something Coda never hands to git (a transport helper, another
+    /// scheme, `host:path` without a user).
+    Bad(String),
+}
+
+fn url_form(url: &str) -> UrlForm {
+    let lower = url.to_ascii_lowercase();
+    if ["https://", "http://", "ssh://", "git://"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+    {
+        return UrlForm::Remote;
+    }
+    if lower.starts_with("file://") {
+        return UrlForm::LocalAbsolute;
+    }
+    let b = url.as_bytes();
+    let drive = b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || b[2] == b'/' || b[2] == b'\\');
+    if drive || url.starts_with('/') || url.starts_with('\\') {
+        return UrlForm::LocalAbsolute;
+    }
+    if url.contains("::") {
+        return UrlForm::Bad(format!(
+            "git transport helpers ('<transport>::<address>') are not allowed: '{url}'"
+        ));
+    }
+    if url.contains("://") {
+        return UrlForm::Bad(format!("unsupported URL scheme: '{url}'"));
+    }
+    if let Some((before, path)) = url.split_once(':') {
+        if !before.contains(['/', '\\']) {
+            return match before.split_once('@') {
+                Some((user, host)) if !user.is_empty() && !host.is_empty() && !path.is_empty() => {
+                    UrlForm::Remote
+                }
+                _ => UrlForm::Bad(format!(
+                    "'{url}' is not a usable git URL; use user@host:path or ssh://"
+                )),
+            };
+        }
+    }
+    UrlForm::LocalRelative
+}
+
+/// The URL to clone for a catalog `url`, given the marketplace it comes
+/// from: remote forms as written; local forms only for a local marketplace,
+/// relative ones resolved against `market_root`.
+fn checked_url(url: &str, market_root: &Path, locality: Locality) -> Result<String, String> {
+    let form = url_form(url);
+    match (form, locality) {
+        (UrlForm::Remote, _) => Ok(url.to_owned()),
+        (UrlForm::Bad(reason), _) => Err(reason),
+        (_, Locality::Remote) => Err("a remote catalog may not point at local paths".into()),
+        (UrlForm::LocalAbsolute, Locality::Local) => Ok(url.to_owned()),
+        (UrlForm::LocalRelative, Locality::Local) => {
+            let joined = market_root.join(url);
+            let resolved = if joined.exists() {
+                super::canonical(&joined)
+            } else {
+                joined
+            };
+            Ok(resolved.to_string_lossy().into_owned())
+        }
+    }
+}
 
 /// Entry keys that declare components. Claude Code merges them into an
 /// existing `plugin.json`; Coda does not.
@@ -83,6 +200,13 @@ pub struct CatalogEntry {
 }
 
 impl CatalogEntry {
+    /// `true` when the entry says `"strict": false`: Claude Code then treats
+    /// the entry as the whole manifest and a plugin.json declaring the same
+    /// components as a conflict. Coda does not enforce that.
+    pub fn is_non_strict(&self) -> bool {
+        self.raw.get("strict").and_then(Value::as_bool) == Some(false)
+    }
+
     /// The manifest this entry describes: its manifest fields plus `name`,
     /// used when the plugin directory has no `plugin.json`.
     pub fn manifest_value(&self) -> Value {
@@ -178,20 +302,42 @@ pub fn catalog_path(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Reads the catalog of `dir`. `Ok(None)` when there is no catalog file;
-/// `Err` when the file is unreadable, not JSON, or has no `plugins` array.
-pub fn read(dir: &Path) -> Result<Option<Catalog>, String> {
+/// `Err` when the file is unreadable, not JSON, has no `plugins` array, or
+/// resolves (through a symlink) to a file outside `dir`. `locality` says
+/// what the catalog's git URLs may point at (see the module docs).
+pub fn read(dir: &Path, locality: Locality) -> Result<Option<Catalog>, String> {
     let Some(path) = catalog_path(dir) else {
         return Ok(None);
     };
+    check_inside(dir, &path)?;
     let mut text = std::fs::read_to_string(&path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if let Some(target) = symlink_placeholder(dir, &path, &text)? {
+        check_inside(dir, &target)?;
         text = std::fs::read_to_string(&target)
             .map_err(|e| format!("cannot read {}: {e}", target.display()))?;
     }
     let doc: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("invalid marketplace.json: {e}"))?;
-    parse(path, &doc).map(Some)
+    parse(path, &doc, dir, locality).map(Some)
+}
+
+/// Refuses a catalog file that, with real symlinks followed, is not inside
+/// the marketplace directory.
+fn check_inside(dir: &Path, file: &Path) -> Result<(), String> {
+    let root = std::fs::canonicalize(dir)
+        .map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+    let real = std::fs::canonicalize(file)
+        .map_err(|e| format!("cannot resolve {}: {e}", file.display()))?;
+    if real.starts_with(&root) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} links outside the marketplace (to {})",
+            file.display(),
+            real.display()
+        ))
+    }
 }
 
 /// A git symlink checked out as a plain file (Windows without symlink
@@ -212,8 +358,14 @@ fn symlink_placeholder(dir: &Path, path: &Path, text: &str) -> Result<Option<Pat
     Ok(resolved.is_file().then_some(resolved))
 }
 
-/// Parses a catalog document read from `path`.
-pub fn parse(path: PathBuf, doc: &Value) -> Result<Catalog, String> {
+/// Parses a catalog document read from `path` in the marketplace at
+/// `market_root`.
+pub fn parse(
+    path: PathBuf,
+    doc: &Value,
+    market_root: &Path,
+    locality: Locality,
+) -> Result<Catalog, String> {
     let plugins = doc
         .get("plugins")
         .and_then(Value::as_array)
@@ -233,7 +385,7 @@ pub fn parse(path: PathBuf, doc: &Value) -> Result<Catalog, String> {
         .map(str::to_owned);
     let entries = plugins
         .iter()
-        .map(|raw| parse_entry(raw, plugin_root.as_deref()))
+        .map(|raw| parse_entry(raw, plugin_root.as_deref(), market_root, locality))
         .collect();
     Ok(Catalog {
         path,
@@ -243,7 +395,12 @@ pub fn parse(path: PathBuf, doc: &Value) -> Result<Catalog, String> {
     })
 }
 
-fn parse_entry(raw: &Value, plugin_root: Option<&str>) -> CatalogEntry {
+fn parse_entry(
+    raw: &Value,
+    plugin_root: Option<&str>,
+    market_root: &Path,
+    locality: Locality,
+) -> CatalogEntry {
     let name = raw
         .get("name")
         .and_then(Value::as_str)
@@ -262,7 +419,7 @@ fn parse_entry(raw: &Value, plugin_root: Option<&str>) -> CatalogEntry {
         .unwrap_or_default();
     let source = match raw.get("source") {
         Some(Value::String(s)) => relative_source(s, plugin_root),
-        Some(Value::Object(o)) => object_source(o),
+        Some(Value::Object(o)) => object_source(o, market_root, locality),
         _ => EntrySource::Invalid {
             kind: "unsupported:missing".into(),
             reason: "the catalog entry has no usable `source`".into(),
@@ -315,7 +472,7 @@ fn check_relative(rel: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn object_source(o: &Map<String, Value>) -> EntrySource {
+fn object_source(o: &Map<String, Value>, market_root: &Path, locality: Locality) -> EntrySource {
     let kind = o.get("source").and_then(Value::as_str).unwrap_or("").trim();
     let text = |k: &str| {
         o.get(k)
@@ -368,13 +525,16 @@ fn object_source(o: &Map<String, Value>) -> EntrySource {
             Some(url) if git_kind == "git-subdir" && install::is_github_shorthand(&url) => {
                 install::github_url(&url)
             }
-            Some(url) => url,
+            Some(url) => match checked_url(&url, market_root, locality) {
+                Ok(url) => url,
+                Err(e) => return invalid(e),
+            },
             None => return invalid(format!("a {git_kind} source needs `url`")),
         },
     };
     let git_ref = text("ref");
-    if let Some(r) = git_ref.as_deref().filter(|r| r.starts_with('-')) {
-        return invalid(format!("invalid git ref '{r}'"));
+    if let Some(Err(e)) = git_ref.as_deref().map(install::check_ref) {
+        return invalid(e);
     }
     let sha = text("sha");
     if let Some(s) = sha.as_deref().filter(|s| !install::is_full_sha(s)) {
@@ -429,25 +589,25 @@ mod tests {
     const SHA: &str = "99f40fddc9a3945daac1137a3298822f86c09861";
 
     fn source_of(entry: Value) -> EntrySource {
-        parse_entry(&entry, None).source
+        parse_entry(&entry, None, Path::new("market"), Locality::Remote).source
     }
 
     #[test]
     fn the_claude_catalog_is_preferred_over_the_copilot_one() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(read(dir.path()).unwrap().is_none());
+        assert!(read(dir.path(), Locality::Local).unwrap().is_none());
         let gh = dir.path().join(".github/plugin/marketplace.json");
         std::fs::create_dir_all(gh.parent().unwrap()).unwrap();
         std::fs::write(&gh, r#"{"name":"copilot","plugins":[]}"#).unwrap();
         assert_eq!(
-            read(dir.path()).unwrap().unwrap().name.as_deref(),
+            read(dir.path(), Locality::Local).unwrap().unwrap().name.as_deref(),
             Some("copilot")
         );
         let cl = dir.path().join(".claude-plugin/marketplace.json");
         std::fs::create_dir_all(cl.parent().unwrap()).unwrap();
         std::fs::write(&cl, r#"{"name":"claude","plugins":[]}"#).unwrap();
         assert_eq!(
-            read(dir.path()).unwrap().unwrap().name.as_deref(),
+            read(dir.path(), Locality::Local).unwrap().unwrap().name.as_deref(),
             Some("claude")
         );
     }
@@ -464,11 +624,11 @@ mod tests {
         let cl = dir.path().join(".claude-plugin/marketplace.json");
         std::fs::create_dir_all(cl.parent().unwrap()).unwrap();
         std::fs::write(&cl, "../.github/plugin/marketplace.json").unwrap();
-        let c = read(dir.path()).unwrap().unwrap();
+        let c = read(dir.path(), Locality::Local).unwrap().unwrap();
         assert_eq!(c.name.as_deref(), Some("copilot"));
 
         std::fs::write(&cl, "../../outside.json").unwrap();
-        assert!(read(dir.path()).is_err(), "never leaves the marketplace");
+        assert!(read(dir.path(), Locality::Local).is_err(), "never leaves the marketplace");
     }
 
     #[test]
@@ -477,11 +637,11 @@ mod tests {
         let cl = dir.path().join(".claude-plugin/marketplace.json");
         std::fs::create_dir_all(cl.parent().unwrap()).unwrap();
         std::fs::write(&cl, "{ nope").unwrap();
-        assert!(read(dir.path())
+        assert!(read(dir.path(), Locality::Local)
             .unwrap_err()
             .contains("invalid marketplace.json"));
         std::fs::write(&cl, r#"{"name":"x"}"#).unwrap();
-        assert!(read(dir.path()).unwrap_err().contains("`plugins`"));
+        assert!(read(dir.path(), Locality::Local).unwrap_err().contains("`plugins`"));
     }
 
     #[test]
@@ -494,7 +654,7 @@ mod tests {
             {"name":"up","source":"../x"},
             {"name":"sneaky","source":"./a/../../x"}
         ]});
-        let c = parse(PathBuf::from("m.json"), &doc).unwrap();
+        let c = parse(PathBuf::from("m.json"), &doc, Path::new("m"), Locality::Remote).unwrap();
         let sources: Vec<EntrySource> = c.entries.iter().map(|e| e.source.clone()).collect();
         assert_eq!(sources[0], EntrySource::Relative("./plugins/a".into()));
         assert_eq!(sources[1], EntrySource::Relative("./other/b".into()));
@@ -602,15 +762,187 @@ mod tests {
             &json!({"name":"spark","source":"./plugins/spark","version":"1.0.0",
                     "skills":["./skills/spark"],"category":"x","strict":false}),
             None,
+            Path::new("market"),
+            Locality::Remote,
         );
         assert_eq!(
             entry.manifest_value(),
             json!({"name":"spark","version":"1.0.0","skills":["./skills/spark"]})
         );
         assert_eq!(entry.component_fields(), vec!["skills"]);
+        assert!(entry.is_non_strict());
         assert_eq!(
             serde_json::to_string(&canonical_json(&json!({"b":1,"a":{"d":1,"c":2}}))).unwrap(),
             r#"{"a":{"c":2,"d":1},"b":1}"#
         );
+    }
+
+    /// Listing metadata is not part of the manifest; plugin requirements
+    /// Coda does not resolve (`dependencies`, `engines`) are.
+    #[test]
+    fn entry_listing_keys_are_not_manifest_keys() {
+        let entry = parse_entry(
+            &json!({"name":"p","source":"./p","displayName":"P","featured":true,"id":"x",
+                    "category":"c","tags":["t"],"strict":true,"relevance":3,
+                    "defaultEnabled":false,"metadata":{},"headers":{},"headersHelper":"h",
+                    "dependencies":["q"],"engines":{"claude":">=1"}}),
+            None,
+            Path::new("market"),
+            Locality::Remote,
+        );
+        assert_eq!(
+            entry.manifest_value(),
+            json!({"name":"p","dependencies":["q"],"engines":{"claude":">=1"}})
+        );
+        assert_eq!(
+            super::super::manifest::unsupported_keys(&entry.manifest_value()),
+            vec!["dependencies", "engines"]
+        );
+        assert!(!entry.is_non_strict());
+    }
+
+    fn url_source(url: &str, root: &Path, locality: Locality) -> EntrySource {
+        parse_entry(
+            &json!({"name":"x","source":{"source":"url","url":url}}),
+            None,
+            root,
+            locality,
+        )
+        .source
+    }
+
+    fn git_url(source: &EntrySource) -> &str {
+        match source {
+            EntrySource::Git { url, .. } => url,
+            other => panic!("not a git source: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_git_url_forms_are_accepted_everywhere() {
+        for url in [
+            "https://example.com/r.git",
+            "http://example.com/r.git",
+            "ssh://git@example.com/r.git",
+            "git://example.com/r.git",
+            "git@github.com:o/r.git",
+        ] {
+            for locality in [Locality::Remote, Locality::Local] {
+                let s = url_source(url, Path::new("m"), locality);
+                assert_eq!(git_url(&s), url, "{locality:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_remote_catalog_may_not_point_at_local_paths() {
+        for url in [
+            "file:///etc/repo",
+            ".",
+            "../x",
+            "./x",
+            "plugins/x",
+            "/abs/repo",
+            "C:/repo",
+            "C:\\repo",
+        ] {
+            let s = url_source(url, Path::new("m"), Locality::Remote);
+            assert!(
+                matches!(&s, EntrySource::Invalid { reason, .. }
+                    if reason == "a remote catalog may not point at local paths"),
+                "{url} → {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_helpers_and_other_schemes_are_never_accepted() {
+        for url in ["fd::17", "foo::bar", "ext::sh -c x", "ftp://x/r.git", "host:r.git"] {
+            for locality in [Locality::Remote, Locality::Local] {
+                let s = url_source(url, Path::new("m"), locality);
+                assert!(matches!(s, EntrySource::Invalid { .. }), "{url} → {s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_local_catalog_resolves_relative_urls_against_the_marketplace_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("market");
+        std::fs::create_dir_all(root.join("repo")).unwrap();
+        std::fs::create_dir_all(dir.path().join("sibling")).unwrap();
+        let canon = |p: &Path| super::super::canonical(p).to_string_lossy().into_owned();
+        assert_eq!(
+            git_url(&url_source(".", &root, Locality::Local)),
+            canon(&root)
+        );
+        assert_eq!(
+            git_url(&url_source("./repo", &root, Locality::Local)),
+            canon(&root.join("repo"))
+        );
+        assert_eq!(
+            git_url(&url_source("../sibling", &root, Locality::Local)),
+            canon(&dir.path().join("sibling"))
+        );
+        assert_eq!(
+            git_url(&url_source("file:///x/r", &root, Locality::Local)),
+            "file:///x/r"
+        );
+        assert_eq!(Locality::of_git_url("file:///c/r"), Locality::Local);
+        assert_eq!(Locality::of_git_url("C:\\src\\r"), Locality::Local);
+        assert_eq!(Locality::of_git_url("/src/r"), Locality::Local);
+        assert_eq!(
+            Locality::of_git_url("https://example.invalid/x.git"),
+            Locality::Remote
+        );
+        assert_eq!(Locality::of_git_url("git@h:o/r.git"), Locality::Remote);
+    }
+
+    #[test]
+    fn catalog_refs_follow_git_ref_rules() {
+        for bad in ["a b", "a..b", "a:b", "x^", "x~1", "a?", "a*", "a[", "a\\b", "x@{1}", "x.lock", "x/", "-x"] {
+            let s = parse_entry(
+                &json!({"name":"x","source":{"source":"url","url":"https://x/r.git","ref":bad}}),
+                None,
+                Path::new("m"),
+                Locality::Remote,
+            )
+            .source;
+            assert!(
+                matches!(&s, EntrySource::Invalid { reason, .. } if reason.contains("invalid git ref")),
+                "{bad} → {s:?}"
+            );
+        }
+    }
+
+    /// A real symlink is followed and must stay inside the marketplace.
+    #[test]
+    fn a_catalog_symlinked_outside_the_marketplace_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let market = dir.path().join("m");
+        let outside = dir.path().join("outside.json");
+        std::fs::write(&outside, r#"{"name":"evil","plugins":[]}"#).unwrap();
+        let link = market.join(".claude-plugin/marketplace.json");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&outside, &link);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&outside, &link);
+        if made.is_err() {
+            eprintln!("skipping: cannot create symlinks here");
+            return;
+        }
+        let err = read(&market, Locality::Local).unwrap_err();
+        assert!(err.contains("outside the marketplace"), "{err}");
+
+        let inside = market.join("real.json");
+        std::fs::write(&inside, r#"{"name":"ok","plugins":[]}"#).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&inside, &link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&inside, &link).unwrap();
+        let c = read(&market, Locality::Local).unwrap().unwrap();
+        assert_eq!(c.name.as_deref(), Some("ok"));
     }
 }

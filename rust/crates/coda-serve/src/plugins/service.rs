@@ -320,7 +320,7 @@ impl PluginService {
 
         let (id, entry) = match resolve_marketplace_source(source, p.kind)? {
             AddSource::Directory(root) => {
-                let catalog_name = validate_marketplace_dir(&root)?;
+                let catalog_name = validate_marketplace_dir(&root, catalog::Locality::Local)?;
                 let fallback = root
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -338,6 +338,10 @@ impl PluginService {
                     .filter(|r| !r.is_empty())
                     .map(str::to_owned)
                     .or(hash_ref);
+                if let Some(r) = &git_ref {
+                    install::check_ref(r)
+                        .map_err(|e| PluginError::new(PluginErrorKind::InvalidParams, e))?;
+                }
                 let id =
                     self.clone_marketplace(&url, git_ref.as_deref(), requested_id, &registered)?;
                 let mut entry = json!({"source": "git", "url": url});
@@ -395,7 +399,8 @@ impl PluginService {
         let staging = install::staging_dir(&markets_dir);
         let result = (|| {
             install::clone_ref(url, git_ref, &staging).map_err(PluginError::git)?;
-            let catalog_name = validate_marketplace_dir(&staging)?;
+            let catalog_name =
+                validate_marketplace_dir(&staging, catalog::Locality::of_git_url(url))?;
             let fallback = url
                 .trim_end_matches(['/', '\\'])
                 .rsplit(['/', '\\', ':'])
@@ -645,6 +650,43 @@ impl PluginService {
         Ok(())
     }
 
+    /// Updates the Coda-managed git clones among `markets` (others are left
+    /// alone); returns the ids whose checkout moved. Failures become
+    /// warnings: the current catalog is then used. With `report`, each
+    /// marketplace that moved is noted in `warnings` too.
+    fn refresh_marketplaces(
+        &self,
+        markets: &[&MarketplaceRef],
+        report: bool,
+        warnings: &mut Vec<String>,
+    ) -> BTreeSet<String> {
+        let mut moved = BTreeSet::new();
+        for m in markets {
+            let MarketplaceKind::Git { url } = &m.kind else {
+                continue;
+            };
+            if !self.is_managed_checkout(m) {
+                continue;
+            }
+            let before = install::head_commit(&m.path).ok();
+            match self.update_git_marketplace(m, url) {
+                Ok(()) => {
+                    if install::head_commit(&m.path).ok() != before {
+                        if report {
+                            warnings.push(format!("updated marketplace '{}'", m.id));
+                        }
+                        moved.insert(m.id.clone());
+                    }
+                }
+                Err(e) => warnings.push(format!(
+                    "marketplace '{}' was not refreshed; using its current catalog: {e}",
+                    m.id
+                )),
+            }
+        }
+        moved
+    }
+
     // ── plugins ──────────────────────────────────────────────────────────────
 
     /// Installs from a local directory (referenced in place), a git URL
@@ -653,8 +695,11 @@ impl PluginService {
     pub fn install(&self, source: &str) -> Result<PluginOpResult, PluginError> {
         let (_lock, migrated) = self.begin_change()?;
         let source = source.trim();
+        let mut notes = Vec::new();
         let name = if let Some((plugin, market)) = parse_marketplace_ref(source) {
-            self.install_from_marketplace(plugin, market)?
+            let (name, n) = self.install_from_marketplace(plugin, market)?;
+            notes = n;
+            name
         } else if install::looks_like_git_url(source) {
             self.install_from_git(source)?
         } else if Path::new(source).is_dir() {
@@ -668,6 +713,8 @@ impl PluginService {
         let set = self.discover()?;
         let status = self.status_of(&set, &name);
         let approval = approval_of(&status);
+        let mut warnings = notes;
+        warnings.extend(status.errors.iter().cloned());
         Ok(PluginOpResult {
             operation: "install".into(),
             status: if approval.pending.is_empty() {
@@ -676,7 +723,7 @@ impl PluginService {
                 "approvalRequired"
             }
             .into(),
-            warnings: status.errors.clone(),
+            warnings,
             reload: self.reload_for(true, &[&status]),
             plugin: Some(status),
             approval: Some(approval),
@@ -685,19 +732,25 @@ impl PluginService {
         })
     }
 
-    fn install_from_marketplace(&self, plugin: &str, market: &str) -> Result<String, PluginError> {
+    /// Installs `plugin` from `market`; returns the plugin name and notes
+    /// for the result.
+    fn install_from_marketplace(
+        &self,
+        plugin: &str,
+        market: &str,
+    ) -> Result<(String, Vec<String>), PluginError> {
         let settings = self.read_settings()?;
         let (parsed, _) = PluginSettings::from_settings(&settings, &self.coda_dir);
         let m = find_marketplace(&parsed, market)?;
         if let MarketplaceKind::Git { url } = &m.kind {
             self.ensure_cloned(m, url)?;
         }
-        let catalog = catalog::read(&m.path)
+        let catalog = catalog::read(&m.path, m.locality())
             .map_err(|e| PluginError::new(PluginErrorKind::InvalidCatalog, e))?;
         let entry = catalog.as_ref().and_then(|c| c.entry(plugin));
         if let Some(entry) = entry {
             match &entry.source {
-                EntrySource::Git { .. } => return self.install_remote_entry(m, entry),
+                EntrySource::Git { .. } => return self.install_remote_entry(m, entry, &settings),
                 EntrySource::Unsupported { reason, .. } | EntrySource::Invalid { reason, .. } => {
                     return Err(PluginError::new(
                         PluginErrorKind::UnsupportedSource,
@@ -737,18 +790,25 @@ impl PluginService {
         self.edit_plugins(|p| {
             object(p, "enabled").insert(name.clone(), Value::Bool(true));
         })?;
-        Ok(name)
+        Ok((name, Vec::new()))
     }
 
     /// Installs a git catalog entry into `<coda_dir>/plugins/<entry name>`:
     /// clones it (at the pinned commit when there is one) into a staging
     /// directory, keeps only the entry's `path` when it has one, writes the
-    /// receipt there and then moves the plugin into place. Enabled.
+    /// receipt there and then moves the plugin into place.
+    ///
+    /// The directory is named after the entry, but discovery (and so
+    /// enablement) keys plugins by their manifest name, which is what gets
+    /// enabled; a differing manifest name is reported in a note. Either name
+    /// already taken (an existing directory, or a discovered plugin of that
+    /// name) is a conflict.
     fn install_remote_entry(
         &self,
         m: &MarketplaceRef,
         entry: &CatalogEntry,
-    ) -> Result<String, PluginError> {
+        settings: &Value,
+    ) -> Result<(String, Vec<String>), PluginError> {
         if !manifest::is_safe_dir_name(&entry.name) {
             return Err(PluginError::new(
                 PluginErrorKind::InvalidParams,
@@ -762,21 +822,31 @@ impl PluginService {
         std::fs::create_dir_all(&plugins_dir).map_err(|e| {
             PluginError::io(format!("cannot create {}: {e}", plugins_dir.display()))
         })?;
+        let set = self.discover_with(settings);
+        let taken = |name: &str| -> Result<(), PluginError> {
+            let dir = plugins_dir.join(name);
+            let at = if dir.exists() {
+                Some(dir)
+            } else {
+                set.find(name).map(|p| p.root.clone())
+            };
+            match at {
+                Some(at) => Err(PluginError::new(
+                    PluginErrorKind::Conflict,
+                    format!("plugin '{name}' is already installed at {}", at.display()),
+                )
+                .with_hint("update it with `coda plugin update` or remove it first")),
+                None => Ok(()),
+            }
+        };
+        taken(&entry.name)?;
         let dest = plugins_dir.join(&entry.name);
-        if dest.exists() {
-            return Err(PluginError::new(
-                PluginErrorKind::Conflict,
-                format!(
-                    "plugin '{}' is already installed at {}",
-                    entry.name,
-                    dest.display()
-                ),
-            )
-            .with_hint("update it with `coda plugin update` or remove it first"));
-        }
         let pin = GitPin::of_entry(&m.id, entry)?;
         let staging = install::staging_dir(&plugins_dir);
         let result = stage_git(&staging, &pin).and_then(|staged| {
+            if !staged.name.eq_ignore_ascii_case(&entry.name) {
+                taken(&staged.name)?;
+            }
             std::fs::rename(&staged.root, &dest).map_err(|e| {
                 PluginError::io(format!("cannot move the checkout into place: {e}"))
             })?;
@@ -789,18 +859,31 @@ impl PluginService {
         self.edit_plugins(|p| {
             object(p, "enabled").insert(name.clone(), Value::Bool(true));
         })?;
-        Ok(name)
+        let mut notes = Vec::new();
+        if name != entry.name {
+            notes.push(format!(
+                "catalog entry '{}' installed as plugin '{name}' (its manifest name) in {}",
+                entry.name,
+                dest.display()
+            ));
+        }
+        Ok((name, notes))
     }
 
     /// Updates a git install. Installs pinned to a commit, limited to a
     /// subdirectory or made from a marketplace entry are re-resolved (a
     /// marketplace install follows the entry as the catalog lists it now),
     /// re-cloned and swapped in; plain clones are fetched and reset.
+    ///
+    /// Nothing is cloned when the target is the commit already installed
+    /// (and the pin is otherwise the same): a pinned `sha` is compared
+    /// directly, a tracked ref is resolved with `git ls-remote` first (if
+    /// that fails the install is re-cloned anyway).
     fn update_receipt_install(
         &self,
         plugin: &PluginDescriptor,
         receipt: &Value,
-    ) -> Result<(), PluginError> {
+    ) -> Result<UpdateOutcome, PluginError> {
         let text = |k: &str| {
             receipt
                 .get(k)
@@ -818,7 +901,7 @@ impl PluginService {
                 let settings = self.read_settings()?;
                 let (parsed, _) = PluginSettings::from_settings(&settings, &self.coda_dir);
                 let m = find_marketplace(&parsed, &market)?;
-                let catalog = catalog::read(&m.path)
+                let catalog = catalog::read(&m.path, m.locality())
                     .map_err(|e| PluginError::new(PluginErrorKind::InvalidCatalog, e))?;
                 let entry = catalog
                     .as_ref()
@@ -843,6 +926,9 @@ impl PluginService {
                     .cloned(),
             },
         };
+        if pin.is_installed(receipt) {
+            return Ok(UpdateOutcome::Unchanged);
+        }
         let parent = plugin
             .root
             .parent()
@@ -853,18 +939,24 @@ impl PluginService {
         if staging.exists() {
             let _ = std::fs::remove_dir_all(&staging);
         }
-        result
+        result.map(|warnings| UpdateOutcome::Updated { warnings })
     }
 
+    /// Clones `url[#ref]` into `<coda_dir>/plugins/<manifest name>`; a
+    /// `#ref` that is a full commit hash is checked out as that commit.
     fn install_from_git(&self, source: &str) -> Result<String, PluginError> {
         let (url, git_ref) = install::split_ref(source);
+        if let Some(r) = &git_ref {
+            install::check_ref(r)
+                .map_err(|e| PluginError::new(PluginErrorKind::InvalidParams, e))?;
+        }
         let plugins_dir = self.coda_dir.join("plugins");
         std::fs::create_dir_all(&plugins_dir).map_err(|e| {
             PluginError::io(format!("cannot create {}: {e}", plugins_dir.display()))
         })?;
         let staging = install::staging_dir(&plugins_dir);
         let result = (|| {
-            install::clone(&url, git_ref.as_deref(), &staging).map_err(PluginError::git)?;
+            install::clone_ref(&url, git_ref.as_deref(), &staging).map_err(PluginError::git)?;
             let (manifest, _) = manifest::load(&staging)
                 .ok_or_else(|| {
                     PluginError::new(
@@ -971,14 +1063,43 @@ impl PluginService {
     /// and re-evaluates their approvals. Updating all continues past a
     /// failing plugin and reports it in `warnings`; `plugins` lists what was
     /// updated.
+    ///
+    /// Catalogs are refreshed first, so updates follow the current catalog:
+    /// updating one plugin installed from a marketplace entry first updates
+    /// that marketplace, and updating all first updates every git
+    /// marketplace (in both cases only clones Coda manages). With `None`, the
+    /// enabled plugins of a marketplace that moved count as updated too.
     pub fn update(&self, name: Option<&str>) -> Result<PluginOpResult, PluginError> {
         let (_lock, migrated) = self.begin_change()?;
         let set = self.discover()?;
-        if let Some(n) = name {
-            find(&set, n)?;
-        }
-        let mut updated = Vec::new();
+        let named_market = match name {
+            Some(n) => {
+                let plugin = find(&set, n)?;
+                self.installed_here(plugin)
+                    .then(|| install::read_receipt(&plugin.root))
+                    .flatten()
+                    .and_then(|r| r.get("marketplace").and_then(Value::as_str).map(str::to_owned))
+            }
+            None => None,
+        };
         let mut warnings = Vec::new();
+        let settings = self.read_settings()?;
+        let (parsed, _) = PluginSettings::from_settings(&settings, &self.coda_dir);
+        let markets: Vec<&MarketplaceRef> = parsed
+            .marketplaces
+            .iter()
+            .filter(|m| match name {
+                Some(_) => named_market.as_deref() == Some(m.id.as_str()),
+                None => true,
+            })
+            .collect();
+        let moved = self.refresh_marketplaces(&markets, name.is_none(), &mut warnings);
+        let set = if moved.is_empty() {
+            set
+        } else {
+            self.discover()?
+        };
+        let mut updated = Vec::new();
         for plugin in set
             .plugins
             .iter()
@@ -993,7 +1114,11 @@ impl PluginService {
             };
             if let Some(receipt) = receipt {
                 match self.update_receipt_install(plugin, &receipt) {
-                    Ok(()) => updated.push(plugin.name.clone()),
+                    Ok(UpdateOutcome::Updated { warnings: w }) => {
+                        updated.push(plugin.name.clone());
+                        warnings.extend(w);
+                    }
+                    Ok(UpdateOutcome::Unchanged) => {}
                     Err(e) if name.is_none() => {
                         warnings.push(format!("'{}' was not updated: {e}", plugin.name))
                     }
@@ -1005,6 +1130,10 @@ impl PluginService {
                     plugin.name,
                     plugin.root.display()
                 ));
+            } else if plugin.enabled
+                && matches!(&plugin.source, PluginSource::Marketplace(m) if moved.contains(m))
+            {
+                updated.push(plugin.name.clone());
             }
         }
         let set = self.discover()?;
@@ -1277,6 +1406,14 @@ impl PluginService {
     fn begin_change(&self) -> Result<(MutexGuard<'static, ()>, Vec<String>), PluginError> {
         let lock = mutation_lock();
         self.check_policy()?;
+        sweep_stale(
+            &[
+                self.coda_dir.join("plugins"),
+                self.coda_dir.join("marketplaces"),
+            ],
+            STALE_AFTER,
+            std::time::SystemTime::now(),
+        );
         let settings = self.read_settings()?;
         let migration = migrate::migrate(&settings, self.read_plugin_state().as_ref());
         if migration.settings != settings {
@@ -1757,13 +1894,40 @@ fn user_checkout(m: &MarketplaceRef) -> PluginError {
     .with_hint("Coda only clones and resets marketplaces under its own marketplaces directory")
 }
 
-/// Fetches a git install to its receipt's ref and rewrites the receipt.
-fn update_git_plugin(plugin: &PluginDescriptor, receipt: &Value) -> Result<(), PluginError> {
+/// What updating one install did.
+enum UpdateOutcome {
+    /// A new checkout is in place; `warnings` are non-fatal leftovers.
+    Updated { warnings: Vec<String> },
+    /// The install is already at the target commit; nothing was cloned.
+    Unchanged,
+}
+
+/// Fetches a git install to its receipt's ref and rewrites the receipt;
+/// unchanged when the remote ref still names the installed commit.
+fn update_git_plugin(
+    plugin: &PluginDescriptor,
+    receipt: &Value,
+) -> Result<UpdateOutcome, PluginError> {
     let url = receipt["url"].as_str().unwrap_or_default().to_owned();
     let git_ref = receipt["ref"].as_str().map(str::to_owned);
+    if let Some(r) = &git_ref {
+        install::check_ref(r).map_err(PluginError::git)?;
+    }
+    let installed = receipt["commit"].as_str().map(str::to_ascii_lowercase);
+    if installed.is_some() {
+        if let Ok(Some(target)) = install::remote_commit(&url, git_ref.as_deref()) {
+            if Some(target) == installed {
+                return Ok(UpdateOutcome::Unchanged);
+            }
+        }
+    }
     let commit =
         install::fetch_and_reset(&plugin.root, git_ref.as_deref()).map_err(PluginError::git)?;
-    install::write_receipt(&plugin.root, &url, git_ref.as_deref(), &commit).map_err(PluginError::io)
+    install::write_receipt(&plugin.root, &url, git_ref.as_deref(), &commit)
+        .map_err(PluginError::io)?;
+    Ok(UpdateOutcome::Updated {
+        warnings: Vec::new(),
+    })
 }
 
 /// What to check out for a git install, and where it came from.
@@ -1781,6 +1945,42 @@ struct GitPin {
 }
 
 impl GitPin {
+    /// `true` when `receipt` records exactly this pin, checked out at the
+    /// commit the pin names now: a pinned `sha` directly, otherwise the ref
+    /// (or default branch) as `git ls-remote` reports it. `false` whenever
+    /// that cannot be established.
+    fn is_installed(&self, receipt: &Value) -> bool {
+        let text = |k: &str| {
+            receipt
+                .get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        };
+        let Some(commit) = text("commit") else {
+            return false;
+        };
+        let same_pin = text("url") == Some(self.url.as_str())
+            && text("ref") == self.git_ref.as_deref()
+            && text("sha") == self.sha.as_deref()
+            && text("subdir") == self.subdir.as_deref();
+        let same_entry = match (receipt.get("catalogEntry"), &self.entry_manifest) {
+            (Some(stored), Some(current)) if stored.is_object() => {
+                catalog::canonical_json(stored) == catalog::canonical_json(current)
+            }
+            _ => true,
+        };
+        if !same_pin || !same_entry {
+            return false;
+        }
+        let target = match &self.sha {
+            Some(sha) => Some(sha.to_ascii_lowercase()),
+            None => install::remote_commit(&self.url, self.git_ref.as_deref())
+                .ok()
+                .flatten(),
+        };
+        target.is_some_and(|t| t.eq_ignore_ascii_case(commit))
+    }
+
     fn of_entry(market: &str, entry: &CatalogEntry) -> Result<Self, PluginError> {
         match &entry.source {
             EntrySource::Git {
@@ -1876,9 +2076,46 @@ fn stage_git(staging: &Path, pin: &GitPin) -> Result<Staged, PluginError> {
     Ok(Staged { root, name })
 }
 
+/// Hint for a plugin directory that cannot be moved.
+const HELD_OPEN_HINT: &str = "close running Coda engines/sessions that use this plugin (its \
+servers may hold files), then retry";
+
 /// Replaces `dest` with `new`: the old directory is moved aside first and
-/// restored if the new one cannot be moved in.
-fn swap_in(new: &Path, dest: &Path) -> Result<(), PluginError> {
+/// restored if the new one cannot be moved in. Returns warnings (an old
+/// directory that could not be deleted; a later change sweeps it).
+fn swap_in(new: &Path, dest: &Path) -> Result<Vec<String>, PluginError> {
+    swap_in_with(new, dest, &rename_retrying, &|p| std::fs::remove_dir_all(p))
+}
+
+/// `std::fs::rename`, retried on Windows while the error is
+/// `PermissionDenied` (up to 5 more times, 100 ms apart): a scanner or an
+/// editor briefly holding a file is common there.
+fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut retries = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e)
+                if cfg!(windows)
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && retries < 5 =>
+            {
+                retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            other => return other,
+        }
+    }
+}
+
+type RenameFn<'a> = dyn Fn(&Path, &Path) -> std::io::Result<()> + 'a;
+type RemoveFn<'a> = dyn Fn(&Path) -> std::io::Result<()> + 'a;
+
+fn swap_in_with(
+    new: &Path,
+    dest: &Path,
+    rename: &RenameFn<'_>,
+    remove: &RemoveFn<'_>,
+) -> Result<Vec<String>, PluginError> {
     let file_name = dest
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1887,16 +2124,63 @@ fn swap_in(new: &Path, dest: &Path) -> Result<(), PluginError> {
         ".old-{file_name}-{}",
         uuid::Uuid::new_v4().simple()
     ));
-    std::fs::rename(dest, &old)
-        .map_err(|e| PluginError::io(format!("cannot move {} aside: {e}", dest.display())))?;
-    if let Err(e) = std::fs::rename(new, dest) {
-        let _ = std::fs::rename(&old, dest);
-        return Err(PluginError::io(format!(
-            "cannot move the new checkout into place: {e}"
-        )));
+    rename(dest, &old).map_err(|e| {
+        PluginError::io(format!("cannot move {} aside: {e}", dest.display()))
+            .with_hint(HELD_OPEN_HINT)
+    })?;
+    if let Err(e) = rename(new, dest) {
+        return Err(match rename(&old, dest) {
+            Ok(()) => PluginError::io(format!("cannot move the new checkout into place: {e}"))
+                .with_hint(HELD_OPEN_HINT),
+            Err(restore) => PluginError::io(format!(
+                "cannot move the new checkout into place ({e}), and restoring the previous \
+                 version failed ({restore}): it is at {}",
+                old.display()
+            ))
+            .with_hint(format!(
+                "move {} back to {} by hand",
+                old.display(),
+                dest.display()
+            )),
+        });
     }
-    let _ = std::fs::remove_dir_all(&old);
-    Ok(())
+    let mut warnings = Vec::new();
+    if let Err(e) = remove(&old) {
+        warnings.push(format!(
+            "cannot delete the previous version at {}: {e}; a later plugin change removes it",
+            old.display()
+        ));
+    }
+    Ok(warnings)
+}
+
+/// Leftovers older than this are swept; younger ones may belong to an
+/// operation still running in another process.
+const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Deletes `.old-*` and `.staging-*` directories directly under `dirs`
+/// last modified at least `max_age` before `now`. Errors are ignored.
+fn sweep_stale(dirs: &[PathBuf], max_age: std::time::Duration, now: std::time::SystemTime) {
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with(".old-") || name.starts_with(".staging-")) {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= max_age);
+            if stale && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
 }
 
 fn object<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
@@ -1943,8 +2227,11 @@ fn aggregate_approval(plugins: &[PluginStatus]) -> ApprovalOutcome {
 }
 
 /// Checks that `dir` offers plugins; returns the catalog `name`, if any.
-fn validate_marketplace_dir(dir: &Path) -> Result<Option<String>, PluginError> {
-    match catalog::read(dir) {
+fn validate_marketplace_dir(
+    dir: &Path,
+    locality: catalog::Locality,
+) -> Result<Option<String>, PluginError> {
+    match catalog::read(dir, locality) {
         Err(e) => Err(PluginError::new(PluginErrorKind::InvalidCatalog, e)),
         Ok(Some(c)) => Ok(c.name),
         Ok(None)
@@ -2010,7 +2297,7 @@ fn catalog_entries(
     let source = PluginSource::Marketplace(m.id.clone());
     let offered: Vec<&PluginDescriptor> =
         set.plugins.iter().filter(|p| p.source == source).collect();
-    match catalog::read(&m.path) {
+    match catalog::read(&m.path, m.locality()) {
         Ok(Some(cat)) => {
             let entries = cat
                 .entries
@@ -2082,6 +2369,12 @@ fn catalog_entry_status(
             Ok(root) => status.reason = Some(format!("not found at {}", root.display())),
             Err(e) => status.reason = Some(e),
         },
+        EntrySource::Git { .. } if !manifest::is_safe_dir_name(&entry.name) => {
+            status.reason = Some(format!(
+                "catalog entry name '{}' cannot be used as a directory name",
+                entry.name
+            ));
+        }
         EntrySource::Git { .. } => {
             status.supported = true;
             status.installed = remote.contains(&(m.id.clone(), entry.name.to_ascii_lowercase()));
@@ -3246,6 +3539,8 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
         doc["ref"] = json!("no-such-branch");
         std::fs::write(&receipt, doc.to_string()).unwrap();
+        write(&one.path().join("NOTES.md"), "moved on");
+        commit_all(one.path(), "two");
         let r = svc.update(None).unwrap();
         assert!(r.plugins.iter().any(|p| p.name == "one"), "{:?}", r.plugins);
         assert!(
@@ -3257,5 +3552,354 @@ mod tests {
             svc.update(Some("two")).unwrap_err().kind,
             PluginErrorKind::Git
         );
+    }
+
+    fn dirs_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn stale_leftovers_are_swept_only_once_an_hour_old() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in [".old-p-1", ".staging-2", "keep", ".other"] {
+            std::fs::create_dir_all(dir.path().join(n).join("x")).unwrap();
+        }
+        let dirs = [dir.path().to_path_buf(), dir.path().join("missing")];
+        let now = std::time::SystemTime::now();
+        sweep_stale(&dirs, STALE_AFTER, now);
+        assert_eq!(dirs_in(dir.path()).len(), 4, "fresh leftovers may be in use");
+        sweep_stale(
+            &dirs,
+            STALE_AFTER,
+            now + std::time::Duration::from_secs(2 * 60 * 60),
+        );
+        assert_eq!(dirs_in(dir.path()), vec![".other", "keep"]);
+    }
+
+    /// A fresh staging directory (another operation's) survives a change.
+    #[test]
+    fn a_change_keeps_fresh_staging_directories() {
+        let env = Env::new();
+        let staging = env.coda.join("plugins/.staging-busy");
+        std::fs::create_dir_all(&staging).unwrap();
+        let src = tempfile::tempdir().unwrap();
+        plugin(&src.path().join("p"), "p");
+        env.service()
+            .install(&src.path().join("p").to_string_lossy())
+            .unwrap();
+        assert!(staging.is_dir());
+    }
+
+    fn swap_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("p");
+        let new = dir.path().join("new");
+        write(&dest.join("v"), "old");
+        write(&new.join("v"), "new");
+        (dir, dest, new)
+    }
+
+    fn denied() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "held open")
+    }
+
+    #[test]
+    fn a_plugin_that_cannot_be_moved_aside_asks_to_close_engines() {
+        let (_dir, dest, new) = swap_fixture();
+        let err = swap_in_with(&new, &dest, &|_, _| Err(denied()), &|_| Ok(())).unwrap_err();
+        assert!(err.message.contains("aside"), "{err}");
+        assert!(
+            err.hint
+                .as_deref()
+                .unwrap()
+                .contains("close running Coda engines/sessions that use this plugin"),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(dest.join("v")).unwrap(), "old");
+    }
+
+    #[test]
+    fn a_failed_swap_restores_the_previous_version() {
+        let (_dir, dest, new) = swap_fixture();
+        let calls = std::cell::Cell::new(0);
+        let rename = |from: &Path, to: &Path| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                Err(denied())
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
+        let err = swap_in_with(&new, &dest, &rename, &|_| Ok(())).unwrap_err();
+        assert!(err.message.contains("cannot move the new checkout"), "{err}");
+        assert_eq!(std::fs::read_to_string(dest.join("v")).unwrap(), "old");
+    }
+
+    #[test]
+    fn a_failed_restore_names_the_old_directory() {
+        let (dir, dest, new) = swap_fixture();
+        let calls = std::cell::Cell::new(0);
+        let rename = |from: &Path, to: &Path| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                std::fs::rename(from, to)
+            } else {
+                Err(denied())
+            }
+        };
+        let err = swap_in_with(&new, &dest, &rename, &|_| Ok(())).unwrap_err();
+        let old = dirs_in(dir.path())
+            .into_iter()
+            .find(|n| n.starts_with(".old-p-"))
+            .expect("the previous version was moved aside");
+        assert!(err.message.contains(&old), "{err}");
+        assert!(err.message.contains("restoring the previous version failed"), "{err}");
+        assert!(err.hint.as_deref().unwrap().contains("by hand"), "{err:?}");
+    }
+
+    #[test]
+    fn an_old_directory_that_cannot_be_deleted_is_a_warning() {
+        let (_dir, dest, new) = swap_fixture();
+        let warnings = swap_in_with(&new, &dest, &|a, b| std::fs::rename(a, b), &|_| {
+            Err(denied())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("v")).unwrap(), "new");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains(".old-p-"), "{warnings:?}");
+    }
+
+    /// A git marketplace registered with a remote URL whose clone already
+    /// exists locally: its catalog may not point at local paths.
+    #[test]
+    fn a_remote_catalog_cannot_install_local_paths() {
+        let env = Env::new();
+        let clone = env.coda.join("marketplaces/remote");
+        write(
+            &clone.join(".claude-plugin/marketplace.json"),
+            r#"{"name":"remote","plugins":[
+                {"name":"abs","source":{"source":"url","url":"file:///etc/x"}},
+                {"name":"dot","source":{"source":"url","url":"."}},
+                {"name":"ok","source":{"source":"url","url":"https://example.invalid/ok.git"}}]}"#,
+        );
+        env.write_settings(&json!({"plugins": {"marketplaces": {
+            "remote": {"source": "git", "url": "https://example.invalid/x.git"}
+        }}}));
+        let svc = env.service();
+        let listed = svc
+            .marketplace_list()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id == "remote")
+            .unwrap();
+        for name in ["abs", "dot"] {
+            let e = listed.plugins.iter().find(|p| p.name == name).unwrap();
+            assert!(!e.supported, "{name}");
+            assert_eq!(
+                e.reason.as_deref(),
+                Some("a remote catalog may not point at local paths"),
+                "{name}"
+            );
+            let err = svc.install(&format!("{name}@remote")).unwrap_err();
+            assert_eq!(err.kind, PluginErrorKind::UnsupportedSource, "{err}");
+        }
+        assert!(listed.plugins.iter().find(|p| p.name == "ok").unwrap().supported);
+    }
+
+    /// In a local marketplace a relative URL is the marketplace's own
+    /// directory, whatever the engine's working directory is.
+    #[test]
+    fn a_local_catalog_installs_relative_urls_from_its_root() {
+        if !has_git() {
+            eprintln!("skipping: git not available");
+            return;
+        }
+        let env = Env::new();
+        let m = tempfile::tempdir().unwrap();
+        let repo = m.path().join("repo");
+        plugin(&repo, "beta");
+        commit_all(&repo, "one");
+        write(
+            &m.path().join(".claude-plugin/marketplace.json"),
+            r#"{"name":"loc","plugins":[{"name":"beta","source":{"source":"url","url":"./repo"}}]}"#,
+        );
+        let svc = env.service();
+        add_path(&svc, m.path(), None);
+        let p = svc.install("beta@loc").unwrap().plugin.unwrap();
+        assert!(p.enabled);
+        let receipt = install::read_receipt(&env.coda.join("plugins/beta")).unwrap();
+        assert_eq!(
+            Path::new(receipt["url"].as_str().unwrap()),
+            crate::plugins::canonical(&repo)
+        );
+    }
+
+    /// The directory is named after the entry; the manifest name is what
+    /// discovery uses, so that is what is enabled, and either name taken is
+    /// a conflict.
+    #[test]
+    fn a_remote_entry_is_enabled_by_its_manifest_name_and_conflicts_on_either() {
+        if !has_git() {
+            eprintln!("skipping: git not available");
+            return;
+        }
+        let env = Env::new();
+        let repo = tempfile::tempdir().unwrap();
+        plugin(repo.path(), "real-name");
+        commit_all(repo.path(), "one");
+        let m = tempfile::tempdir().unwrap();
+        write(
+            &m.path().join(".claude-plugin/marketplace.json"),
+            &json!({"name": "m", "plugins": [{"name": "entry-name",
+                "source": {"source": "url", "url": file_url(repo.path())}}]})
+            .to_string(),
+        );
+        let svc = env.service();
+        add_path(&svc, m.path(), None);
+
+        let other = tempfile::tempdir().unwrap();
+        plugin(&other.path().join("real-name"), "real-name");
+        svc.install(&other.path().join("real-name").to_string_lossy())
+            .unwrap();
+        let err = svc.install("entry-name@m").unwrap_err();
+        assert_eq!(err.kind, PluginErrorKind::Conflict, "{err}");
+        assert!(!env.coda.join("plugins/entry-name").exists());
+        assert!(dirs_in(&env.coda.join("plugins")).is_empty());
+        svc.remove("real-name").unwrap();
+
+        let r = svc.install("entry-name@m").unwrap();
+        assert!(env.coda.join("plugins/entry-name").is_dir());
+        assert_eq!(r.plugin.unwrap().name, "real-name");
+        assert_eq!(env.settings()["plugins"]["enabled"]["real-name"], true);
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("'entry-name'") && w.contains("'real-name'")),
+            "{:?}",
+            r.warnings
+        );
+        assert_eq!(
+            svc.install("entry-name@m").unwrap_err().kind,
+            PluginErrorKind::Conflict
+        );
+    }
+
+    #[test]
+    fn a_git_entry_with_an_unusable_directory_name_is_not_supported() {
+        let env = Env::new();
+        let m = tempfile::tempdir().unwrap();
+        write(
+            &m.path().join(".claude-plugin/marketplace.json"),
+            r#"{"name":"m","plugins":[{"name":"con","source":{"source":"url","url":"https://x/r.git"}}]}"#,
+        );
+        let r = add_path(&env.service(), m.path(), None);
+        let e = &r.marketplace.unwrap().plugins[0];
+        assert!(!e.supported);
+        assert!(
+            e.reason.as_deref().unwrap().contains("directory name"),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn a_git_install_at_a_commit_checks_that_commit_out() {
+        if !has_git() {
+            eprintln!("skipping: git not available");
+            return;
+        }
+        let env = Env::new();
+        let repo = tempfile::tempdir().unwrap();
+        plugin(repo.path(), "pinned");
+        commit_all(repo.path(), "one");
+        let first = install::head_commit(repo.path()).unwrap();
+        write(&repo.path().join("NOTES.md"), "two");
+        commit_all(repo.path(), "two");
+        let svc = env.service();
+        svc.install(&format!("{}#{first}", file_url(repo.path())))
+            .unwrap();
+        let root = env.coda.join("plugins/pinned");
+        assert_eq!(install::head_commit(&root).unwrap(), first);
+        assert!(!root.join("NOTES.md").exists());
+
+        let r = svc.update(Some("pinned")).unwrap();
+        assert_eq!(r.status, "unchanged", "{r:?}");
+        let err = svc
+            .install(&format!("{}#a..b", file_url(repo.path())))
+            .unwrap_err();
+        assert_eq!(err.kind, PluginErrorKind::InvalidParams, "{err}");
+    }
+
+    /// An install already at the target commit is not cloned again.
+    #[test]
+    fn an_install_at_the_target_commit_is_unchanged() {
+        if !has_git() {
+            eprintln!("skipping: git not available");
+            return;
+        }
+        let env = Env::new();
+        let repo = tempfile::tempdir().unwrap();
+        plugin(repo.path(), "same");
+        commit_all(repo.path(), "one");
+        let svc = env.service();
+        svc.install(&file_url(repo.path())).unwrap();
+        let receipt = || install::read_receipt(&env.coda.join("plugins/same")).unwrap();
+        let before = receipt();
+        let r = svc.update(Some("same")).unwrap();
+        assert_eq!(r.status, "unchanged", "{r:?}");
+        assert!(!r.reload.required);
+        assert_eq!(receipt()["installedAt"], before["installedAt"]);
+        let r = svc.update(None).unwrap();
+        assert_eq!(r.status, "unchanged", "{r:?}");
+        assert!(r.plugins.is_empty(), "{:?}", r.plugins);
+
+        write(&repo.path().join("NOTES.md"), "two");
+        commit_all(repo.path(), "two");
+        assert_eq!(svc.update(Some("same")).unwrap().status, "updated");
+        assert_eq!(
+            receipt()["commit"],
+            json!(install::head_commit(repo.path()).unwrap())
+        );
+    }
+
+    /// Updating plugins refreshes git marketplaces first, so a moved
+    /// marketplace's enabled plugins are reported (and re-approved).
+    #[test]
+    fn updating_everything_refreshes_git_marketplaces_first() {
+        if !has_git() {
+            eprintln!("skipping: git not available");
+            return;
+        }
+        let env = Env::new();
+        let m = tempfile::tempdir().unwrap();
+        market(m.path(), "cat", "alpha");
+        commit_all(m.path(), "one");
+        let svc = env.service();
+        add(&svc, &file_url(m.path()), Some("mk"), None).unwrap();
+        svc.install("alpha@mk").unwrap();
+        assert_eq!(svc.update(None).unwrap().status, "unchanged");
+
+        write(
+            &m.path().join("plugins/alpha/.mcp.json"),
+            r#"{"mcpServers":{"srv":{"command":"x"}}}"#,
+        );
+        commit_all(m.path(), "two");
+        let r = svc.update(None).unwrap();
+        assert!(
+            r.warnings.iter().any(|w| w == "updated marketplace 'mk'"),
+            "{:?}",
+            r.warnings
+        );
+        assert_eq!(r.status, "approvalRequired", "{r:?}");
+        assert!(r.plugins.iter().any(|p| p.name == "alpha"));
+        assert!(env
+            .coda
+            .join("marketplaces/mk/plugins/alpha/.mcp.json")
+            .is_file());
     }
 }

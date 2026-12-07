@@ -137,6 +137,14 @@ impl App {
     /// could not be answered. Pending components are reported instead and
     /// approved explicitly with `/plugin approve <name> --yes`.
     pub(super) async fn cmd_plugin(&mut self, invocation: &commands::Invocation) {
+        // Claude Code users type `/plugin marketplace add owner/repo`.
+        if let Some(rest) = plugins_view::marketplace_alias(&invocation.args) {
+            let routed = commands::Invocation {
+                name: "marketplace".to_string(),
+                args: rest.to_string(),
+            };
+            return self.cmd_marketplace(&routed).await;
+        }
         let command = match plugins_view::parse_plugin(&invocation.args) {
             Ok(command) => command,
             Err(usage) => return self.notice(usage, NoticeLevel::Warning),
