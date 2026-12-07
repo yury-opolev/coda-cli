@@ -175,7 +175,7 @@ nothing.
 ### Settings
 
 Only the **user** settings file (`~/.coda/settings.json`) is read, so a project cannot point Coda
-at arbitrary directories:
+at arbitrary directories. Everything plugin-related lives under one `plugins` key:
 
 ```jsonc
 "plugins": {
@@ -183,16 +183,39 @@ at arbitrary directories:
   "paths": [ "D:/src/my-marketplace/plugins/owasp-pr-review" ],
   "marketplaces": {
     "local-dev": { "source": "directory", "path": "D:/src/my-marketplace" },
-    "team":      { "source": "git", "url": "https://github.com/org/plugins.git" }
-  }
+    "team":      { "source": "git", "url": "https://github.com/org/plugins.git", "ref": "v2" }
+  },
+  "management": "enabled"
 }
 ```
 
+| Key | Meaning |
+| --- | --- |
+| `enabled.<name>` | Explicit on/off for a plugin; always wins. |
+| `paths` | Plugin directories (or directories of plugin directories) loaded in place. |
+| `marketplaces.<id>` | `source: "directory"` with `path` (read in place), or `source: "git"` with `url` and an optional `ref` (branch or tag; cloned to `~/.coda/marketplaces/<id>`, `path` overrides the clone location). |
+| `management` | `"enabled"` (default) or `"disabled"`. When disabled, every plugin change (install, enable, update, approve, marketplace add/remove/update) is refused with `notAuthorized`; discovery is unaffected. The environment variable `CODA_PLUGIN_MANAGEMENT=disabled` has the same effect for one engine or command. |
+
 Enablement: an explicit `enabled` entry wins. Otherwise marketplace plugins are **off** until
 enabled (a marketplace is a catalogue — `coda plugin install <name>@<id>` enables one) and every
-other source is on. The legacy `~/.coda/plugin-state.json` lists written by the TUI's
-`/plugin enable|disable` are honoured when `enabled` has no entry. A disabled plugin is listed
-but contributes no component.
+other source is on. A disabled plugin is listed but contributes no component.
+
+**Legacy shapes and their migration.** Older TUIs wrote two shapes the engine now reads for
+compatibility and migrates explicitly:
+
+- top-level `"marketplaces": { "<id>": "<source>" }` — a directory, a git URL (optionally
+  `url#ref`) or a GitHub `owner/repo` — becomes `plugins.marketplaces.<id>` (`directory`, or `git`
+  with `url`/`ref`). An id already registered under `plugins.marketplaces` keeps its structured
+  entry and the legacy one is dropped. Sources Coda cannot use (for example an HTTP URL to a
+  `marketplace.json`) stay where they are and are reported as errors.
+- `~/.coda/plugin-state.json` `disabledPlugins` / `explicitlyEnabled` become
+  `plugins.enabled.<name> = false / true` unless an explicit entry exists; the two lists are then
+  removed from that file (other keys are kept).
+
+The migration runs before the first plugin change (any `coda plugin` command that writes), touches
+only these keys — unrelated settings are preserved by the locked delta writer — and every change is
+reported (`Migrated legacy settings: …` on the command line, `migrated` in results). Read-only
+commands never write; `coda plugin list` shows what a migration would do as `pending migration`.
 
 ### Manifest reference
 
@@ -267,10 +290,13 @@ to the processes those start. `${CLAUDE_SKILL_DIR}` expands to the skill's direc
 ## Marketplaces
 
 A marketplace is a directory (or git repository) that offers plugins. Register one with
-`coda plugin marketplace add <id> --path <dir>` or `--git <url>`, then enable a plugin from it with
-`coda plugin install <name>@<id>`. `coda plugin update` pulls git marketplaces. The TUI's
-`/marketplace` command manages the older `marketplaces` settings key and is unrelated to plugin
-loading.
+`coda plugin marketplace add <id> --path <dir>` or `--git <url|owner/repo> [--ref <ref>]`, then
+enable a plugin from it with `coda plugin install <name>@<id>` (the catalogue entry name or the
+plugin's own name). `coda plugin update` fetches git marketplaces. A catalogue that exists but is
+not valid JSON or has no `plugins` array is refused, as is a directory with neither a catalogue,
+`plugins/<name>/` plugin directories nor a root plugin. The TUI's `/marketplace` command still
+writes the legacy top-level `marketplaces` key; Coda reads and migrates it (see
+[Settings](#settings)).
 
 ---
 
@@ -330,7 +356,7 @@ engine instance. Everything else is the `coda plugin` command line:
 
 | Command | Effect |
 | --- | --- |
-| `coda plugin list [--json]` | Discovered plugins with source, root, state, trust, components and errors (`--json` prints the `plugins/list` result). |
+| `coda plugin list [--json]` | Discovered plugins with source, root, state, trust, components, unsupported manifest features and errors (`--json` prints the plugin inventory: `plugins`, `marketplaces`, `errors`, `management`, `migrationsPending`). |
 | `coda plugin install <path>` | Adds the directory to `plugins.paths` (loaded in place). |
 | `coda plugin install <git-url>[#ref]` | Clones into `~/.coda/plugins/<name>/` and writes `.coda-plugin.json` (`source`, `url`, `ref`, `commit`, `installedAt`, `contentHash`). |
 | `coda plugin install <name>@<marketplace>` | Enables a plugin a registered marketplace offers. |
@@ -338,11 +364,12 @@ engine instance. Everything else is the `coda plugin` command line:
 | `coda plugin update [<name>] [--yes]` | Fetches git installs to their ref's latest commit (updating the receipt) and pulls git marketplaces, then asks again for any executable component whose approval no longer matches. |
 | `coda plugin remove <name>` | Deletes a `~/.coda/plugins/` install, drops a `plugins.paths` reference, or disables a marketplace plugin. Project plugins are removed by deleting their directory. |
 | `coda plugin approve <name> [--yes]` | Shows and approves pending executable components. |
-| `coda plugin marketplace add <id> --path <dir> \| --git <url>` | Registers a marketplace (a git one is cloned). |
-| `coda plugin marketplace list \| remove <id> \| update [<id>]` | Lists, unregisters (deleting a clone) or pulls marketplaces. |
+| `coda plugin marketplace add <id> --path <dir> \| --git <url> [--ref <ref>]` | Registers a marketplace (a git one — URL or GitHub `owner/repo` — is cloned, at `--ref` when given). |
+| `coda plugin marketplace list \| remove <id> \| update [<id>]` | Lists, unregisters (deleting a clone) or fetches marketplaces. |
 
-All commands edit `~/.coda/settings.json` with locked delta writes and take effect in the next
-session.
+All commands go through the host's plugin service, edit `~/.coda/settings.json` with locked delta
+writes and take effect in the next session. Errors print `coda plugin: <message>` (and a hint) on
+stderr and exit with status 1.
 
 ### `/marketplace` command {#marketplace-command}
 

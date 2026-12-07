@@ -1899,7 +1899,9 @@ mod tests {
         );
         assert!(!env.coda.join("plugin-trust.json").exists());
 
-        let r = svc.approve("exec", &[pending.key.clone()]).unwrap();
+        let r = svc
+            .approve("exec", std::slice::from_ref(&pending.key))
+            .unwrap();
         assert_eq!(r.status, "approved");
         assert_eq!(
             r.approval.unwrap().approved,
@@ -1916,7 +1918,7 @@ mod tests {
         assert_eq!(status.trust, "pending");
         assert_ne!(status.pending_approval[0].key, pending.key);
         assert_eq!(
-            svc.approve("exec", &[pending.key.clone()])
+            svc.approve("exec", std::slice::from_ref(&pending.key))
                 .unwrap_err()
                 .kind,
             PluginErrorKind::ApprovalChanged
