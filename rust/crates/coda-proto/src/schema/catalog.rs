@@ -107,6 +107,17 @@ pub(super) fn document() -> Value {
         rpc(m::TASK_RESUME, Some("TaskIdParams"), Some("TaskControlResult"), S, S),
         rpc(m::SUSPEND_ALL_TASKS, None, Some("TaskBulkControlResult"), S, S),
         rpc(m::RESUME_ALL_TASKS, None, Some("TaskBulkControlResult"), S, S),
+        rpc(m::PLUGINS_INVENTORY, None, Some("PluginInventoryResult"), S, S),
+        rpc(m::PLUGINS_INSTALL, Some("PluginInstallParams"), Some("PluginOpResult"), S, S),
+        rpc(m::PLUGINS_ENABLE, Some("PluginNameParams"), Some("PluginOpResult"), S, S),
+        rpc(m::PLUGINS_DISABLE, Some("PluginNameParams"), Some("PluginOpResult"), S, S),
+        rpc(m::PLUGINS_UPDATE, Some("PluginUpdateParams"), Some("PluginOpResult"), S, S),
+        rpc(m::PLUGINS_REMOVE, Some("PluginNameParams"), Some("PluginOpResult"), S, S),
+        rpc(m::PLUGINS_APPROVE, Some("PluginApproveParams"), Some("PluginOpResult"), S, S),
+        rpc(m::MARKETPLACES_LIST, None, Some("MarketplaceListResult"), S, S),
+        rpc(m::MARKETPLACES_ADD, Some("MarketplaceAddParams"), Some("PluginOpResult"), S, S),
+        rpc(m::MARKETPLACES_UPDATE, Some("MarketplaceIdParams"), Some("PluginOpResult"), S, S),
+        rpc(m::MARKETPLACES_REMOVE, Some("MarketplaceIdParams"), Some("PluginOpResult"), S, S),
     ];
     let mut events: Vec<_> = [
         e::ASSISTANT_TEXT, e::ASSISTANT_TEXT_COMPLETE, e::THINKING, e::THINKING_COMPLETE,
@@ -153,7 +164,8 @@ pub(super) fn document() -> Value {
             "Legacy client writer/reader shapes retain compatibility defaults; shared DTOs are used by the current engine.",
             "Inspect ok as well as JSON-RPC errors: some legacy setters refuse through ok:false.",
             "Availability describes the implementation, not current credentials or provider connectivity.",
-            "plugins/list is a compatibility stub; skills/trust is always refused.",
+            "plugins/list reports the running engine's loaded plugins; plugins/inventory reports host-installed state; plugin changes apply to new engine instances.",
+            "Plugin and marketplace errors carry data { kind, hint? } (schemas/PluginErrorData.json); skills/trust is always refused.",
             "Question cancellation is a JSON-RPC error or cancelRequest, never an invented answer."
         ]
     })

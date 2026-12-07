@@ -215,6 +215,15 @@ An engine without `steering.images` ignores unknown fields, so a client must not
 | `session/resumeAllTasks` | `{}` | `{ ok, count }` |
 | `session/askAside` | `{ question }` | `{ ok, answer?, reason?, error? }` |
 | `session/prepareRestart` | `{ drainTimeoutMs?, reason?, deliveredCursor? }` | `{ ok, restartFile, drained, interruptedTasks, interruptedRequests, suspendedTasks }` |
+| `plugins/inventory` | `{}` | `PluginInventoryResult` `{ plugins[], marketplaces[], errors[], management, migrationsPending[] }` |
+| `plugins/install` | `{ source, approval?: "none" \| "prompt" }` | `PluginOpResult` |
+| `plugins/enable`, `plugins/disable`, `plugins/remove` | `{ name }` | `PluginOpResult` |
+| `plugins/update` | `{ name?, approval?: "none" \| "prompt" }` | `PluginOpResult` |
+| `plugins/approve` | `{ name, decision?: "approve" \| "deny" \| "prompt", keys?: string[] }` | `PluginOpResult` |
+| `marketplaces/list` | `{}` | `{ marketplaces: MarketplaceStatus[] }` |
+| `marketplaces/add` | `{ source, id?, ref?, kind?: "directory" \| "git" }` | `PluginOpResult` |
+| `marketplaces/update` | `{ id? }` | `PluginOpResult` |
+| `marketplaces/remove` | `{ id }` | `PluginOpResult` |
 
 **Initialization gate.** `session/getHistory`, `session/getPendingRequests`,
 `session/resolveRequest`, `session/cancelRequest`, `config/set`, the nine task controls
@@ -223,7 +232,9 @@ An engine without `steering.images` ignores unknown fields, so a client must not
 `session/askAside`, `session/prepareRestart` and `mcp/auth` require a completed
 `initialize` and otherwise return `-32011`. Read-only discovery — `session/listSessions`,
 `session/listTasks`, `config/describe`, `mcp/list`, `session/getState`, `session/getEvents` — is valid **before**
-`initialize`, so a client can choose a session before resuming one. Every route that shipped
+`initialize`, so a client can choose a session before resuming one. The `plugins/*` and
+`marketplaces/*` management methods act on the engine host rather than on a session and are
+valid before `initialize` too. Every route that shipped
 before this contract keeps exactly the behaviour it had; the gate is not retrofitted.
 
 **Task discovery.** `session/listTasks` reads the current Rust engine's authoritative
@@ -427,8 +438,10 @@ keys `describe` reports as `mutable: true` (`model`, `effort`, `permissionMode`,
 `systemPrompt`), delegates each to the same validated method the dedicated RPC uses, and reports
 `effective` by **reading the engine back** — never by echoing the request. An immutable key is
 refused with the same reason `config/describe` gives, so the two cannot drift apart. Coda never
-writes a client's `.mcp.json`, plugin or marketplace files: those stay read-only here and remain
-local maintenance UX on the machine that owns them.
+writes a client's `.mcp.json`. Plugins and marketplaces are not `config/set` keys either: they
+are changed on the engine host through the `plugins/*` and `marketplaces/*` methods
+([Plugin and marketplace management](#plugin-and-marketplace-management-rust)), and the changes
+apply to new engine instances.
 
 **`mcp/list` is read-only and performs no probe.** It reports names, scope, transport, a
 sanitised target label, the *configured* state (`enabled`/`disabled`/`shadowed`) and the
@@ -456,6 +469,61 @@ failed sign-ins answer `ok: false` with an actionable `message`. Every `message`
 like `lastError` (credentials, URL queries and configured values are masked); an engine without an MCP
 manager answers `-32600` "MCP is not running in this engine". Login may take minutes (it waits
 for the user), so clients should use a long request timeout.
+
+### Plugin and marketplace management (Rust)
+
+Capabilities `plugins.management` and `marketplaces.management`. These methods change the
+**engine host's** plugin home (`CODA_HOME`, normally `~/.coda`) through the same host-owned
+service the `coda plugin` CLI and the assistant's `plugin_manage` tool use — never a client's
+filesystem. They are valid before `initialize`. `plugins/list` is unchanged: it reports what
+*this* engine loaded at startup; `plugins/inventory` reports what is installed on the host.
+
+| Method | Effect |
+|---|---|
+| `plugins/inventory` | Every discovered plugin (`PluginStatus`: name, version, source, root, `enabled`, `trust`, `pendingApproval[]` with approval keys, components, `unsupported`, `errors`, `origin`, `loaded`, `loadedVersion`, `requiresNewEngine`), every registered marketplace with its catalog entries, discovery errors, the `management` policy and `migrationsPending`. Never writes. |
+| `plugins/install` | `source` is a local plugin directory (registered **in place**, never copied), a git URL (`url[#ref]`, cloned into `~/.coda/plugins/<name>`) or `name@marketplace` (enabled from a registered marketplace). |
+| `plugins/enable` / `plugins/disable` | Set `plugins.enabled.<name>`. |
+| `plugins/update` | Fetch git installs made by Coda (one, or all without `name`) and re-evaluate their approvals. |
+| `plugins/remove` | Delete a Coda git install, drop a path reference, or disable a marketplace plugin. Hand-placed and project plugins are never deleted (`unsupported` error naming the directory). |
+| `plugins/approve` | `decision: "approve"` records exactly the `keys` the user was shown (required; a key that is no longer pending is `approvalChanged` and nothing is recorded); `"deny"` records nothing; `"prompt"` asks the user (below). |
+| `marketplaces/list` | `{ marketplaces }`. |
+| `marketplaces/add` | `source` is a directory (read in place), a git URL or a GitHub `owner/repo` (cloned under `~/.coda/marketplaces/<id>`); `kind` forces `directory` or `git`. Catalogs are read from `.claude-plugin/marketplace.json` or `.github/plugin/marketplace.json`. |
+| `marketplaces/update` | Refresh git marketplaces (one, or all without `id`). |
+| `marketplaces/remove` | Unregister; only Coda's own clone is deleted. |
+
+Every mutating method returns a `PluginOpResult`: `{ operation, status, plugin?, plugins[],
+marketplace?, approval?: { state, pending[], approved[] }, warnings[], migrated[], reload:
+{ required, reason?, how? } }`.
+
+**Approval is never implicit.** Executable components (MCP and LSP servers, hooks) need the
+user's explicit approval. With `approval: "none"` (the default) an install or update that leaves
+components pending answers `status: "approvalRequired"` with each pending component and its
+approval key. With `approval: "prompt"` (and `plugins/approve` with `decision: "prompt"`) the
+engine sends an ordinary `request/question` (options `Approve` / `Deny`) naming the plugin, its
+source and each pending component with its definition. Because it is a normal reverse request,
+`session/getPendingRequests`, `session/resolveRequest`, `session/cancelRequest` and a client
+disconnect all apply. Answering `Approve` approves exactly the components shown (`status:
+"approved"`, `approval.state` `approved` or `partial`); any other answer, a JSON-RPC error reply
+or `session/cancelRequest` is a dismissal (`denied`); a disconnect, timeout or malformed reply is
+`cancelled`. Denied and cancelled record nothing, and the install or update itself stands.
+
+**Errors** carry `data: { kind, hint? }` (`schemas/PluginErrorData.json`). `kind` is one of
+`invalidParams` (`-32602`), `notAuthorized` (`-32001`), or — all `-32000` — `unknownPlugin`,
+`unknownMarketplace`, `invalidCatalog`, `unsupportedSource`, `git` (clone/fetch failures; Coda
+never prompts for credentials), `conflict`, `unsupported`, `approvalChanged`, `io`.
+
+**Policy.** Changes are refused with `notAuthorized` when the host's user settings say
+`plugins.management` is anything other than `"enabled"` (absent means enabled) or the engine runs
+with `CODA_PLUGIN_MANAGEMENT=disabled`; nothing is written. An engine started without a plugin
+home (embedders, tests) answers every management method with `-32000`, `data.kind:
+"unsupported"`. A draining engine refuses changes with `-32016` (`restart pending`); the read-only
+methods keep answering.
+
+**Reload.** Plugins are discovered when an engine starts; nothing is hot-reloaded.
+`reload.required` and the inventory's `requiresNewEngine` / `loaded` say whether this engine runs
+the current state. To load a change, start a new engine for the session: `session/prepareRestart`
+then `initialize { restore }` on the new engine, or start a new engine with the session id. Never
+treat a plugin as active until `plugins/inventory` reports `loaded: true` on the engine in use.
 
 **`config/describe` names the authority for open value sets.** Where the accepted values are
 provider- or model-dependent, the entry carries `allowedValuesFrom` — the RPC that owns the live

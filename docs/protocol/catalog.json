@@ -498,6 +498,105 @@
       "resultContract": "sharedServerDto",
       "requiresInitialize": true,
       "availability": "reusable"
+    },
+    {
+      "method": "plugins/inventory",
+      "paramsSchema": null,
+      "resultSchema": "schemas/PluginInventoryResult.json",
+      "paramsContract": null,
+      "resultContract": "sharedServerDto",
+      "requiresInitialize": false,
+      "availability": "reusable"
+    },
+    {
+      "method": "plugins/install",
+      "paramsSchema": "schemas/PluginInstallParams.json",
+      "resultSchema": "schemas/PluginOpResult.json",
+      "paramsContract": "sharedParser",
+      "resultContract": "sharedServerDto",
+      "requiresInitialize": false,
+      "availability": "reusable"
+    },
+    {
+      "method": "plugins/enable",
+      "paramsSchema": "schemas/PluginNameParams.json",
+      "resultSchema": "schemas/PluginOpResult.json",
+      "paramsContract": "sharedParser",
+      "resultContract": "sharedServerDto",
+      "requiresInitialize": false,
+      "availability": "reusable"
+    },
+    {
+      "method": "plugins/disable",
+      "paramsSchema": "schemas/PluginNameParams.json",
+      "resultSchema": "schemas/PluginOpResult.json",
+      "paramsContract": "sharedParser",
+      "resultContract": "sharedServerDto",
+      "requiresInitialize": false,
+      "availability": "reusable"
+    },
+    {
+      "method": "plugins/update",
+      "paramsSchema": "schemas/PluginUpdateParams.json",
+      "resultSchema": "schemas/PluginOpResult.json",
+      "paramsContract": "sharedParser",
+      "resultContract": "sharedServerDto",
+      "requiresInitialize": false,
+      "availability": "reusable"
+    },
+    {
+      "method": "plugins/remove",
+      "paramsSchema": "schemas/PluginNameParams.json",
+      "resultSchema": "schemas/PluginOpResult.json",
+      "paramsContract": "sharedParser",
+      "resultContract": "sharedServerDto",
+      "requiresInitialize": false,
+      "availability": "reusable"
+    },
+    {
+      "method": "plugins/approve",
+      "paramsSchema": "schemas/PluginApproveParams.json",
+      "resultSchema": "schemas/PluginOpResult.json",
+      "paramsContract": "sharedParser",
+      "resultContract": "sharedServerDto",
+      "requiresInitialize": false,
+      "availability": "reusable"
+    },
+    {
+      "method": "marketplaces/list",
+      "paramsSchema": null,
+      "resultSchema": "schemas/MarketplaceListResult.json",
+      "paramsContract": null,
+      "resultContract": "sharedServerDto",
+      "requiresInitialize": false,
+      "availability": "reusable"
+    },
+    {
+      "method": "marketplaces/add",
+      "paramsSchema": "schemas/MarketplaceAddParams.json",
+      "resultSchema": "schemas/PluginOpResult.json",
+      "paramsContract": "sharedParser",
+      "resultContract": "sharedServerDto",
+      "requiresInitialize": false,
+      "availability": "reusable"
+    },
+    {
+      "method": "marketplaces/update",
+      "paramsSchema": "schemas/MarketplaceIdParams.json",
+      "resultSchema": "schemas/PluginOpResult.json",
+      "paramsContract": "sharedParser",
+      "resultContract": "sharedServerDto",
+      "requiresInitialize": false,
+      "availability": "reusable"
+    },
+    {
+      "method": "marketplaces/remove",
+      "paramsSchema": "schemas/MarketplaceIdParams.json",
+      "resultSchema": "schemas/PluginOpResult.json",
+      "paramsContract": "sharedParser",
+      "resultContract": "sharedServerDto",
+      "requiresInitialize": false,
+      "availability": "reusable"
     }
   ],
   "serverRequests": [
@@ -807,7 +906,8 @@
     "Legacy client writer/reader shapes retain compatibility defaults; shared DTOs are used by the current engine.",
     "Inspect ok as well as JSON-RPC errors: some legacy setters refuse through ok:false.",
     "Availability describes the implementation, not current credentials or provider connectivity.",
-    "plugins/list is a compatibility stub; skills/trust is always refused.",
+    "plugins/list reports the running engine's loaded plugins; plugins/inventory reports host-installed state; plugin changes apply to new engine instances.",
+    "Plugin and marketplace errors carry data { kind, hint? } (schemas/PluginErrorData.json); skills/trust is always refused.",
     "Question cancellation is a JSON-RPC error or cancelRequest, never an invented answer."
   ]
 }

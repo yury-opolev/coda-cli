@@ -73,7 +73,11 @@ might infer from its name. Unsupported operations are listed separately.
 | `hooks/trust` | Reusable | Apply the engine's hook trust operation; caller authorization must be supplied by the external control plane. |
 | `skills/list` | Reusable | Discover skills on the engine host. |
 | `skills/trust` | Unsupported | Always refused in serve mode. |
-| `plugins/list` | Reusable | Installed-plugin inventory: name, version, source, root, enabled, trust state, contributed components, pending approvals and per-plugin errors (see [skills-and-plugins](../skills-and-plugins.md#serve-protocol)). |
+| `plugins/list` | Reusable | Plugins this engine loaded at startup: name, version, source, root, enabled, trust state, contributed components, pending approvals and per-plugin errors (see [skills-and-plugins](../skills-and-plugins.md#serve-protocol)). Host-installed state that may need a new engine is `plugins/inventory`. |
+| `plugins/inventory` | Reusable | Everything installed and registered on the engine host, with `loaded` / `requiresNewEngine` against this engine's startup set, the management policy and pending legacy migrations. Never writes. Available before initialize. |
+| `plugins/install`, `plugins/enable`, `plugins/disable`, `plugins/update`, `plugins/remove` | Reusable | Change the engine host's plugins (a directory registered in place, a git URL, or `name@marketplace`). Results are `PluginOpResult` with `approval` and `reload`; executable components are never approved implicitly (`approval: "prompt"` asks through `request/question`). Changes apply to new engine instances. Refused with `-32016` while draining. Available before initialize. See [Plugin and marketplace management](../serve-protocol.md#plugin-and-marketplace-management-rust). |
+| `plugins/approve` | Reusable | Approve exactly the pending component `keys` the user was shown, deny, or prompt the user. A changed definition is `approvalChanged` and records nothing. |
+| `marketplaces/list`, `marketplaces/add`, `marketplaces/update`, `marketplaces/remove` | Reusable | Register directory (in place) or git marketplaces (`.claude-plugin/marketplace.json` or `.github/plugin/marketplace.json`) on the engine host. Available before initialize. |
 | `session/pendingMessages` | Reusable | Non-destructive recovery of engine-owned background notifications (`notify_user`, Stage 2). Available before initialize; see [Background notifications](#background-notifications-notify_user). |
 | `session/backgroundAll`, `task/background` | Reusable | Stop *waiting* on foreground tasks (all, or one); the work keeps running and reports later. Requires initialize. |
 | `session/stopAllTasks`, `task/stop` | Reusable | Stop running tasks and their process trees. Requires initialize. |
@@ -89,6 +93,11 @@ require completed initialization. Read-only discovery does not. Legacy
 routes retain their compatibility parsing; new query routes reject malformed
 recognized fields instead of silently dropping fences. Unknown additive
 fields are tolerated.
+
+Plugin and marketplace errors carry `data: { kind, hint? }`
+(`schemas/PluginErrorData.json`): `notAuthorized` is `-32001`,
+`invalidParams` is `-32602`, every other kind is `-32000`. An engine without a
+plugin home answers those methods with `data.kind: "unsupported"`.
 
 Engine-specific JSON-RPC error codes: `-32002` (session not found),
 `-32010` (engine instance changed),

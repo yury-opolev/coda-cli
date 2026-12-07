@@ -123,6 +123,17 @@ pub fn capability_catalog() -> HashMap<String, CapabilityEntry> {
     // `initialize { restore }` (or `coda serve --restore`) applies.
     m.insert("session.plannedRestart".into(), CapabilityEntry::supported());
 
+    // ── Plugin and marketplace management ────────────────────────────────
+    // `plugins/inventory|install|enable|disable|update|remove|approve` and
+    // `marketplaces/list|add|update|remove` act on the *engine host's* plugin
+    // home through the host-owned `PluginService` (never a client's
+    // filesystem). Executable components are never approved implicitly, and
+    // changes apply to new engine instances. A host started without a plugin
+    // home (embedders, tests) answers them with `data.kind = "unsupported"`;
+    // a host whose settings disable management answers `notAuthorized`.
+    m.insert("plugins.management".into(), CapabilityEntry::supported());
+    m.insert("marketplaces.management".into(), CapabilityEntry::supported());
+
     // ── Presentation timeline ────────────────────────────────────────────
     // Task completions and passive notifications as engine-owned records
     // anchored to the committed conversation: `session/getHistory`
@@ -165,14 +176,6 @@ pub fn capability_catalog() -> HashMap<String, CapabilityEntry> {
     m.insert(
         "config.mcpWrite".into(),
         CapabilityEntry::unsupported("Coda never writes a remote client's filesystem"),
-    );
-    m.insert(
-        "config.pluginInstall".into(),
-        CapabilityEntry::unsupported("local maintenance UX only, client-side"),
-    );
-    m.insert(
-        "config.marketplace".into(),
-        CapabilityEntry::unsupported("local maintenance UX only, client-side"),
     );
     m.insert(
         "config.appearance".into(),
@@ -225,6 +228,15 @@ pub fn capability_catalog() -> HashMap<String, CapabilityEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plugin and marketplace management moved onto the engine host; the
+    /// old "client-side only" refusals must not contradict it.
+    #[test]
+    fn plugin_management_supersedes_the_client_side_refusals() {
+        let catalog = capability_catalog();
+        assert!(!catalog.contains_key("config.pluginInstall"));
+        assert!(!catalog.contains_key("config.marketplace"));
+    }
 
     #[test]
     fn every_capability_has_a_reason_when_unsupported() {
@@ -299,8 +311,6 @@ mod tests {
             "state.sectionFilter",
             "requests.callCorrelation",
             "config.mcpWrite",
-            "config.pluginInstall",
-            "config.marketplace",
             "config.appearance",
             "auth.remoteClient",
         ] {
@@ -332,6 +342,8 @@ mod tests {
             "schedules.bounds",
             "tasks.suspend",
             "session.plannedRestart",
+            "plugins.management",
+            "marketplaces.management",
         ] {
             assert!(catalog[name].supported, "{name} is implemented and must be advertised");
             assert!(catalog[name].reason.is_none(), "{name} is supported; no excuse needed");
@@ -387,6 +399,17 @@ mod tests {
             ("mcp.auth", coda_proto::messages::method::MCP_AUTH),
             ("tasks.suspend", coda_proto::messages::method::TASK_SUSPEND),
             ("session.plannedRestart", coda_proto::messages::method::PREPARE_RESTART),
+            ("plugins.management", coda_proto::messages::method::PLUGINS_INVENTORY),
+            ("plugins.management", coda_proto::messages::method::PLUGINS_INSTALL),
+            ("plugins.management", coda_proto::messages::method::PLUGINS_ENABLE),
+            ("plugins.management", coda_proto::messages::method::PLUGINS_DISABLE),
+            ("plugins.management", coda_proto::messages::method::PLUGINS_UPDATE),
+            ("plugins.management", coda_proto::messages::method::PLUGINS_REMOVE),
+            ("plugins.management", coda_proto::messages::method::PLUGINS_APPROVE),
+            ("marketplaces.management", coda_proto::messages::method::MARKETPLACES_LIST),
+            ("marketplaces.management", coda_proto::messages::method::MARKETPLACES_ADD),
+            ("marketplaces.management", coda_proto::messages::method::MARKETPLACES_UPDATE),
+            ("marketplaces.management", coda_proto::messages::method::MARKETPLACES_REMOVE),
         ];
         let catalog = capability_catalog();
         for (capability, method) in routed {

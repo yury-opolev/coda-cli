@@ -102,6 +102,11 @@ pipe/socket transport is used, it MUST carry `apiKey`. Only one turn runs at a t
 busy returns a JSON-RPC error. Images are input-only, base64, ≤ 5 MB each, of type
 `image/png|jpeg|gif|webp`.
 
+Plugins and marketplaces on the engine host are managed with `plugins/inventory`, `plugins/install`,
+`plugins/enable`, `plugins/disable`, `plugins/update`, `plugins/remove`, `plugins/approve` and
+`marketplaces/list|add|update|remove` (approval modes, error kinds, policy and reload guidance:
+[Plugin and marketplace management](serve-protocol.md#plugin-and-marketplace-management-rust)).
+
 #### Prompt persistence and scheduling
 
 On a resumed session, startup prompt metadata wins over persisted metadata, which wins over the
