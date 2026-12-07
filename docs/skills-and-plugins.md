@@ -336,9 +336,9 @@ prompt (a credential helper with stored credentials, or an ssh agent).
 
 A catalogue that exists but is
 not valid JSON or has no `plugins` array is refused, as is a directory with neither a catalogue,
-`plugins/<name>/` plugin directories nor a root plugin. The TUI's `/marketplace` command still
-writes the legacy top-level `marketplaces` key; Coda reads and migrates it (see
-[Settings](#settings)).
+`plugins/<name>/` plugin directories nor a root plugin. A legacy top-level `marketplaces` key
+(written by older TUIs) is still read and migrated (see [Settings](#settings)); the TUI's
+`/marketplace` command now registers marketplaces through the engine like everything else.
 
 ---
 
@@ -387,12 +387,35 @@ Coda never silently runs third-party code:
 ### `/plugin` command {#plugin-command}
 
 ```
-/plugin [list | info <name> | enable <name> | disable <name>]
+/plugin [list | info <name> | install <source> | enable <name> | disable <name>
+         | update [<name>] | remove <name> | approve <name> [--yes] | deny <name> | reload]
 ```
 
-`list` shows each plugin's version, source, state, component counts and pending approvals (from
-`plugins/list`); `enable`/`disable` write `~/.coda/plugin-state.json` and apply to the next
-engine instance. Everything else is the `coda plugin` command line:
+Every subcommand calls the engine's plugin methods (`plugins/inventory`, `plugins/install`, …), so
+the change is made by the **engine host's** plugin service — the same one `coda plugin` uses — and
+nothing is written on the machine running the TUI. It therefore works identically for a local
+engine and an API-only (remote) one: a remote engine changes its own host's `~/.coda`.
+
+| Subcommand | Effect |
+| --- | --- |
+| _(none)_ / `list` | Installed plugins on the engine host (`plugins/inventory`): name, version, source, enabled/disabled, trust with the pending component labels, unsupported manifest features and errors. A plugin the running engine has not loaded is marked `installed — not loaded until /plugin reload`; plugins the engine loaded but that are gone on disk are listed too. |
+| `info <name>` | Full status: origin (url, ref, commit, marketplace), components, and every pending executable component with its definition. |
+| `install <source>` | `<name>@<marketplace>`, a git URL (`url[#ref]`) or a directory on the engine host. Never prompts: pending executable components are listed with the exact `/plugin approve <name> --yes` to run. |
+| `enable <name>` / `disable <name>` | Sets `plugins.enabled.<name>` on the engine host. |
+| `update [<name>]` | Fetches git installs (all when no name); components whose approval no longer matches are reported pending again. |
+| `remove <name>` | Removes a git install Coda made, drops a path reference, or disables a marketplace plugin. |
+| `approve <name>` | Shows the pending components with their full definitions; nothing is approved. |
+| `approve <name> --yes` | Re-reads the pending components, shows them, and approves exactly those keys. If they changed in between, the engine refuses (`approvalChanged`) and nothing is approved. |
+| `deny <name>` | Declines the pending components; nothing is recorded and they never run. |
+| `reload` | Restarts the engine on this same saved conversation (the `/resume` machinery) so plugin changes load, then reports which plugins the new engine loaded. Refused while a turn is running. A conversation with no messages has never been saved, so there is nothing to restart on: send a message first. |
+
+Each result says what happened (for example `Installed alpha 1.2.3 from marketplace m.`), any
+warnings and migrated legacy settings, and — when a new engine is needed — `Run /plugin reload to
+start a new engine on this conversation.` Nothing is ever reloaded automatically. Engine refusals
+are shown as errors with the message, the error kind (for example `[unknownPlugin]`,
+`[notAuthorized]` when `plugins.management` is disabled on the host) and the engine's hint.
+
+The command line equivalent is `coda plugin`:
 
 ### `coda plugin` command line {#coda-plugin-cli}
 
@@ -415,13 +438,22 @@ stderr and exit with status 1.
 
 ### `/marketplace` command {#marketplace-command}
 
-See [Marketplaces](#marketplaces).
+```
+/marketplace [list | add <source> [--id <id>] [--ref <ref>] [--path | --git] | update [<id>] | remove <id>]
+```
+
+Like `/plugin`, every subcommand is carried out by the engine host (`marketplaces/list`,
+`marketplaces/add`, `marketplaces/update`, `marketplaces/remove`); nothing is written locally, so
+it works the same for local and remote engines. `list` shows each marketplace's kind, location
+and the plugins it offers (with the `/plugin install <name>@<id>` to run). `add` registers a
+directory (`--path`, read in place) or a git URL / `owner/repo` (`--git`, cloned on the engine
+host); without a flag the source's shape decides. Quote a path that contains spaces. `browse` and
+`search` are not available yet; use `/marketplace list`. See [Marketplaces](#marketplaces).
 
 ### Interactive browsers
 
-Typing `/skills` or `/plugin` with **no arguments** opens an interactive overlay instead of listing
-to the transcript. Any subcommand (e.g. `/skills list`, `/plugin info foo`) goes through the normal
-command path.
+Typing `/skills` or `/plugins` opens an interactive overlay instead of listing to the transcript.
+Subcommands (e.g. `/plugin list`, `/plugin info foo`) go through the normal command path.
 
 **Skills browser** (`/skills`):
 
@@ -433,15 +465,17 @@ command path.
 | `r` | Reload skills. |
 | Esc | Return to the list from detail, then close. |
 
-**Plugins browser** (`/plugin`):
+**Plugins browser** (`/plugins`, the plugins this engine loaded):
 
 | Key | Action |
 | --- | --- |
 | ↑ / ↓ | Move selection. |
 | Enter | Open the detail view (version, enabled, trust, external state). |
-| Space | Toggle the selected plugin enabled/disabled. |
-| `u` | Update the selected plugin. |
+| Space | Enable or disable the selected plugin on the engine host (`plugins/enable` / `plugins/disable`, decided from its installed state). |
+| `u` | Update the selected plugin on the engine host (`plugins/update`). |
 | Esc | Return to the list from detail, then close. |
+
+Both report the result like `/plugin` and take effect after `/plugin reload`.
 
 ---
 

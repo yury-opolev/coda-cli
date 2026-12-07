@@ -847,6 +847,40 @@ fn the_local_maintenance_gate_is_never_derived_from_the_engine() {
         }
     }
 }
+/// Plugins and marketplaces are the engine host's to change.
+///
+/// The client once wrote `plugin-state.json` and the legacy `marketplaces`
+/// key itself and ran `git pull` in plugin directories, which a remote engine
+/// never saw. Every change now goes through the engine's `plugins/*` and
+/// `marketplaces/*` methods; these needles are the shapes the removed writers
+/// had. `/diff` legitimately runs git, and only from the session commands.
+#[test]
+fn plugin_state_is_changed_only_through_the_engine() {
+    const GIT_ALLOWED: &str = "app/slash/session.rs";
+    let mut offenders: Vec<String> = Vec::new();
+    for (path, source) in sources() {
+        let unix = path.replace('\\', "/");
+        let code = without_comments(&without_test_modules(&source));
+        for (index, line) in code.lines().enumerate() {
+            for needle in ["plugin-state.json", "PluginState", "add_marketplace", "remove_marketplace"] {
+                if line.contains(needle) {
+                    offenders.push(format!("{path}:{} uses {needle}", index + 1));
+                }
+            }
+            let runs_git = line.replace(' ', "").contains("Command::new(\"git\"");
+            if runs_git && !unix.ends_with(GIT_ALLOWED) {
+                offenders.push(format!("{path}:{} runs git", index + 1));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "the TUI changes plugin or marketplace state itself:\n{}\n\
+         Call plugins/* and marketplaces/* on the engine instead.",
+        offenders.join("\n")
+    );
+}
+
 /// Both launchers reach the preflight **before** they spawn an engine.
 ///
 /// The behaviour is tested for real against the shared seam

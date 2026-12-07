@@ -1457,16 +1457,8 @@ impl App {
             // no kind to look up and nothing to forget.
             SurfaceAction::SwitchModel(id) => self.switch_model(&id).await,
             SurfaceAction::ResumeSession(id) => self.resume_to_session(id).await,
-            SurfaceAction::TogglePlugin(id) => {
-                if self.allow_local_maintenance("Plugin management") {
-                    self.toggle_plugin(&id).await
-                }
-            }
-            SurfaceAction::UpdatePlugin(id) => {
-                if self.allow_local_maintenance("Plugin management") {
-                    self.update_plugin(&id).await
-                }
-            }
+            SurfaceAction::TogglePlugin(id) => self.toggle_plugin(&id).await,
+            SurfaceAction::UpdatePlugin(id) => self.update_plugin(&id).await,
             SurfaceAction::ToggleMcp(id) => {
                 if self.allow_local_maintenance("MCP server configuration") {
                     self.toggle_mcp(&id).await

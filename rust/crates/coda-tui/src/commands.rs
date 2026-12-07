@@ -283,15 +283,15 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "marketplace",
         aliases: &[],
-        args: "[list | add <source> | remove <name>]",
-        summary: "Manage plugin marketplaces.",
+        args: "[list | add <source> | update [<id>] | remove <id>]",
+        summary: "Manage the engine host's plugin marketplaces.",
         scope: Scope::Local,
     },
     CommandSpec {
         name: "plugin",
         aliases: &[],
-        args: "[list | info <name> | enable <name> | disable <name>]",
-        summary: "Manage plugins: list, enable, disable.",
+        args: "[list | install <source> | approve <name> | reload | …]",
+        summary: "Manage the engine host's plugins (see /help plugin).",
         scope: Scope::Local,
     },
     CommandSpec {
@@ -458,6 +458,10 @@ pub fn help(topic: Option<&str>) -> String {
                 if !spec.aliases.is_empty() {
                     out.push_str(&format!("\n  aliases: {}", spec.aliases.join(", ")));
                 }
+                if let Some(details) = details(spec.name) {
+                    out.push('\n');
+                    out.push_str(details);
+                }
                 out
             }
             None => format!("Unknown command: /{topic}"),
@@ -481,6 +485,34 @@ pub fn help(topic: Option<&str>) -> String {
     }
     out.push_str("\nAnything else is sent to the agent.");
     out
+}
+
+/// Subcommand reference shown by `/help <command>` for commands with more
+/// subcommands than fit on one usage line.
+fn details(name: &str) -> Option<&'static str> {
+    match name {
+        "plugin" => Some(
+            "  list                     installed plugins on the engine host, marked against this engine
+  info <name>              version, origin, components and pending approvals
+  install <source>         <name>@<marketplace>, a git URL (url[#ref]) or a directory
+  enable <name>            enable an installed plugin
+  disable <name>           disable an installed plugin
+  update [<name>]          fetch git installs (all when no name)
+  remove <name>            remove or disable a plugin
+  approve <name> [--yes]   review pending executable components; --yes approves exactly those
+  deny <name>              decline pending components (nothing is recorded)
+  reload                   restart the engine on this conversation to load plugin changes
+  Changes are made by the engine host and load in a new engine (/plugin reload).",
+        ),
+        "marketplace" => Some(
+            "  list                     registered marketplaces and the plugins they offer
+  add <source> [--id <id>] [--ref <ref>] [--path | --git]
+                           register a directory, git URL or owner/repo
+  update [<id>]            fetch git marketplaces (all when no id)
+  remove <id>              unregister a marketplace",
+        ),
+        _ => None,
+    }
 }
 
 /// Parses a `/tools` argument into a display mode.

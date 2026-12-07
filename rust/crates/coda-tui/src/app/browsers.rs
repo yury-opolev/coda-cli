@@ -10,7 +10,7 @@ use coda_proto::messages::{self, method};
 
 use super::App;
 use crate::browsers as rows;
-use crate::config::{PluginState, Settings};
+use crate::config::Settings;
 use crate::config;
 use crate::overlay::Browser;
 use crate::surface::browser::{BrowserKind, BrowserSurface, RowActions};
@@ -294,35 +294,20 @@ impl App {
         }
     }
 
-    /// Enables or disables an installed plugin.
+    /// Enables or disables an installed plugin on the engine host, deciding
+    /// from its current installed state (not from what this engine loaded).
     pub(super) async fn toggle_plugin(&mut self, id: &str) {
-        // Plugin state lives in a JSON file; read and write are blocking I/O
-        // that must not block the async runtime.
-        let paths = self.paths.clone();
-        let id_owned = id.to_string();
-        let result = tokio::task::spawn_blocking(move || -> Result<bool, config::ConfigError> {
-            let mut state = PluginState::load(&paths)?;
-            let enabled = state.is_disabled(&id_owned); // toggling to this
-            state.set_enabled(&id_owned, enabled);
-            state.save()?;
-            Ok(enabled)
-        })
-        .await;
-
-        match result {
-            Ok(Ok(enabled)) => {
-                let word = if enabled { "Enabled" } else { "Disabled" };
-                self.notice(
-                    format!("{word} plugin {id}. Restart the engine to apply."),
-                    NoticeLevel::Info,
-                );
-                self.reload_browser().await;
-            }
-            Ok(Err(error)) => self.notice(
-                format!("Could not update plugin state: {error}"),
-                NoticeLevel::Error,
-            ),
-            Err(_) => self.notice("Plugin state write was interrupted.", NoticeLevel::Error),
+        let Some(plugin) = self.installed_plugin("Toggling a plugin", id).await else {
+            return;
+        };
+        let (what, rpc_method) = if plugin.enabled {
+            ("/plugin disable", method::PLUGINS_DISABLE)
+        } else {
+            ("/plugin enable", method::PLUGINS_ENABLE)
+        };
+        let params = serde_json::json!({ "name": plugin.name });
+        if self.plugin_change(what, rpc_method, params).await.is_ok() {
+            self.reload_browser().await;
         }
     }
 
@@ -624,50 +609,16 @@ impl App {
         }
     }
 
-    /// Updates a git-installed plugin by pulling in its directory.
-    ///
-    /// The engine has no update RPC, but plugins live in known directories, so
-    /// the update is a plain `git pull` the front-end can run itself.
+    /// Updates a plugin through the engine host's plugin service, which
+    /// fetches git installs and reports anything that needs approval again.
     pub(super) async fn update_plugin(&mut self, name: &str) {
-        let candidates = [
-            self.paths.project_root.join(".coda").join("plugins").join(name),
-            self.paths.user_root.join("plugins").join(name),
-        ];
-
-        let Some(directory) = candidates.into_iter().find(|p| p.join(".git").is_dir()) else {
-            return self.notice(
-                format!("{name} is not a git-installed plugin, so there is nothing to update."),
-                NoticeLevel::Warning,
-            );
-        };
-
-        let output = tokio::process::Command::new("git")
-            .arg("pull")
-            .arg("--ff-only")
-            .current_dir(&directory)
-            .output()
-            .await;
-
-        match output {
-            Ok(output) if output.status.success() => {
-                let summary = String::from_utf8_lossy(&output.stdout);
-                self.notice(
-                    format!("Updated {name}: {}", summary.trim()),
-                    NoticeLevel::Info,
-                );
-                self.reload_browser().await;
-            }
-            Ok(output) => self.notice(
-                format!(
-                    "Could not update {name}: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-                NoticeLevel::Error,
-            ),
-            Err(error) => self.notice(
-                format!("Could not run git: {error}"),
-                NoticeLevel::Error,
-            ),
+        let params = serde_json::json!({ "name": name, "approval": "none" });
+        if self
+            .plugin_change("/plugin update", method::PLUGINS_UPDATE, params)
+            .await
+            .is_ok()
+        {
+            self.reload_browser().await;
         }
     }
 }
