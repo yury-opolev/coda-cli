@@ -181,10 +181,8 @@ for limits, failure behavior, and compatibility with older logging flags.
   bypass mode, and an autonomous **goal
   loop** that keeps working until a judge says the goal is met. Plus automatic
   history **compaction**, output-style personas, and a plugin/skills marketplace.
-  See [`docs/skills-and-plugins.md`](docs/skills-and-plugins.md) for authoring skills and plugins.
-  Claude-format plugins (`.claude-plugin/plugin.json`) load in place from `~/.coda/plugins/`,
-  `<project>/.coda/plugins/`, settings `plugins.paths` and directory/git marketplaces; manage them
-  with `coda plugin list | install | enable | disable | update | remove | approve | marketplace`.
+  See [`docs/skills-and-plugins.md`](docs/skills-and-plugins.md) for authoring skills and plugins,
+  and [Plugins and marketplaces](#plugins-and-marketplaces) below for installing them.
 - **Programmatic access** — Rust `coda serve` exposes the agent over bidirectional
   JSON-RPC on stdio, streaming progress and requesting permission or clarification.
   The .NET [`Coda.Client`](src/Coda.Client) SDK drives it out-of-process.
@@ -193,6 +191,35 @@ Coda is its own product, independent of any vendor's official CLI.
 
 > **Platform note:** the Rust engine and TUI use DPAPI credential storage on
 > Windows and encrypted-file storage on other platforms.
+
+## Plugins and marketplaces
+
+Coda installs Claude Code and GitHub Copilot CLI plugins and marketplaces natively. Every change
+is made by the **engine host's** plugin service (in `~/.coda`, honouring `CODA_HOME`), so the
+TUI, the command line, serve clients and the assistant all behave the same:
+
+- **TUI:** `/marketplace add <owner/repo | git-url | dir>`, `/plugin install <name>@<marketplace>`
+  (or a git URL / directory), `/plugin list | info | enable | disable | update | remove`,
+  `/plugin approve <name>` then `/plugin approve <name> --yes`, and `/plugin reload` to start a new
+  engine on the same conversation.
+- **Command line:** `coda plugin list | install | enable | disable | update | remove | approve`
+  and `coda plugin marketplace add <id> --git <url|owner/repo> | --path <dir>`, `list`, `update`,
+  `remove`.
+- **Serve protocol:** `plugins/inventory | install | enable | disable | update | remove | approve`
+  and `marketplaces/list | add | update | remove` — see
+  [`docs/serve-protocol.md`](docs/serve-protocol.md#plugin-and-marketplace-management-rust).
+- **Assistant:** the `plugin_inventory` and `plugin_manage` tools understand instructions written
+  for `claude plugin …` or `copilot plugin …`.
+
+Compatibility in short: catalogues at `.claude-plugin/marketplace.json` or
+`.github/plugin/marketplace.json`; manifests at `.claude-plugin/plugin.json`,
+`.github/plugin/plugin.json` or `plugin.json` (or the catalogue entry); relative, `github`, `url`
+and `git-subdir` entries with `ref`/`sha` pinning (npm and other source types are reported, not
+installed); skills, commands and agents load directly, while MCP servers, LSP servers and
+Claude-format hooks run only after your explicit approval. Unsupported features (Copilot CLI
+hooks, `outputStyles`, `userConfig`, …) are reported, never silently dropped. Changes load in a
+new engine — there is no hot reload. The full matrix and the differences from Claude Code are in
+[`docs/skills-and-plugins.md`](docs/skills-and-plugins.md#compatibility).
 
 ## Coda — the interactive TUI
 

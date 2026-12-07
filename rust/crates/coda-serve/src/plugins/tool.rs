@@ -34,7 +34,9 @@ Map requests onto actions:
 marketplace add <src>` -> `marketplace_add` with `source` (a directory, git URL or GitHub \
 owner/repo; optional `id`, `ref`).
 - `claude plugin install <p>@<m>`, `/plugin install <p>@<m>` or `copilot plugin install \
-<p>@<m>` -> `install` with source `<p>@<m>`.
+<p>@<m>` -> `install` with source `<p>@<m>`. Catalog entries with relative, github, url \
+or git-subdir sources all install (git ones are cloned at their pinned ref/sha); npm and other \
+source types are reported as unsupported.
 - A git URL (`url#ref`) or a local plugin directory -> `install` with that source. An existing \
 local checkout is registered in place (no clone).
 - `enable`, `disable`, `update`, `remove` take `name` (`update` without a name updates every git \
@@ -441,6 +443,7 @@ mod tests {
             "loaded: true",
             "/plugin reload",
             "in place",
+            "git-subdir",
         ] {
             assert!(d.contains(phrase), "missing `{phrase}`");
         }
