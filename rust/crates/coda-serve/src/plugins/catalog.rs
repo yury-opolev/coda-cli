@@ -28,7 +28,14 @@ pub const CATALOG_PATHS: &[&str] = &[
 ];
 
 /// Entry keys that describe the entry itself rather than the plugin.
-const ENTRY_ONLY_KEYS: &[&str] = &["name", "source", "strict", "category", "tags"];
+const ENTRY_ONLY_KEYS: &[&str] = &[
+    "name",
+    "source",
+    "strict",
+    "category",
+    "tags",
+    "displayName",
+];
 
 /// Entry keys that declare components. Claude Code merges them into an
 /// existing `plugin.json`; Coda does not.
@@ -176,11 +183,33 @@ pub fn read(dir: &Path) -> Result<Option<Catalog>, String> {
     let Some(path) = catalog_path(dir) else {
         return Ok(None);
     };
-    let text = std::fs::read_to_string(&path)
+    let mut text = std::fs::read_to_string(&path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if let Some(target) = symlink_placeholder(dir, &path, &text)? {
+        text = std::fs::read_to_string(&target)
+            .map_err(|e| format!("cannot read {}: {e}", target.display()))?;
+    }
     let doc: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("invalid marketplace.json: {e}"))?;
     parse(path, &doc).map(Some)
+}
+
+/// A git symlink checked out as a plain file (Windows without symlink
+/// support) holds only its relative target. Returns that target when `text`
+/// looks like one and names a file inside `dir`; refuses targets outside.
+fn symlink_placeholder(dir: &Path, path: &Path, text: &str) -> Result<Option<PathBuf>, String> {
+    let target = text.trim();
+    if target.is_empty() || target.contains(['\n', '{', '[']) || !target.ends_with(".json") {
+        return Ok(None);
+    }
+    let parent = path.parent().unwrap_or(dir);
+    let rel = parent
+        .strip_prefix(dir)
+        .unwrap_or(Path::new(""))
+        .join(target);
+    let resolved = super::manifest::resolve_contained(dir, &rel.to_string_lossy())
+        .map_err(|e| format!("{} links outside the marketplace: {e}", path.display()))?;
+    Ok(resolved.is_file().then_some(resolved))
 }
 
 /// Parses a catalog document read from `path`.
@@ -421,6 +450,25 @@ mod tests {
             read(dir.path()).unwrap().unwrap().name.as_deref(),
             Some("claude")
         );
+    }
+
+    /// On Windows without symlink support git checks a symlink out as a
+    /// file holding its target (github/copilot-plugins links
+    /// `.claude-plugin/marketplace.json` to the `.github` catalog).
+    #[test]
+    fn a_catalog_symlink_checked_out_as_a_file_is_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join(".github/plugin/marketplace.json");
+        std::fs::create_dir_all(gh.parent().unwrap()).unwrap();
+        std::fs::write(&gh, r#"{"name":"copilot","plugins":[]}"#).unwrap();
+        let cl = dir.path().join(".claude-plugin/marketplace.json");
+        std::fs::create_dir_all(cl.parent().unwrap()).unwrap();
+        std::fs::write(&cl, "../.github/plugin/marketplace.json").unwrap();
+        let c = read(dir.path()).unwrap().unwrap();
+        assert_eq!(c.name.as_deref(), Some("copilot"));
+
+        std::fs::write(&cl, "../../outside.json").unwrap();
+        assert!(read(dir.path()).is_err(), "never leaves the marketplace");
     }
 
     #[test]

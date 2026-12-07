@@ -294,6 +294,15 @@ pub fn clone_at(
     Ok(())
 }
 
+/// Clones `url` at `git_ref`, which may be a branch, a tag or a full commit
+/// hash (checked out with [`clone_at`]).
+pub fn clone_ref(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<(), String> {
+    match git_ref {
+        Some(r) if is_full_sha(r) => clone_at(url, None, Some(r), dest),
+        _ => clone(url, git_ref, dest),
+    }
+}
+
 /// Moves a checkout to the commit `git_ref` (or the remote's default branch)
 /// currently points at. Returns the new commit.
 pub fn fetch_and_reset(dir: &Path, git_ref: Option<&str>) -> Result<String, String> {

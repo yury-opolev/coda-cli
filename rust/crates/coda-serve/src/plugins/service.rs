@@ -394,7 +394,7 @@ impl PluginService {
         })?;
         let staging = install::staging_dir(&markets_dir);
         let result = (|| {
-            install::clone(url, git_ref, &staging).map_err(PluginError::git)?;
+            install::clone_ref(url, git_ref, &staging).map_err(PluginError::git)?;
             let catalog_name = validate_marketplace_dir(&staging)?;
             let fallback = url
                 .trim_end_matches(['/', '\\'])
@@ -611,7 +611,7 @@ impl PluginService {
             std::fs::create_dir_all(parent)
                 .map_err(|e| PluginError::io(format!("cannot create {}: {e}", parent.display())))?;
         }
-        install::clone(url, m.git_ref.as_deref(), &m.path).map_err(PluginError::git)?;
+        install::clone_ref(url, m.git_ref.as_deref(), &m.path).map_err(PluginError::git)?;
         Ok(true)
     }
 
@@ -740,15 +740,120 @@ impl PluginService {
         Ok(name)
     }
 
+    /// Installs a git catalog entry into `<coda_dir>/plugins/<entry name>`:
+    /// clones it (at the pinned commit when there is one) into a staging
+    /// directory, keeps only the entry's `path` when it has one, writes the
+    /// receipt there and then moves the plugin into place. Enabled.
     fn install_remote_entry(
         &self,
-        _m: &MarketplaceRef,
+        m: &MarketplaceRef,
         entry: &CatalogEntry,
     ) -> Result<String, PluginError> {
-        Err(PluginError::new(
-            PluginErrorKind::UnsupportedSource,
-            format!("'{}': remote installs are not implemented yet", entry.name),
-        ))
+        if !manifest::is_safe_dir_name(&entry.name) {
+            return Err(PluginError::new(
+                PluginErrorKind::InvalidParams,
+                format!(
+                    "catalog entry name '{}' cannot be used as a directory name",
+                    entry.name
+                ),
+            ));
+        }
+        let plugins_dir = self.coda_dir.join("plugins");
+        std::fs::create_dir_all(&plugins_dir).map_err(|e| {
+            PluginError::io(format!("cannot create {}: {e}", plugins_dir.display()))
+        })?;
+        let dest = plugins_dir.join(&entry.name);
+        if dest.exists() {
+            return Err(PluginError::new(
+                PluginErrorKind::Conflict,
+                format!(
+                    "plugin '{}' is already installed at {}",
+                    entry.name,
+                    dest.display()
+                ),
+            )
+            .with_hint("update it with `coda plugin update` or remove it first"));
+        }
+        let pin = GitPin::of_entry(&m.id, entry)?;
+        let staging = install::staging_dir(&plugins_dir);
+        let result = stage_git(&staging, &pin).and_then(|staged| {
+            std::fs::rename(&staged.root, &dest).map_err(|e| {
+                PluginError::io(format!("cannot move the checkout into place: {e}"))
+            })?;
+            Ok(staged.name)
+        });
+        if staging.exists() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        let name = result?;
+        self.edit_plugins(|p| {
+            object(p, "enabled").insert(name.clone(), Value::Bool(true));
+        })?;
+        Ok(name)
+    }
+
+    /// Updates a git install. Installs pinned to a commit, limited to a
+    /// subdirectory or made from a marketplace entry are re-resolved (a
+    /// marketplace install follows the entry as the catalog lists it now),
+    /// re-cloned and swapped in; plain clones are fetched and reset.
+    fn update_receipt_install(
+        &self,
+        plugin: &PluginDescriptor,
+        receipt: &Value,
+    ) -> Result<(), PluginError> {
+        let text = |k: &str| {
+            receipt
+                .get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let market = text("marketplace");
+        if market.is_none() && text("subdir").is_none() && text("sha").is_none() {
+            return update_git_plugin(plugin, receipt);
+        }
+        let pin = match market {
+            Some(market) => {
+                let entry_name = text("entry").unwrap_or_else(|| plugin.name.clone());
+                let settings = self.read_settings()?;
+                let (parsed, _) = PluginSettings::from_settings(&settings, &self.coda_dir);
+                let m = find_marketplace(&parsed, &market)?;
+                let catalog = catalog::read(&m.path)
+                    .map_err(|e| PluginError::new(PluginErrorKind::InvalidCatalog, e))?;
+                let entry = catalog
+                    .as_ref()
+                    .and_then(|c| c.entry(&entry_name))
+                    .ok_or_else(|| {
+                        PluginError::new(
+                            PluginErrorKind::UnknownPlugin,
+                            format!("marketplace '{market}' no longer lists '{entry_name}'"),
+                        )
+                    })?;
+                GitPin::of_entry(&market, entry)?
+            }
+            None => GitPin {
+                url: text("url").unwrap_or_default(),
+                git_ref: text("ref"),
+                sha: text("sha"),
+                subdir: text("subdir"),
+                origin: None,
+                entry_manifest: receipt
+                    .get("catalogEntry")
+                    .filter(|v| v.is_object())
+                    .cloned(),
+            },
+        };
+        let parent = plugin
+            .root
+            .parent()
+            .ok_or_else(|| PluginError::io("the plugin has no parent directory"))?;
+        let staging = install::staging_dir(parent);
+        let result =
+            stage_git(&staging, &pin).and_then(|staged| swap_in(&staged.root, &plugin.root));
+        if staging.exists() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        result
     }
 
     fn install_from_git(&self, source: &str) -> Result<String, PluginError> {
@@ -887,7 +992,7 @@ impl PluginService {
                 None
             };
             if let Some(receipt) = receipt {
-                match update_git_plugin(plugin, &receipt) {
+                match self.update_receipt_install(plugin, &receipt) {
                     Ok(()) => updated.push(plugin.name.clone()),
                     Err(e) if name.is_none() => {
                         warnings.push(format!("'{}' was not updated: {e}", plugin.name))
@@ -1659,6 +1764,139 @@ fn update_git_plugin(plugin: &PluginDescriptor, receipt: &Value) -> Result<(), P
     let commit =
         install::fetch_and_reset(&plugin.root, git_ref.as_deref()).map_err(PluginError::git)?;
     install::write_receipt(&plugin.root, &url, git_ref.as_deref(), &commit).map_err(PluginError::io)
+}
+
+/// What to check out for a git install, and where it came from.
+struct GitPin {
+    url: String,
+    git_ref: Option<String>,
+    /// A full commit; wins over `git_ref`.
+    sha: Option<String>,
+    /// The plugin's directory inside the repository.
+    subdir: Option<String>,
+    /// `(marketplace id, entry name)` for catalog installs.
+    origin: Option<(String, String)>,
+    /// The manifest to use (and record) when the plugin has no plugin.json.
+    entry_manifest: Option<Value>,
+}
+
+impl GitPin {
+    fn of_entry(market: &str, entry: &CatalogEntry) -> Result<Self, PluginError> {
+        match &entry.source {
+            EntrySource::Git {
+                url,
+                git_ref,
+                sha,
+                subdir,
+                ..
+            } => Ok(Self {
+                url: url.clone(),
+                git_ref: git_ref.clone(),
+                sha: sha.clone(),
+                subdir: subdir.clone(),
+                origin: Some((market.to_owned(), entry.name.clone())),
+                entry_manifest: Some(entry.manifest_value()),
+            }),
+            other => Err(PluginError::new(
+                PluginErrorKind::UnsupportedSource,
+                format!(
+                    "marketplace '{market}' lists '{}' as a {} source, not a git source",
+                    entry.name,
+                    other.kind_label()
+                ),
+            )),
+        }
+    }
+}
+
+/// A plugin directory prepared in a staging area, receipt included.
+struct Staged {
+    root: PathBuf,
+    name: String,
+}
+
+/// Clones `pin` into `staging` and prepares the plugin directory there (the
+/// checkout, or its `subdir`) with a receipt. Nothing outside `staging` is
+/// touched.
+fn stage_git(staging: &Path, pin: &GitPin) -> Result<Staged, PluginError> {
+    let invalid = |m: String| PluginError::new(PluginErrorKind::InvalidParams, m);
+    install::clone_at(
+        &pin.url,
+        pin.git_ref.as_deref(),
+        pin.sha.as_deref(),
+        staging,
+    )
+    .map_err(PluginError::git)?;
+    let commit = install::head_commit(staging).map_err(PluginError::git)?;
+    let root = match &pin.subdir {
+        Some(sub) => {
+            let root = manifest::resolve_contained(staging, sub).map_err(invalid)?;
+            if !root.is_dir() {
+                return Err(invalid(format!(
+                    "'{sub}' is not a directory in {} at {commit}",
+                    pin.url
+                )));
+            }
+            root
+        }
+        None => staging.to_path_buf(),
+    };
+    let (name, catalog_entry) = match manifest::load(&root) {
+        Some(Ok((m, _))) => (m.name, None),
+        Some(Err(e)) => return Err(invalid(e)),
+        None => match &pin.entry_manifest {
+            Some(entry) => (manifest::parse(entry).map_err(invalid)?.name, Some(entry)),
+            None => {
+                return Err(invalid(format!(
+                    "no plugin.json in {}{}",
+                    pin.url,
+                    pin.subdir
+                        .as_deref()
+                        .map(|s| format!(" at '{s}'"))
+                        .unwrap_or_default()
+                )))
+            }
+        },
+    };
+    let mut fields = json!({
+        "url": pin.url,
+        "ref": pin.git_ref,
+        "sha": pin.sha,
+        "subdir": pin.subdir,
+        "commit": commit,
+    });
+    if let Some((market, entry)) = &pin.origin {
+        fields["marketplace"] = json!(market);
+        fields["entry"] = json!(entry);
+    }
+    if let Some(entry) = catalog_entry {
+        fields["catalogEntry"] = entry.clone();
+    }
+    install::write_receipt_fields(&root, fields).map_err(PluginError::io)?;
+    Ok(Staged { root, name })
+}
+
+/// Replaces `dest` with `new`: the old directory is moved aside first and
+/// restored if the new one cannot be moved in.
+fn swap_in(new: &Path, dest: &Path) -> Result<(), PluginError> {
+    let file_name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let old = dest.with_file_name(format!(
+        ".old-{file_name}-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::rename(dest, &old)
+        .map_err(|e| PluginError::io(format!("cannot move {} aside: {e}", dest.display())))?;
+    if let Err(e) = std::fs::rename(new, dest) {
+        let _ = std::fs::rename(&old, dest);
+        return Err(PluginError::io(format!(
+            "cannot move the new checkout into place: {e}"
+        )));
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
 }
 
 fn object<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
@@ -2461,6 +2699,32 @@ mod tests {
             .service()
             .with_loaded(LoadedSnapshot::capture(&PluginSet::empty(), &trust));
         assert!(!empty.status("p").unwrap().loaded);
+    }
+
+    #[test]
+    fn a_git_marketplace_may_be_pinned_to_a_commit() {
+        if !has_git() {
+            return;
+        }
+        let env = Env::new();
+        let repo = tempfile::tempdir().unwrap();
+        market(repo.path(), "pinned", "alpha");
+        commit_all(repo.path(), "one");
+        let first = install::head_commit(repo.path()).unwrap();
+        write(&repo.path().join("later.txt"), "later");
+        commit_all(repo.path(), "two");
+        let r = env
+            .service()
+            .marketplace_add(&MarketplaceAddParams {
+                source: file_url(repo.path()),
+                id: None,
+                git_ref: Some(first.clone()),
+                kind: Some(MarketplaceSourceKind::Git),
+            })
+            .unwrap();
+        let m = r.marketplace.unwrap();
+        assert_eq!(m.commit.as_deref(), Some(first.as_str()));
+        assert_eq!(m.git_ref.as_deref(), Some(first.as_str()));
     }
 
     fn add(
