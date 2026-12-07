@@ -31,6 +31,7 @@ pub use coda_proto::plugins::{
 };
 use serde_json::{json, Map, Value};
 
+use super::catalog::{self, CatalogEntry, EntrySource};
 use super::install;
 use super::manifest;
 use super::migrate;
@@ -58,7 +59,6 @@ const RELOAD_REASON: &str = "plugins are discovered when an engine starts";
 const RELOAD_HOW: &str = "Start a new engine for this session: `/plugin reload` in the TUI, or \
 `session/prepareRestart` then `initialize { restore }` for serve clients; `coda plugin` changes \
 apply to engines started afterwards.";
-const REMOTE_UNSUPPORTED: &str = "remote catalog sources are not supported yet";
 
 /// A failed plugin operation. `kind` maps onto the JSON-RPC error `data.kind`.
 #[derive(Debug, Clone, PartialEq)]
@@ -692,40 +692,36 @@ impl PluginService {
         if let MarketplaceKind::Git { url } = &m.kind {
             self.ensure_cloned(m, url)?;
         }
+        let catalog = catalog::read(&m.path)
+            .map_err(|e| PluginError::new(PluginErrorKind::InvalidCatalog, e))?;
+        let entry = catalog.as_ref().and_then(|c| c.entry(plugin));
+        if let Some(entry) = entry {
+            match &entry.source {
+                EntrySource::Git { .. } => return self.install_remote_entry(m, entry),
+                EntrySource::Unsupported { reason, .. } | EntrySource::Invalid { reason, .. } => {
+                    return Err(PluginError::new(
+                        PluginErrorKind::UnsupportedSource,
+                        format!(
+                            "marketplace '{market}' lists '{plugin}', but Coda cannot install it: {reason}"
+                        ),
+                    ))
+                }
+                EntrySource::Relative(_) => {}
+            }
+        }
         let set = self.discover_with(&settings);
         let source = PluginSource::Marketplace(market.to_owned());
         let offered: Vec<&PluginDescriptor> =
             set.plugins.iter().filter(|p| p.source == source).collect();
-        let entry_root = catalog_root(m, plugin);
-        let found = offered
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(plugin))
-            .or_else(|| {
-                entry_root
-                    .as_ref()
-                    .and_then(|root| offered.iter().find(|p| &p.root == root))
-            })
+        let entry_root = entry
+            .and_then(|e| e.relative_root(&m.path))
+            .and_then(Result::ok)
+            .map(|r| canonical(&r));
+        let found = entry_root
+            .as_ref()
+            .and_then(|root| offered.iter().find(|p| &p.root == root))
+            .or_else(|| offered.iter().find(|p| p.name.eq_ignore_ascii_case(plugin)))
             .ok_or_else(|| {
-                let unsupported = read_catalog(&m.path)
-                    .ok()
-                    .flatten()
-                    .and_then(|doc| {
-                        doc["plugins"].as_array()?.iter().find_map(|e| {
-                            let name = e.get("name").and_then(Value::as_str)?;
-                            name.eq_ignore_ascii_case(plugin)
-                                .then(|| catalog_entry_status(m, e, &offered))
-                        })
-                    })
-                    .filter(|s| !s.supported);
-                if let Some(entry) = unsupported {
-                    return PluginError::new(
-                        PluginErrorKind::UnsupportedSource,
-                        format!(
-                            "marketplace '{market}' lists '{plugin}', but Coda cannot install it: {}",
-                            entry.reason.as_deref().unwrap_or("unsupported source")
-                        ),
-                    );
-                }
                 let names: Vec<&str> = offered.iter().map(|p| p.name.as_str()).collect();
                 PluginError::new(
                     PluginErrorKind::UnknownPlugin,
@@ -742,6 +738,17 @@ impl PluginService {
             object(p, "enabled").insert(name.clone(), Value::Bool(true));
         })?;
         Ok(name)
+    }
+
+    fn install_remote_entry(
+        &self,
+        _m: &MarketplaceRef,
+        entry: &CatalogEntry,
+    ) -> Result<String, PluginError> {
+        Err(PluginError::new(
+            PluginErrorKind::UnsupportedSource,
+            format!("'{}': remote installs are not implemented yet", entry.name),
+        ))
     }
 
     fn install_from_git(&self, source: &str) -> Result<String, PluginError> {
@@ -1303,9 +1310,10 @@ impl PluginService {
             .manifest_bytes
             .strip_prefix(b"\xef\xbb\xbf".as_slice())
             .unwrap_or(&p.manifest_bytes);
-        let unsupported = serde_json::from_slice::<Value>(bytes)
+        let mut unsupported = serde_json::from_slice::<Value>(bytes)
             .map(|v| manifest::unsupported_keys(&v))
             .unwrap_or_default();
+        unsupported.extend(p.unsupported.iter().cloned());
         let trust_state = trust.state(p).as_str().to_owned();
         let (loaded, loaded_version, requires_new_engine) = match &self.loaded {
             None => (false, None, p.is_active()),
@@ -1363,12 +1371,28 @@ impl PluginService {
         }
     }
 
+    /// `(marketplace id, lowercase entry name)` of every git install this
+    /// service made from a marketplace entry.
+    fn remote_installs(&self, set: &PluginSet) -> BTreeSet<(String, String)> {
+        set.plugins
+            .iter()
+            .filter(|p| self.installed_here(p))
+            .filter_map(|p| {
+                let r = install::read_receipt(&p.root)?;
+                let market = r.get("marketplace")?.as_str()?.to_owned();
+                let entry = r.get("entry")?.as_str()?.to_ascii_lowercase();
+                Some((market, entry))
+            })
+            .collect()
+    }
+
     fn marketplace_statuses(&self, settings: &Value, set: &PluginSet) -> Vec<MarketplaceStatus> {
         let (parsed, _) = PluginSettings::from_settings(settings, &self.coda_dir);
+        let remote = self.remote_installs(set);
         let mut out: Vec<MarketplaceStatus> = parsed
             .marketplaces
             .iter()
-            .map(|m| marketplace_status(m, set))
+            .map(|m| marketplace_status(m, set, &remote))
             .collect();
         // Legacy entries discovery cannot use are still listed, with why.
         if let Some(map) = settings.get("marketplaces").and_then(Value::as_object) {
@@ -1680,67 +1704,30 @@ fn aggregate_approval(plugins: &[PluginStatus]) -> ApprovalOutcome {
     }
 }
 
-/// `<dir>/.claude-plugin/marketplace.json`, parsed. `Ok(None)` when there is
-/// no catalog file.
-fn read_catalog(dir: &Path) -> Result<Option<Value>, PluginError> {
-    let path = dir.join(".claude-plugin").join("marketplace.json");
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| PluginError::io(format!("cannot read {}: {e}", path.display())))?;
-    let doc: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| {
-        PluginError::new(
-            PluginErrorKind::InvalidCatalog,
-            format!("invalid marketplace.json: {e}"),
-        )
-    })?;
-    if !doc.get("plugins").is_some_and(Value::is_array) {
-        return Err(PluginError::new(
-            PluginErrorKind::InvalidCatalog,
-            "marketplace.json has no `plugins` array",
-        ));
-    }
-    Ok(Some(doc))
-}
-
 /// Checks that `dir` offers plugins; returns the catalog `name`, if any.
 fn validate_marketplace_dir(dir: &Path) -> Result<Option<String>, PluginError> {
-    if let Some(doc) = read_catalog(dir)? {
-        return Ok(doc
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-            .map(str::to_owned));
-    }
-    if !super::plugin_children(&dir.join("plugins")).is_empty()
-        || manifest::manifest_path(dir).is_some()
-    {
-        return Ok(None);
-    }
-    Err(PluginError::new(
-        PluginErrorKind::InvalidCatalog,
-        "not a marketplace: no .claude-plugin/marketplace.json, no plugins/<name>/ plugin directories and no plugin.json",
-    ))
-}
-
-/// The plugin root a catalog entry named `entry` points at (relative sources).
-fn catalog_root(market: &MarketplaceRef, entry: &str) -> Option<PathBuf> {
-    let doc = read_catalog(&market.path).ok()??;
-    doc["plugins"].as_array()?.iter().find_map(|e| {
-        let name = e.get("name").and_then(Value::as_str)?;
-        let rel = e.get("source").and_then(Value::as_str)?;
-        if !name.eq_ignore_ascii_case(entry) {
-            return None;
+    match catalog::read(dir) {
+        Err(e) => Err(PluginError::new(PluginErrorKind::InvalidCatalog, e)),
+        Ok(Some(c)) => Ok(c.name),
+        Ok(None)
+            if !super::plugin_children(&dir.join("plugins")).is_empty()
+                || manifest::manifest_path(dir).is_some() =>
+        {
+            Ok(None)
         }
-        manifest::resolve_contained(&market.path, rel)
-            .ok()
-            .map(|r| canonical(&r))
-    })
+        Ok(None) => Err(PluginError::new(
+            PluginErrorKind::InvalidCatalog,
+            "not a marketplace: no .claude-plugin/marketplace.json or \
+             .github/plugin/marketplace.json, no plugins/<name>/ plugin directories and no plugin.json",
+        )),
+    }
 }
 
-fn marketplace_status(m: &MarketplaceRef, set: &PluginSet) -> MarketplaceStatus {
+fn marketplace_status(
+    m: &MarketplaceRef,
+    set: &PluginSet,
+    remote: &BTreeSet<(String, String)>,
+) -> MarketplaceStatus {
     let (kind, url) = match &m.kind {
         MarketplaceKind::Directory => ("directory", None),
         MarketplaceKind::Git { url } => ("git", Some(url.clone())),
@@ -1750,7 +1737,7 @@ fn marketplace_status(m: &MarketplaceRef, set: &PluginSet) -> MarketplaceStatus 
         .then(|| install::head_commit(&m.path).ok())
         .flatten();
     let (plugins, errors) = if available {
-        catalog_entries(m, set)
+        catalog_entries(m, set, remote)
     } else {
         let error = match &m.kind {
             MarketplaceKind::Directory => {
@@ -1777,17 +1764,20 @@ fn marketplace_status(m: &MarketplaceRef, set: &PluginSet) -> MarketplaceStatus 
     }
 }
 
-fn catalog_entries(m: &MarketplaceRef, set: &PluginSet) -> (Vec<CatalogEntryStatus>, Vec<String>) {
+fn catalog_entries(
+    m: &MarketplaceRef,
+    set: &PluginSet,
+    remote: &BTreeSet<(String, String)>,
+) -> (Vec<CatalogEntryStatus>, Vec<String>) {
     let source = PluginSource::Marketplace(m.id.clone());
     let offered: Vec<&PluginDescriptor> =
         set.plugins.iter().filter(|p| p.source == source).collect();
-    match read_catalog(&m.path) {
-        Ok(Some(doc)) => {
-            let entries = doc["plugins"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|entry| catalog_entry_status(m, entry, &offered))
+    match catalog::read(&m.path) {
+        Ok(Some(cat)) => {
+            let entries = cat
+                .entries
+                .iter()
+                .map(|entry| catalog_entry_status(m, entry, &offered, remote))
                 .collect();
             (entries, Vec::new())
         }
@@ -1810,57 +1800,55 @@ fn catalog_entries(m: &MarketplaceRef, set: &PluginSet) -> (Vec<CatalogEntryStat
     }
 }
 
-/// Classifies one catalog entry. The single place that decides which catalog
-/// source types Coda can install.
+/// Classifies one catalog entry for listing: whether Coda can install it
+/// (see [`catalog::EntrySource`]) and whether it is installed.
 fn catalog_entry_status(
     m: &MarketplaceRef,
-    entry: &Value,
+    entry: &CatalogEntry,
     offered: &[&PluginDescriptor],
+    remote: &BTreeSet<(String, String)>,
 ) -> CatalogEntryStatus {
-    let text = |k: &str| entry.get(k).and_then(Value::as_str).map(str::to_owned);
+    let text = |k: &str| entry.raw.get(k).and_then(Value::as_str).map(str::to_owned);
     let mut status = CatalogEntryStatus {
-        name: text("name").unwrap_or_else(|| "?".into()),
+        name: entry.name.clone(),
         version: text("version"),
         description: text("description"),
+        source_kind: entry.source.kind_label(),
+        reason: entry.source.reason().map(str::to_owned),
         ..Default::default()
     };
-    match entry.get("source") {
-        Some(Value::String(rel)) => {
-            status.source_kind = "relative".into();
-            match manifest::resolve_contained(&m.path, rel) {
-                Ok(root) if manifest::manifest_path(&root).is_some() => {
-                    let root = canonical(&root);
-                    let plugin = offered.iter().find(|p| p.root == root);
+    match &entry.source {
+        EntrySource::Relative(_) => match entry.relative_root(&m.path).expect("relative entry") {
+            Ok(root) if root.is_dir() => {
+                let root = canonical(&root);
+                let plugin = offered.iter().find(|p| p.root == root);
+                let entry_manifest = manifest::manifest_path(&root)
+                    .is_none()
+                    .then(|| manifest::parse(&entry.manifest_value()).err())
+                    .flatten();
+                if let Some(e) = entry_manifest {
+                    status.reason = Some(format!(
+                        "no plugin.json and the entry is not a manifest: {e}"
+                    ));
+                } else {
                     status.supported = true;
-                    status.installed = plugin.is_some_and(|p| p.enabled);
-                    if status.version.is_none() {
-                        status.version = plugin.and_then(|p| p.version.clone());
-                    }
-                    if status.description.is_none() {
-                        status.description = plugin.and_then(|p| p.description.clone());
-                    }
                 }
-                Ok(root) => status.reason = Some(format!("no plugin.json at {}", root.display())),
-                Err(e) => status.reason = Some(e),
-            }
-        }
-        Some(Value::Object(o)) => {
-            let kind = o.get("source").and_then(Value::as_str).unwrap_or("?");
-            match kind {
-                "github" | "url" | "git-subdir" | "git" => {
-                    status.source_kind = kind.into();
-                    status.reason = Some(REMOTE_UNSUPPORTED.into());
+                status.installed = plugin.is_some_and(|p| p.enabled);
+                if status.version.is_none() {
+                    status.version = plugin.and_then(|p| p.version.clone());
                 }
-                other => {
-                    status.source_kind = format!("unsupported:{other}");
-                    status.reason = Some(format!("catalog source type '{other}' is not supported"));
+                if status.description.is_none() {
+                    status.description = plugin.and_then(|p| p.description.clone());
                 }
             }
+            Ok(root) => status.reason = Some(format!("not found at {}", root.display())),
+            Err(e) => status.reason = Some(e),
+        },
+        EntrySource::Git { .. } => {
+            status.supported = true;
+            status.installed = remote.contains(&(m.id.clone(), entry.name.to_ascii_lowercase()));
         }
-        _ => {
-            status.source_kind = "unsupported:missing".into();
-            status.reason = Some("the catalog entry has no usable `source`".into());
-        }
+        EntrySource::Unsupported { .. } | EntrySource::Invalid { .. } => {}
     }
     status
 }
@@ -2225,7 +2213,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_catalog_entries_are_listed_as_unsupported() {
+    fn remote_catalog_entries_are_offered_and_other_types_explained() {
         let env = Env::new();
         let m = tempfile::tempdir().unwrap();
         plugin(&m.path().join("plugins/alpha"), "alpha");
@@ -2234,20 +2222,23 @@ mod tests {
             r#"{"name":"cat","plugins":[
                 {"name":"alpha","source":"./plugins/alpha","version":"1.0.0"},
                 {"name":"remote","source":{"source":"github","repo":"o/r"}},
-                {"name":"pkg","source":{"source":"npm","package":"x"}}]}"#,
+                {"name":"pkg","source":{"source":"npm","package":"x"}},
+                {"name":"bad","source":{"source":"url","url":"https://x/r.git","sha":"123"}}]}"#,
         );
         let r = add_path(&env.service(), m.path(), Some("m"));
         let plugins = r.marketplace.unwrap().plugins;
         let remote = plugins.iter().find(|p| p.name == "remote").unwrap();
         assert_eq!(remote.source_kind, "github");
-        assert!(!remote.supported);
-        assert!(remote
-            .reason
-            .as_deref()
-            .unwrap()
-            .contains("not supported yet"));
+        assert!(remote.supported && !remote.installed, "{remote:?}");
+        assert!(remote.reason.is_none());
         let pkg = plugins.iter().find(|p| p.name == "pkg").unwrap();
         assert_eq!(pkg.source_kind, "unsupported:npm");
+        assert!(!pkg.supported);
+        assert!(pkg.reason.as_deref().unwrap().contains("npm sources"));
+        let bad = plugins.iter().find(|p| p.name == "bad").unwrap();
+        assert_eq!(bad.source_kind, "url");
+        assert!(!bad.supported);
+        assert!(bad.reason.as_deref().unwrap().contains("40-character"));
     }
 
     fn exec_plugin(root: &Path) {
@@ -2797,7 +2788,7 @@ mod tests {
     }
 
     #[test]
-    fn installing_a_remote_catalog_entry_is_an_unsupported_source() {
+    fn installing_an_unsupported_catalog_entry_is_an_unsupported_source() {
         let env = Env::new();
         let m = tempfile::tempdir().unwrap();
         plugin(&m.path().join("plugins/alpha"), "alpha");
@@ -2805,13 +2796,37 @@ mod tests {
             &m.path().join(".claude-plugin/marketplace.json"),
             r#"{"name":"cat","plugins":[
                 {"name":"alpha","source":"./plugins/alpha"},
-                {"name":"remote","source":{"source":"github","repo":"o/r"}}]}"#,
+                {"name":"pkg","source":{"source":"npm","package":"x"}}]}"#,
         );
         let svc = env.service();
         add_path(&svc, m.path(), Some("m"));
-        let err = svc.install("remote@m").unwrap_err();
+        let err = svc.install("pkg@m").unwrap_err();
         assert_eq!(err.kind, PluginErrorKind::UnsupportedSource, "{err}");
-        assert!(err.message.contains("not supported yet"), "{err}");
+        assert!(err.message.contains("npm sources"), "{err}");
+    }
+
+    #[test]
+    fn status_reports_descriptor_level_unsupported_features() {
+        let env = Env::new();
+        let src = tempfile::tempdir().unwrap();
+        let root = src.path().join("p");
+        plugin(&root, "p");
+        write(
+            &root.join("hooks/hooks.json"),
+            r#"{"version":1,"hooks":{"sessionStart":[{"type":"command","bash":"x"}]}}"#,
+        );
+        let svc = env.service();
+        let r = svc.install(&root.to_string_lossy()).unwrap();
+        let p = r.plugin.unwrap();
+        assert!(
+            p.unsupported
+                .iter()
+                .any(|u| u.contains("Copilot CLI hook format")),
+            "{:?}",
+            p.unsupported
+        );
+        assert!(p.pending_approval.is_empty(), "{:?}", p.pending_approval);
+        assert_eq!(r.status, "installed");
     }
 
     #[test]

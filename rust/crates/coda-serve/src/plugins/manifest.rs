@@ -1,9 +1,10 @@
 //! The Claude plugin manifest subset Coda understands.
 //!
-//! A plugin directory is recognised by `.claude-plugin/plugin.json`, falling
-//! back to a root `plugin.json` (both layouts exist in the wild; the LSP loader
-//! has always read the root form). Only `name` is required. Unknown keys are
-//! ignored with a debug log so a manifest written for a newer CLI still loads.
+//! A plugin directory is recognised by `.claude-plugin/plugin.json`, then
+//! `.github/plugin/plugin.json` (GitHub Copilot CLI), falling back to a root
+//! `plugin.json` (all layouts exist in the wild). Only `name` is required.
+//! Unknown keys are ignored with a debug log so a manifest written for a
+//! newer CLI still loads.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -44,14 +45,16 @@ pub struct PluginManifest {
     pub lsp_servers: Option<Value>,
 }
 
-/// The manifest file for `root`, preferring the `.claude-plugin/` layout.
+/// The manifest file for `root`: `.claude-plugin/plugin.json`, then
+/// `.github/plugin/plugin.json` (GitHub Copilot CLI), then `plugin.json`.
 pub fn manifest_path(root: &Path) -> Option<PathBuf> {
-    let nested = root.join(".claude-plugin").join("plugin.json");
-    if nested.is_file() {
-        return Some(nested);
-    }
-    let flat = root.join("plugin.json");
-    flat.is_file().then_some(flat)
+    [
+        root.join(".claude-plugin").join("plugin.json"),
+        root.join(".github").join("plugin").join("plugin.json"),
+        root.join("plugin.json"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
 }
 
 /// Reads and parses the manifest of `root`.
@@ -287,6 +290,22 @@ mod tests {
         write(&dir.path().join("plugin.json"), r#"{"name":"flat"}"#);
         let (m, _) = load(dir.path()).unwrap().unwrap();
         assert_eq!(m.name, "nested");
+    }
+
+    #[test]
+    fn the_copilot_layout_sits_between_the_claude_and_root_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("plugin.json"), r#"{"name":"flat"}"#);
+        write(
+            &dir.path().join(".github/plugin/plugin.json"),
+            r#"{"name":"copilot"}"#,
+        );
+        assert_eq!(load(dir.path()).unwrap().unwrap().0.name, "copilot");
+        write(
+            &dir.path().join(".claude-plugin/plugin.json"),
+            r#"{"name":"nested"}"#,
+        );
+        assert_eq!(load(dir.path()).unwrap().unwrap().0.name, "nested");
     }
 
     #[test]

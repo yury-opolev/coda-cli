@@ -236,6 +236,7 @@ pub(crate) fn test_plugin(
         enabled: true,
         errors: vec![],
         notes: vec![],
+        unsupported: vec![],
         skill_dirs: vec![],
         command_dirs: vec![],
         agent_dirs: vec![],
