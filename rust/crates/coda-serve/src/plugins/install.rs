@@ -22,6 +22,22 @@ pub fn looks_like_git_url(source: &str) -> bool {
         || s.split('#').next().is_some_and(|u| u.ends_with(".git"))
 }
 
+/// `true` for a GitHub `owner/repo` shorthand: exactly one `/`, two valid
+/// names, no scheme, and not an existing local path.
+pub fn is_github_shorthand(source: &str) -> bool {
+    let s = source.trim();
+    let Some((owner, repo)) = s.split_once('/') else {
+        return false;
+    };
+    let valid = |part: &str| super::manifest::is_valid_name(part) && !part.starts_with('.');
+    valid(owner) && valid(repo) && !Path::new(s).exists()
+}
+
+/// The clone URL for a GitHub `owner/repo` shorthand.
+pub fn github_url(shorthand: &str) -> String {
+    format!("https://github.com/{}.git", shorthand.trim())
+}
+
 /// Splits `url#ref` into the URL and the optional ref.
 pub fn split_ref(source: &str) -> (String, Option<String>) {
     match source.rsplit_once('#') {
@@ -210,6 +226,18 @@ mod tests {
         );
         assert!(check_arg("ref", "--upload-pack=evil").is_err());
         assert!(clone("https://x/r.git", Some("-x"), Path::new("unused")).is_err());
+    }
+
+    #[test]
+    fn github_shorthand_is_owner_slash_repo_only() {
+        assert!(is_github_shorthand("anthropics/claude-code"));
+        assert!(is_github_shorthand("o.x/r_y"));
+        assert!(!is_github_shorthand("o/r/x"));
+        assert!(!is_github_shorthand("https://github.com/o"));
+        assert!(!is_github_shorthand("o/"));
+        assert!(!is_github_shorthand("../r"));
+        assert!(!is_github_shorthand("o\\r"));
+        assert!(!is_github_shorthand("C:/r"));
     }
 
     /// A directory inside another repository is not updated: `reset --hard`

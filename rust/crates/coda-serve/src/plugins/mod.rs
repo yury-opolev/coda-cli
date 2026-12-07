@@ -23,6 +23,7 @@ pub mod cli;
 pub mod components;
 pub mod install;
 pub mod manifest;
+pub mod migrate;
 pub mod settings;
 pub mod trust;
 pub mod wiring;
@@ -469,6 +470,8 @@ mod tests {
             id: "local".into(),
             kind: MarketplaceKind::Directory,
             path: elsewhere.path().join("market"),
+            git_ref: None,
+            legacy: false,
         }];
         let set = discover_plugins(ws.path(), home.path(), &s);
         let labels: Vec<(String, String, bool)> = set
@@ -512,6 +515,8 @@ mod tests {
             id: "m".into(),
             kind: MarketplaceKind::Directory,
             path: m.path().into(),
+            git_ref: None,
+            legacy: false,
         }];
         let set = discover_plugins(ws.path(), home.path(), &s);
         assert_eq!(set.plugins.len(), 1);
