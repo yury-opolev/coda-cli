@@ -433,6 +433,27 @@ fn skip_control_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out
     }
 }
 
+/// Removes invisible and bidirectional formatting characters: zero-width
+/// marks, embeddings, overrides and isolates. None of them is a control
+/// character, so [`sanitize`] keeps them, yet any of them can make text from
+/// someone else read differently from what it is (`txt.exe` shown reversed).
+pub fn strip_invisible(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect()
+}
+
 /// Wraps text and prefixes continuation lines with a hanging indent.
 pub fn wrap_with_hanging_indent(text: &str, max_width: usize, indent: usize) -> Vec<String> {
     if indent >= max_width {
@@ -506,6 +527,12 @@ mod tests {
                 assert_eq!(terminal_stable(grapheme), grapheme);
             }
         }
+    }
+
+    #[test]
+    fn invisible_and_bidi_formatting_is_stripped() {
+        assert_eq!(strip_invisible("a\u{202E}b\u{2066}c\u{200B}d\u{FEFF}e"), "abcde");
+        assert_eq!(strip_invisible("plain\nlines"), "plain\nlines");
     }
 
     #[test]

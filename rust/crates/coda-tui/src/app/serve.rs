@@ -1714,6 +1714,7 @@ impl App {
             restarted: None,
             pending_finish: None,
             staged_images: Vec::new(),
+            reviewed_approvals: Default::default(),
             paste_target: None,
             pastes_since_submit: 0,
             selection: crate::selection::TranscriptSelection::new(),

@@ -285,14 +285,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         args: "[list | add <source> | update [<id>] | remove <id>]",
         summary: "Manage the engine host's plugin marketplaces.",
-        scope: Scope::Local,
+        scope: Scope::Engine,
     },
     CommandSpec {
         name: "plugin",
         aliases: &[],
         args: "[list | install <source> | approve <name> | reload | …]",
         summary: "Manage the engine host's plugins (see /help plugin).",
-        scope: Scope::Local,
+        scope: Scope::Engine,
     },
     CommandSpec {
         name: "skill",
@@ -731,7 +731,7 @@ mod tests {
     fn all_new_commands_are_local_scope() {
         let new_names = [
             "init", "memory", "output-style", "permissions", "yolo", "provider", "login", "logout",
-            "headers", "log", "marketplace", "plugin", "skill", "export", "diff", "image",
+            "headers", "log", "skill", "export", "diff", "image",
             "compact", "resume", "fork", "rewind", "import",
         ];
         for name in new_names {
@@ -741,6 +741,14 @@ mod tests {
                 Scope::Local,
                 "/{name} should be Local scope"
             );
+        }
+    }
+
+    #[test]
+    fn plugin_management_is_the_engine_hosts() {
+        for name in ["plugin", "marketplace"] {
+            let spec = lookup(name).unwrap_or_else(|| panic!("/{name} not found"));
+            assert_eq!(spec.scope, Scope::Engine, "/{name} is made by the engine host");
         }
     }
 

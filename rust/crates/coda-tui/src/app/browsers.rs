@@ -117,10 +117,12 @@ impl App {
                     }
                 }
             }
+            // The engine host's installed state, not what this engine loaded:
+            // that is what Space toggles and `u` updates.
             BrowserKind::Plugins => {
                 match self
-                    .fetch::<messages::PluginsListResult>(
-                        method::PLUGINS_LIST,
+                    .fetch::<coda_proto::plugins::PluginInventoryResult>(
+                        method::PLUGINS_INVENTORY,
                         Some(serde_json::json!({})),
                     )
                     .await
@@ -306,7 +308,7 @@ impl App {
             ("/plugin enable", method::PLUGINS_ENABLE)
         };
         let params = serde_json::json!({ "name": plugin.name });
-        if self.plugin_change(what, rpc_method, params).await.is_ok() {
+        if self.plugin_change(what, id, rpc_method, params).await.is_ok() {
             self.reload_browser().await;
         }
     }
@@ -612,12 +614,7 @@ impl App {
     /// Updates a plugin through the engine host's plugin service, which
     /// fetches git installs and reports anything that needs approval again.
     pub(super) async fn update_plugin(&mut self, name: &str) {
-        let params = serde_json::json!({ "name": name, "approval": "none" });
-        if self
-            .plugin_change("/plugin update", method::PLUGINS_UPDATE, params)
-            .await
-            .is_ok()
-        {
+        if self.plugin_update(Some(name)).await {
             self.reload_browser().await;
         }
     }

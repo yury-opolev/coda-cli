@@ -399,21 +399,25 @@ engine and an API-only (remote) one: a remote engine changes its own host's `~/.
 | Subcommand | Effect |
 | --- | --- |
 | _(none)_ / `list` | Installed plugins on the engine host (`plugins/inventory`): name, version, source, enabled/disabled, trust with the pending component labels, unsupported manifest features and errors. A plugin the running engine has not loaded is marked `installed — not loaded until /plugin reload`; plugins the engine loaded but that are gone on disk are listed too. |
-| `info <name>` | Full status: origin (url, ref, commit, marketplace), components, and every pending executable component with its definition. |
-| `install <source>` | `<name>@<marketplace>`, a git URL (`url[#ref]`) or a directory on the engine host. Never prompts: pending executable components are listed with the exact `/plugin approve <name> --yes` to run. |
+| `info <name>` | Full status: origin (url, ref, commit, marketplace), components, and every pending executable component with its definition. The pending components shown are remembered for `approve --yes`. |
+| `install <source>` | `<name>@<marketplace>`, a git URL (`url[#ref]`) or a directory on the engine host. Says it is working first (a clone can take a while). Never prompts: pending executable components are listed with the exact `/plugin approve <name> --yes` to run. |
 | `enable <name>` / `disable <name>` | Sets `plugins.enabled.<name>` on the engine host. |
-| `update [<name>]` | Fetches git installs (all when no name); components whose approval no longer matches are reported pending again. |
+| `update [<name>]` | Fetches git installs (all when no name); components whose approval no longer matches are reported pending again, grouped by plugin. Updating all reports how many plugins failed. |
 | `remove <name>` | Removes a git install Coda made, drops a path reference, or disables a marketplace plugin. |
-| `approve <name>` | Shows the pending components with their full definitions; nothing is approved. |
-| `approve <name> --yes` | Re-reads the pending components, shows them, and approves exactly those keys. If they changed in between, the engine refuses (`approvalChanged`) and nothing is approved. |
+| `approve <name>` | Shows the pending components with their full definitions and remembers them; nothing is approved. |
+| `approve <name> --yes` | Approves exactly the keys last shown for that plugin (by `approve <name>`, `info`, or an install/update/enable result) — never a list read afresh. Refused until the components have been shown. If they changed since, the engine refuses (`approvalChanged`) and nothing is approved; review them again. |
 | `deny <name>` | Declines the pending components; nothing is recorded and they never run. |
 | `reload` | Restarts the engine on this same saved conversation (the `/resume` machinery) so plugin changes load, then reports which plugins the new engine loaded. Refused while a turn is running. A conversation with no messages has never been saved, so there is nothing to restart on: send a message first. |
 
 Each result says what happened (for example `Installed alpha 1.2.3 from marketplace m.`), any
 warnings and migrated legacy settings, and — when a new engine is needed — `Run /plugin reload to
 start a new engine on this conversation.` Nothing is ever reloaded automatically. Engine refusals
-are shown as errors with the message, the error kind (for example `[unknownPlugin]`,
-`[notAuthorized]` when `plugins.management` is disabled on the host) and the engine's hint.
+are shown as errors with the message and the error kind (for example `[unknownPlugin]`,
+`[notAuthorized]` when `plugins.management` is disabled on the host), and the engine's hint on its
+own line. A request the engine does not answer within 600 seconds is not reported as a failure:
+it may still complete on the engine host, so check `/plugin list`. Text from the engine and from
+plugins (names, descriptions, definitions, messages) is shown with control sequences and
+bidirectional overrides removed.
 
 The command line equivalent is `coda plugin`:
 
@@ -465,17 +469,20 @@ Subcommands (e.g. `/plugin list`, `/plugin info foo`) go through the normal comm
 | `r` | Reload skills. |
 | Esc | Return to the list from detail, then close. |
 
-**Plugins browser** (`/plugins`, the plugins this engine loaded):
+**Plugins browser** (`/plugins`, the plugins installed on the engine host, from `plugins/inventory`):
 
 | Key | Action |
 | --- | --- |
 | ↑ / ↓ | Move selection. |
-| Enter | Open the detail view (version, enabled, trust, external state). |
+| Enter | Open the detail view (version, source, state, trust, pending components, errors). |
 | Space | Enable or disable the selected plugin on the engine host (`plugins/enable` / `plugins/disable`, decided from its installed state). |
 | `u` | Update the selected plugin on the engine host (`plugins/update`). |
 | Esc | Return to the list from detail, then close. |
 
-Both report the result like `/plugin` and take effect after `/plugin reload`.
+Each row shows the installed state (`enabled`/`disabled`) and whether the running engine has it:
+`loaded`, `not loaded`, or `needs /plugin reload` when the installed state differs from what the
+engine loaded. After a toggle or an update the browser is re-read from the engine host. Both
+report the result like `/plugin` and take effect after `/plugin reload`.
 
 ---
 

@@ -299,6 +299,9 @@ pub struct App {
     pending_finish: Option<turn_finish::PendingFinish>,
     /// Images staged by `/image`/clipboard paste; identified by marker, not position.
     staged_images: Vec<image::StagedImage>,
+    /// The approval keys of the pending plugin components last shown for each
+    /// plugin (by lowercase name): what `/plugin approve <name> --yes` sends.
+    reviewed_approvals: std::collections::HashMap<String, Vec<String>>,
     /// The editor an open terminal paste was aimed at when it began, keyed by
     /// its transaction, so its text never lands anywhere else.
     paste_target: Option<(u64, clipboard::PasteTarget)>,

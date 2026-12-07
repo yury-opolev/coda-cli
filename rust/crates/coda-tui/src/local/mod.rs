@@ -1,10 +1,15 @@
 //! Local maintenance: the things Coda edits on *this* machine, and the gate.
 //!
-//! Some of what this front-end does has no engine API and deliberately will
-//! not get one: installing a plugin, adding a marketplace, editing
-//! `.mcp.json`. Coda must never write a remote client's filesystem on its
-//! behalf, so those operations are the *client's* own, performed knowingly by
-//! the person sitting at the terminal.
+//! Some of what this front-end does has no engine API: editing `.mcp.json`
+//! is the one that remains. Coda must never write a remote client's
+//! filesystem on its behalf, so that operation is the *client's* own,
+//! performed knowingly by the person sitting at the terminal.
+//!
+//! Plugin and marketplace management is not local maintenance any more: the
+//! engine host owns it, and `/plugin`, `/marketplace` and the plugins browser
+//! ask the engine to make every change over RPC (`plugins/*`,
+//! `marketplaces/*`). It therefore works the same for an API-only engine as
+//! for one this client started, and writes nothing on this machine.
 //!
 //! # The gate is the client's launch mode, not a server claim
 //!
@@ -24,9 +29,8 @@
 //!
 //! # What is gated
 //!
-//! Editing the MCP server file, installing/enabling plugins and managing
-//! marketplaces. In [`AccessMode::ApiOnly`] those surfaces render read-only
-//! with an explicit reason, and every write path answers
+//! Editing the MCP server file. In [`AccessMode::ApiOnly`] that surface
+//! renders read-only with an explicit reason, and every write path answers
 //! [`unsupported_remotely`] *before* touching the filesystem — never a silent
 //! fallback to editing local files that the remote engine will never read.
 
@@ -39,8 +43,8 @@ pub mod mcp;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessMode {
     /// This process started the core itself, on this machine, in this
-    /// workspace. The MCP/plugin/marketplace files the engine reads are the
-    /// ones this client would edit, so local maintenance is meaningful.
+    /// workspace. The MCP files the engine reads are the ones this client
+    /// would edit, so local maintenance is meaningful.
     TrustedLocal,
     /// The engine is somebody else's process: an explicitly supplied
     /// `--engine`/`CODA_ENGINE` binary or a proxy. Its files are not
@@ -91,8 +95,8 @@ mod tests {
 
     #[test]
     fn the_default_launch_keeps_local_maintenance_working() {
-        // The shipping behaviour: `coda` starts its own core, so the MCP,
-        // plugin and marketplace editors keep working exactly as before.
+        // The shipping behaviour: `coda` starts its own core, so the MCP
+        // editor keeps working exactly as before.
         assert_eq!(AccessMode::for_launch(false), AccessMode::TrustedLocal);
         assert!(AccessMode::for_launch(false).allows_local_maintenance());
     }
