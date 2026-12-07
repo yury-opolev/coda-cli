@@ -13,6 +13,7 @@ pub mod jsonrpc;
 pub mod mcp;
 pub mod presentation;
 pub mod messages;
+pub mod plugins;
 pub mod requests;
 pub mod responses;
 #[cfg(feature = "schema")]

@@ -1217,7 +1217,7 @@ pub struct PluginsListResult {
 }
 
 /// The components a plugin contributes, by qualified name.
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WirePluginComponents {
