@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "scanner": {
+      "command": "scanner",
+      "args": ["--version", "1"]
+    }
+  }
+}

@@ -1,0 +1,61 @@
+{
+  "name": "claude-plugins-official",
+  "owner": {
+    "name": "Anthropic",
+    "email": "support@anthropic.com"
+  },
+  "plugins": [
+    {
+      "name": "agent-sdk-dev",
+      "description": "Placeholder description (fixture).",
+      "author": {
+        "name": "Anthropic",
+        "email": "support@anthropic.com"
+      },
+      "source": "./plugins/agent-sdk-dev",
+      "category": "development",
+      "homepage": "https://github.com/anthropics/claude-plugins-public/tree/main/plugins/agent-sdk-dev"
+    },
+    {
+      "name": "ai-plugins",
+      "description": "Placeholder description (fixture).",
+      "source": {
+        "source": "url",
+        "url": "https://github.com/endorlabs/ai-plugins.git",
+        "sha": "2de00883bd2be8b8578b46ab09baf2c8731376de"
+      },
+      "homepage": "https://www.endorlabs.com"
+    },
+    {
+      "name": "42crunch-api-security-testing",
+      "description": "Placeholder description (fixture).",
+      "author": {
+        "name": "42Crunch"
+      },
+      "category": "security",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/42Crunch-AI/claude-plugins.git",
+        "path": "plugins/api-security-testing",
+        "ref": "v1.5.5",
+        "sha": "faf5305385de8afed9468904e8639be737aff39e"
+      },
+      "homepage": "https://42crunch.com"
+    },
+    {
+      "name": "xcode",
+      "displayName": "Xcode",
+      "description": "Placeholder description (fixture).",
+      "author": {
+        "name": "Apple Inc."
+      },
+      "category": "development",
+      "source": {
+        "source": "command",
+        "command": "xcrun agent plugin path --plugin-format claude",
+        "mode": "link"
+      },
+      "homepage": "https://developer.apple.com/xcode/"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "name": "build-perf-cpp",
+  "description": "Placeholder description (fixture).",
+  "version": "1.0.0",
+  "author": {
+    "name": "Fixture Author"
+  },
+  "license": "MIT",
+  "keywords": ["cpp"],
+  "skills": ["skills/"],
+  "hooks": "hooks/hooks.json"
+}

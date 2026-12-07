@@ -1,0 +1,9 @@
+{
+  "name": "agent-sdk-dev",
+  "description": "Placeholder description (fixture).",
+  "version": "1.0.1",
+  "author": {
+    "name": "Anthropic",
+    "email": "support@anthropic.com"
+  }
+}
