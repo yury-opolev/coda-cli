@@ -169,6 +169,14 @@ pub struct App {
     /// updated a selection whose anchor was still at its default, selecting
     /// from the top of the transcript.
     dragging: bool,
+    /// The link target a left press landed on, while that click is still whole.
+    ///
+    /// A release alone is not a click: Windows Terminal can own a Ctrl+click
+    /// on a URL, launch it itself and forward only the release. So a link
+    /// opens only when its release matches this press, and anything that
+    /// breaks the gesture in between — a drag, a modal, focus loss, a resize —
+    /// clears it.
+    link_press: Option<link::LinkTarget>,
     /// Stable position anchor captured when the viewport detaches.
     ///
     /// Resolved to a new global row on every reflow (width change) so the

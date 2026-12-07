@@ -1683,6 +1683,7 @@ impl App {
             spinner_at: None,
             connected_provider: None,
             dragging: false,
+            link_press: None,
             detached_anchor: None,
             turn: None,
             interrupt_ack: None,

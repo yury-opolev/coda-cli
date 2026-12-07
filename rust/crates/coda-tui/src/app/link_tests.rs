@@ -11,15 +11,18 @@ use std::sync::{Arc, Mutex};
 use coda_boot::browser::{BrowserLaunchError, LinkOpenMode};
 use coda_proto::Correlation;
 use coda_render::tool::{CallStatus, ToolActivity, ToolCall, ToolDisplayMode};
-use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 use serde_json::json;
 
 use super::link::LinkEffects;
 use super::serve::tests::{app_with, Harness};
 use super::App;
+use crate::input::InputAction;
 use crate::local::AccessMode;
-use crate::surface::context_menu::LinkMenuSurface;
+use crate::surface::context_menu::{LinkAction, LinkMenuSurface};
 use crate::transcript::{ActivityKey, Block, NoticeLevel};
 
 const URL: &str =
@@ -98,6 +101,11 @@ struct Fragment {
 
 /// Every visible fragment of a link to [`URL`], top to bottom.
 fn visible_fragments(app: &App) -> Vec<Fragment> {
+    visible_fragments_of(app, URL)
+}
+
+/// Every visible fragment of a link to `url`, top to bottom.
+fn visible_fragments_of(app: &App, url: &str) -> Vec<Fragment> {
     let (origin_row, height) = app.transcript_origin;
     let visible = app.viewport.visible_range();
     let mut out = Vec::new();
@@ -107,7 +115,7 @@ fn visible_fragments(app: &App) -> Vec<Fragment> {
             break;
         }
         let row = &app.rows[index];
-        for link in row.links.iter().filter(|link| &*link.url == URL) {
+        for link in row.links.iter().filter(|link| &*link.url == url) {
             out.push(Fragment {
                 screen_row: origin_row + offset as u16,
                 start: link.start as u16,
@@ -287,4 +295,199 @@ async fn after_a_resize_every_fragment_still_opens_the_full_url() {
 
     frame(app, 33, 30);
     assert!(click_every_fragment(app, &recorder).await > narrow);
+}
+
+// --- One click, one launch -------------------------------------------------
+//
+// A link opens only when a left press and its release both reach Coda on the
+// same link. Windows Terminal (URL detection on) owns a Ctrl+click on a URL:
+// it launches the browser itself and forwards only the release, so a release
+// on its own must open nothing.
+
+const OTHER_URL: &str = "https://other.example/path";
+
+fn ctrl_mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent { kind, column, row, modifiers: KeyModifiers::CONTROL }
+}
+
+fn press() -> MouseEventKind {
+    MouseEventKind::Down(MouseButton::Left)
+}
+
+fn release() -> MouseEventKind {
+    MouseEventKind::Up(MouseButton::Left)
+}
+
+fn opened() -> Vec<Effect> {
+    vec![Effect::Open(URL.into(), LinkOpenMode::Default)]
+}
+
+/// A harness with one assistant block holding [`URL`], drawn, and the cell
+/// a click on the link's first fragment lands on.
+fn link_app() -> (Harness, Recorder, (u16, u16)) {
+    let (mut harness, recorder) = harness();
+    let app = &mut harness.app;
+    app.state.transcript.push(Block::Assistant { text: format!("Read {URL} now."), complete: true });
+    frame(app, 40, 30);
+    let fragment = visible_fragments(app)[0];
+    (harness, recorder, (fragment.start + 1, fragment.screen_row))
+}
+
+#[tokio::test]
+async fn a_plain_click_on_a_link_opens_it_once() {
+    let (mut harness, recorder, (column, row)) = link_app();
+    left_click(&mut harness.app, column, row).await;
+    assert_eq!(recorder.take(), opened());
+}
+
+#[tokio::test]
+async fn a_ctrl_click_whose_press_and_release_reach_coda_opens_it_once() {
+    let (mut harness, recorder, (column, row)) = link_app();
+    let app = &mut harness.app;
+    app.on_mouse(ctrl_mouse(press(), column, row)).await;
+    app.on_mouse(ctrl_mouse(release(), column, row)).await;
+    assert_eq!(recorder.take(), opened());
+}
+
+#[tokio::test]
+async fn a_lone_release_on_a_link_opens_nothing() {
+    let (mut harness, recorder, (column, row)) = link_app();
+    harness.app.on_mouse(mouse(release(), column, row)).await;
+    assert!(recorder.take().is_empty());
+}
+
+#[tokio::test]
+async fn a_host_owned_ctrl_click_opens_nothing_and_does_not_swallow_the_next_click() {
+    let (mut harness, recorder, (column, row)) = link_app();
+    let app = &mut harness.app;
+    // The terminal launched the browser itself; only the release arrives.
+    app.on_mouse(ctrl_mouse(release(), column, row)).await;
+    assert!(recorder.take().is_empty(), "the forwarded release must not launch again");
+
+    left_click(app, column, row).await;
+    assert_eq!(recorder.take(), opened(), "a later real click still opens");
+}
+
+#[tokio::test]
+async fn a_duplicated_release_after_a_click_opens_once() {
+    let (mut harness, recorder, (column, row)) = link_app();
+    let app = &mut harness.app;
+    app.on_mouse(mouse(press(), column, row)).await;
+    app.on_mouse(mouse(release(), column, row)).await;
+    app.on_mouse(mouse(release(), column, row)).await;
+    assert_eq!(recorder.take(), opened());
+}
+
+#[tokio::test]
+async fn a_duplicated_press_and_release_open_once() {
+    let (mut harness, recorder, (column, row)) = link_app();
+    let app = &mut harness.app;
+    app.on_mouse(mouse(press(), column, row)).await;
+    app.on_mouse(mouse(press(), column, row)).await;
+    app.on_mouse(mouse(release(), column, row)).await;
+    app.on_mouse(mouse(release(), column, row)).await;
+    assert_eq!(recorder.take(), opened());
+}
+
+#[tokio::test]
+async fn two_separate_clicks_open_twice() {
+    let (mut harness, recorder, (column, row)) = link_app();
+    let app = &mut harness.app;
+    left_click(app, column, row).await;
+    left_click(app, column, row).await;
+    assert_eq!(recorder.take(), [opened(), opened()].concat());
+}
+
+#[tokio::test]
+async fn a_press_on_one_link_and_a_release_on_another_opens_nothing() {
+    let (mut harness, recorder, _) = link_app();
+    let app = &mut harness.app;
+    app.state
+        .transcript
+        .push(Block::Assistant { text: format!("See {OTHER_URL} too."), complete: true });
+    frame(app, 40, 30);
+    let first = visible_fragments(app)[0];
+    let other = visible_fragments_of(app, OTHER_URL)[0];
+
+    app.on_mouse(mouse(press(), first.start + 1, first.screen_row)).await;
+    app.on_mouse(mouse(release(), other.start + 1, other.screen_row)).await;
+    assert!(recorder.take().is_empty());
+}
+
+#[tokio::test]
+async fn losing_focus_between_press_and_release_cancels_the_click() {
+    let (mut harness, recorder, (column, row)) = link_app();
+    let app = &mut harness.app;
+    app.on_mouse(mouse(press(), column, row)).await;
+    app.apply_input(InputAction::FocusLost).await;
+    app.on_mouse(mouse(release(), column, row)).await;
+    assert!(recorder.take().is_empty());
+}
+
+#[tokio::test]
+async fn a_resize_between_press_and_release_cancels_the_click() {
+    let (mut harness, recorder, (column, row)) = link_app();
+    let app = &mut harness.app;
+    app.on_mouse(mouse(press(), column, row)).await;
+    app.apply_input(InputAction::Resize(40, 30)).await;
+    frame(app, 40, 30);
+    app.on_mouse(mouse(release(), column, row)).await;
+    assert!(recorder.take().is_empty());
+}
+
+#[tokio::test]
+async fn a_surface_opening_between_press_and_release_cancels_the_click() {
+    let (mut harness, recorder, (column, row)) = link_app();
+    let app = &mut harness.app;
+    app.on_mouse(mouse(press(), column, row)).await;
+    app.open_link_menu(URL.into(), (0, 0));
+    // A key release reaches `apply_input` but the bindings ignore it, so only
+    // the open-surface guard there can cancel the press.
+    let key =
+        KeyEvent::new_with_kind(KeyCode::Char('x'), KeyModifiers::NONE, KeyEventKind::Release);
+    app.apply_input(InputAction::Key(key)).await;
+    app.surfaces.pop();
+    app.on_mouse(mouse(release(), column, row)).await;
+    assert!(recorder.take().is_empty());
+}
+
+#[tokio::test]
+async fn a_release_on_the_link_while_a_surface_is_open_opens_nothing() {
+    let (mut harness, recorder, (column, row)) = link_app();
+    let app = &mut harness.app;
+    app.on_mouse(mouse(press(), column, row)).await;
+    app.open_link_menu(URL.into(), (0, 0));
+    // Driven past `on_mouse`: the menu would take this release itself (it
+    // dismisses on a release outside it) and cancel the press there, so only
+    // the transcript path can reach the guard in `release_link_press`.
+    app.decide_pointer_action(mouse(release(), column, row));
+    assert!(recorder.take().is_empty());
+}
+
+#[tokio::test]
+async fn a_buttonless_move_between_press_and_release_cancels_the_click() {
+    let (mut harness, recorder, (column, row)) = link_app();
+    let app = &mut harness.app;
+    app.on_mouse(mouse(press(), column, row)).await;
+    app.on_mouse(mouse(MouseEventKind::Moved, column, row)).await;
+    app.on_mouse(mouse(release(), column, row)).await;
+    assert!(recorder.take().is_empty());
+}
+
+#[tokio::test]
+async fn each_context_menu_action_acts_exactly_once() {
+    let (mut harness, recorder, (column, row)) = link_app();
+    let app = &mut harness.app;
+    let cases = [
+        (LinkAction::Open, vec![Effect::Open(URL.into(), LinkOpenMode::Default)]),
+        (LinkAction::OpenPrivate, vec![Effect::Open(URL.into(), LinkOpenMode::Private)]),
+        (LinkAction::Copy, vec![Effect::Copy(URL.into())]),
+    ];
+    for (action, expected) in cases {
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Right), column, row)).await;
+        assert!(!app.surfaces.is_empty(), "the right-click opened the menu");
+        app.perform_link_action(URL.into(), action);
+        assert_eq!(recorder.take(), expected);
+        assert!(app.surfaces.is_empty());
+    }
 }

@@ -41,7 +41,56 @@ impl LinkEffects for SystemLinkEffects {
     }
 }
 
+/// The link a left press landed on: the URL and the exact rendered run, so a
+/// release on a different link — or on a transcript that reflowed under the
+/// pointer — is not taken for the same click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LinkTarget {
+    url: String,
+    row: usize,
+    start: usize,
+}
+
 impl App {
+    /// The link run under a pointer position, identified precisely enough to
+    /// match a press against its release.
+    pub(super) fn link_target_at(&self, column: u16, row: u16) -> Option<LinkTarget> {
+        let pos = self.mouse_to_selection(column, row)?;
+        let line = self.rows.get(pos.row)?;
+        let span = line.link_span_at(pos.col)?;
+        Some(LinkTarget { url: span.url.to_string(), row: pos.row, start: span.start })
+    }
+
+    /// Abandons any link click in progress, so its release opens nothing.
+    pub(super) fn cancel_link_press(&mut self) {
+        self.link_press = None;
+    }
+
+    /// Completes a link click on a left release that selected nothing.
+    ///
+    /// Opens only when the release lands on the very link run the press did
+    /// and no surface has come up in between. A release with no press behind
+    /// it is not a click — the terminal may have owned the press (Windows
+    /// Terminal launches a Ctrl+clicked URL itself and forwards only the
+    /// release) — so it opens nothing and leaves the next click untouched.
+    pub(super) fn release_link_press(&mut self, column: u16, row: u16) {
+        let pressed = self.link_press.take();
+        let target = self.link_target_at(column, row);
+        let ignored = match (pressed, target) {
+            (None, Some(_)) => Some("unmatched_release"),
+            (Some(_), _) if !self.surfaces.is_empty() => Some("intercepted"),
+            (Some(pressed), Some(target)) if pressed == target => {
+                self.open_link(&target.url, LinkOpenMode::Default, "click");
+                None
+            }
+            (Some(_), _) => Some("target_changed"),
+            (None, None) => None,
+        };
+        if let Some(reason) = ignored {
+            coda_diagnostics::record(coda_diagnostics::Event::LinkGestureIgnored { reason });
+        }
+    }
+
     /// The hyperlink under a pointer position, if the click landed on one.
     ///
     /// Reuses the existing screen-cell → transcript-row mapping, then asks the
@@ -61,8 +110,24 @@ impl App {
     /// a dangerous scheme, or private mode with no private-capable browser — is
     /// surfaced as a notice rather than swallowed, so the user is never told a
     /// window is private when it is not.
-    pub(super) fn open_link(&mut self, url: &str, mode: LinkOpenMode) {
-        match self.link_effects.open(url, mode) {
+    pub(super) fn open_link(&mut self, url: &str, mode: LinkOpenMode, trigger: &'static str) {
+        let result = self.link_effects.open(url, mode);
+        let outcome = match &result {
+            Ok(()) => "launched",
+            Err(
+                BrowserLaunchError::PrivateModeUnavailable
+                | BrowserLaunchError::SchemeNotAllowed(_)
+                | BrowserLaunchError::UnsafeUrl
+                | BrowserLaunchError::InvalidUrl,
+            ) => "refused",
+            Err(
+                BrowserLaunchError::LauncherUnavailable
+                | BrowserLaunchError::RuntimeUnavailable
+                | BrowserLaunchError::Launch(_),
+            ) => "failed",
+        };
+        coda_diagnostics::record(coda_diagnostics::Event::LinkActivation { trigger, outcome });
+        match result {
             Ok(()) => {
                 let destination = match mode {
                     LinkOpenMode::Default => "browser",
@@ -161,8 +226,10 @@ impl App {
         self.surfaces.pop();
         match action {
             LinkAction::Copy => self.copy_link(&url),
-            LinkAction::Open => self.open_link(&url, LinkOpenMode::Default),
-            LinkAction::OpenPrivate => self.open_link(&url, LinkOpenMode::Private),
+            LinkAction::Open => self.open_link(&url, LinkOpenMode::Default, "menu_open"),
+            LinkAction::OpenPrivate => {
+                self.open_link(&url, LinkOpenMode::Private, "menu_private")
+            }
         }
     }
 }

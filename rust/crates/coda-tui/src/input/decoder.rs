@@ -246,6 +246,11 @@ pub struct Decoder {
     inner_high: Option<u16>,
     key_high: Option<u16>,
     buttons: MouseButtonsPressed,
+    /// Latched by the first SGR mouse report. A console could deliver one
+    /// click both as MOUSE_EVENT records and as VT reports, so once the VT
+    /// transport is known to work native mouse records are ignored; consoles
+    /// that only send native records (legacy conhost) never latch it.
+    vt_mouse: bool,
     txn: u64,
     last_input: Option<Instant>,
 }
@@ -297,6 +302,14 @@ impl Decoder {
     /// Aborts an open paste and discards every partial sequence.
     pub fn cancel(&mut self) {
         self.abort_paste(PasteAbort::Cancelled);
+    }
+
+    /// Forgets which mouse transport the console uses, along with the native
+    /// button state. Call when input is re-taken after another program had
+    /// the console, since its transport may have changed in between.
+    pub fn reset_mouse_transport(&mut self) {
+        self.vt_mouse = false;
+        self.buttons = MouseButtonsPressed::default();
     }
 
     pub fn next_action(&mut self) -> Option<InputAction> {
@@ -524,6 +537,7 @@ impl Decoder {
                 if let Some(rest) = params.strip_prefix('<') {
                     if matches!(final_byte, 'M' | 'm') {
                         if let Some(event) = sgr_mouse(rest, final_byte == 'M') {
+                            self.vt_mouse = true;
                             self.push(InputAction::Mouse(event));
                         }
                     }
@@ -593,6 +607,9 @@ impl Decoder {
 
     /// A port of crossterm's Windows `parse_mouse_event_record`.
     fn native_mouse(&mut self, record: MouseRecord) {
+        if self.vt_mouse {
+            return;
+        }
         let left = record.buttons & FROM_LEFT_1ST_BUTTON_PRESSED != 0;
         let right = record.buttons & RIGHTMOST_BUTTON_PRESSED != 0;
         let middle = record.buttons & FROM_LEFT_2ND_BUTTON_PRESSED != 0;
@@ -1013,6 +1030,80 @@ mod tests {
                 InputAction::Resize(80, 24),
                 InputAction::FocusGained,
                 InputAction::FocusLost,
+            ]
+        );
+    }
+
+    /// Once an SGR report has been seen, native records are dropped. The
+    /// reverse order on the very first click (native press, then SGR) can
+    /// still yield one extra press; the app-level gesture absorbs it, since a
+    /// release only opens a link a press armed and a repeat press re-arms it.
+    #[test]
+    fn a_click_delivered_both_natively_and_as_sgr_is_decoded_once() {
+        let native = |buttons| {
+            Record::Mouse(MouseRecord {
+                column: 4,
+                row: 2,
+                buttons,
+                flags: 0,
+                state: 0,
+            })
+        };
+        let mut records = raw("\x1b[<0;5;3M");
+        records.push(native(1));
+        records.extend(raw("\x1b[<0;5;3m"));
+        records.push(native(0));
+        assert_eq!(
+            decode(records),
+            vec![
+                mouse(MouseEventKind::Down(MouseButton::Left), 4, 2),
+                mouse(MouseEventKind::Up(MouseButton::Left), 4, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn resetting_the_mouse_transport_decodes_native_records_again() {
+        let native = |buttons| {
+            Record::Mouse(MouseRecord {
+                column: 4,
+                row: 2,
+                buttons,
+                flags: 0,
+                state: 0,
+            })
+        };
+        let t0 = Instant::now();
+        let mut decoder = Decoder::new();
+        for record in raw("\x1b[<0;5;3M\x1b[<0;5;3m") {
+            decoder.feed(record, t0);
+        }
+        decoder.feed(native(1), t0);
+        decoder.feed(native(0), t0);
+        let mut latched = Vec::new();
+        while let Some(action) = decoder.next_action() {
+            latched.push(action);
+        }
+        assert_eq!(
+            latched,
+            vec![
+                mouse(MouseEventKind::Down(MouseButton::Left), 4, 2),
+                mouse(MouseEventKind::Up(MouseButton::Left), 4, 2),
+            ]
+        );
+
+        decoder.reset_mouse_transport();
+        decoder.feed(native(1), t0);
+        decoder.feed(native(0), t0);
+        let mut after = Vec::new();
+        while let Some(action) = decoder.next_action() {
+            after.push(action);
+        }
+        assert_eq!(
+            after,
+            vec![
+                mouse(MouseEventKind::Down(MouseButton::Left), 4, 2),
+                mouse(MouseEventKind::Up(MouseButton::Left), 4, 2),
             ]
         );
     }
