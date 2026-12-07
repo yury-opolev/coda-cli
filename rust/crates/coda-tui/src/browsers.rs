@@ -6,8 +6,9 @@
 use chrono::{DateTime, Utc};
 use coda_proto::history::SessionSummaryDto;
 use coda_proto::messages::{
-    ScheduledTask, WireHook, WireModel, WirePlugin, WireSkill,
+    ScheduledTask, WireHook, WireModel, WireSkill,
 };
+use coda_proto::plugins::PluginStatus;
 
 use crate::config::McpServer;
 use coda_proto::responses::TaskListResult;
@@ -242,16 +243,22 @@ pub fn skills(skills: &[WireSkill]) -> Browser {
     browser
 }
 
-/// The plugin browser.
-pub fn plugins(plugins: &[WirePlugin]) -> Browser {
+/// The plugin browser: what is installed on the engine host, and whether the
+/// running engine has it.
+///
+/// Every cell is the engine's or a plugin manifest's text, so each goes
+/// through [`crate::render::untrusted_line`].
+pub fn plugins(plugins: &[PluginStatus]) -> Browser {
+    use crate::render::untrusted_line as clean;
     let mut browser = Browser::new(
         format!("Plugins — {}", plugins.len()),
         vec![
             Column::new("", 1),
             Column::new("name", 24),
             Column::new("version", 10),
-            Column::new("scope", 9),
-            Column::new("trust", 7),
+            Column::new("state", 8),
+            Column::new("trust", 11),
+            Column::new("engine", 20),
         ],
     )
     .with_footer(
@@ -263,29 +270,45 @@ pub fn plugins(plugins: &[WirePlugin]) -> Browser {
         plugins
             .iter()
             .map(|plugin| {
-                let status = if !plugin.trusted {
+                let status = if !plugin.pending_approval.is_empty() {
                     glyph::BLOCKED
                 } else if plugin.enabled {
                     glyph::ACTIVE
                 } else {
                     glyph::INACTIVE
                 };
-                let detail = vec![
-                    format!("name     {}", plugin.name),
-                    format!("version  {}", plugin.version.clone().unwrap_or_default()),
-                    format!("enabled  {}", yes_no(plugin.enabled)),
-                    format!("trusted  {}", yes_no(plugin.trusted)),
-                    format!("external {}", yes_no(plugin.is_external)),
+                let state = if plugin.enabled { "enabled" } else { "disabled" };
+                let engine = plugin_engine_state(plugin);
+                let version = clean(plugin.version.as_deref().unwrap_or_default());
+                let mut detail = vec![
+                    format!("name     {}", clean(&plugin.name)),
+                    format!("version  {version}"),
+                    format!("source   {}", clean(&plugin.source)),
+                    format!("state    {state}"),
+                    format!("trust    {}", clean(&plugin.trust)),
+                    format!("engine   {engine}"),
+                    format!("root     {}", clean(&plugin.root)),
                 ];
+                for component in &plugin.pending_approval {
+                    detail.push(format!("pending  {}", clean(&component.label)));
+                }
+                for error in &plugin.errors {
+                    detail.push(format!("error    {}", clean(error)));
+                }
+                if let Some(description) = plugin.description.as_deref() {
+                    detail.push(String::new());
+                    detail.push(clean(description));
+                }
 
                 Item::new(
                     &plugin.name,
                     vec![
                         status.to_string(),
-                        plugin.name.clone(),
-                        plugin.version.clone().unwrap_or_default(),
-                        if plugin.is_external { "external" } else { "local" }.to_string(),
-                        if plugin.trusted { "trusted" } else { "blocked" }.to_string(),
+                        clean(&plugin.name),
+                        version,
+                        state.to_string(),
+                        clean(&plugin.trust),
+                        engine.to_string(),
                     ],
                 )
                 .with_detail(detail)
@@ -293,6 +316,17 @@ pub fn plugins(plugins: &[WirePlugin]) -> Browser {
             .collect(),
     );
     browser
+}
+
+/// Whether the running engine has a plugin as installed.
+fn plugin_engine_state(plugin: &PluginStatus) -> &'static str {
+    if plugin.requires_new_engine {
+        "needs /plugin reload"
+    } else if plugin.loaded {
+        "loaded"
+    } else {
+        "not loaded"
+    }
 }
 
 /// The hook browser.
@@ -1116,23 +1150,32 @@ mod tests {
     }
 
     #[test]
-    fn the_plugin_browser_marks_untrusted_plugins_as_blocked() {
-        let plugins_list: Vec<WirePlugin> = serde_json::from_value(json!([
-            { "name": "ok", "enabled": true, "trusted": true },
-            { "name": "off", "enabled": false, "trusted": true },
-            { "name": "bad", "enabled": true, "trusted": false }
+    fn the_plugin_browser_shows_installed_state_and_what_needs_a_reload() {
+        let plugins_list: Vec<PluginStatus> = serde_json::from_value(json!([
+            { "name": "ok", "enabled": true, "trust": "notRequired", "loaded": true },
+            { "name": "off", "enabled": false, "trust": "notRequired", "requiresNewEngine": true, "loaded": true },
+            { "name": "gated", "enabled": true, "trust": "pending",
+              "pendingApproval": [{ "label": "mcpServer:srv", "key": "k" }] },
+            { "name": "evil\u{1b}[2J\u{202E}", "enabled": true, "trust": "notRequired" }
         ]))
         .expect("plugins");
 
         let browser = plugins(&plugins_list);
         let rows = browser.visible_items();
         assert_eq!(rows[0].cells[0], glyph::ACTIVE);
+        assert_eq!(rows[0].cells[3], "enabled");
+        assert_eq!(rows[0].cells[5], "loaded");
         assert_eq!(rows[1].cells[0], glyph::INACTIVE);
+        assert_eq!(rows[1].cells[3], "disabled");
+        assert_eq!(rows[1].cells[5], "needs /plugin reload");
         assert_eq!(
             rows[2].cells[0],
             glyph::BLOCKED,
-            "an untrusted plugin must be visibly distinct even when enabled"
+            "a plugin waiting for approval must be visibly distinct even when enabled"
         );
+        assert_eq!(rows[2].cells[5], "not loaded");
+        assert_eq!(rows[3].cells[1], "evil");
+        assert!(rows[3].detail.iter().all(|l| !l.contains('\u{1b}') && !l.contains('\u{202E}')));
     }
 
     #[test]

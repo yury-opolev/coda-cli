@@ -44,10 +44,6 @@ impl Paths {
         self.user_root.join("settings.json")
     }
 
-    pub fn plugin_state(&self) -> PathBuf {
-        self.user_root.join("plugin-state.json")
-    }
-
     /// User-scoped MCP configuration.
     pub fn user_mcp(&self) -> PathBuf {
         self.user_root.join(".mcp.json")
@@ -477,114 +473,9 @@ impl Settings {
         }
     }
 
-    // -- Marketplaces --------------------------------------------------------
-
-    /// Registered marketplace registries as (name, source-URL-or-path) pairs.
-    pub fn marketplaces(&self) -> Vec<(String, String)> {
-        self.root
-            .get("marketplaces")
-            .and_then(Value::as_object)
-            .map(|obj| {
-                obj.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    pub fn add_marketplace(&mut self, name: &str, source: &str) {
-        self.object_mut("marketplaces")
-            .insert(name.to_string(), Value::String(source.to_string()));
-    }
-
-    pub fn remove_marketplace(&mut self, name: &str) -> bool {
-        if let Some(obj) = self
-            .root
-            .as_object_mut()
-            .and_then(|obj| obj.get_mut("marketplaces"))
-            .and_then(Value::as_object_mut)
-        {
-            obj.remove(name).is_some()
-        } else {
-            false
-        }
-    }
-
     /// The raw document, for diagnostics.
     pub fn raw(&self) -> &Value {
         &self.root
-    }
-}
-
-// ---------------------------------------------------------------------------
-// plugin-state.json
-// ---------------------------------------------------------------------------
-
-/// `~/.coda/plugin-state.json`, which decides whether a plugin loads.
-#[derive(Debug, Clone)]
-pub struct PluginState {
-    path: PathBuf,
-    root: Value,
-}
-
-impl PluginState {
-    pub fn load(paths: &Paths) -> Result<Self, ConfigError> {
-        let path = paths.plugin_state();
-        Ok(Self {
-            root: read_json(&path)?,
-            path,
-        })
-    }
-
-    pub fn save(&self) -> Result<(), ConfigError> {
-        write_json(&self.path, &self.root)
-    }
-
-    fn list(&self, key: &str) -> Vec<String> {
-        self.root
-            .get(key)
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    fn set_list(&mut self, key: &str, values: Vec<String>) {
-        let array = values.into_iter().map(Value::String).collect();
-        self.root
-            .as_object_mut()
-            .expect("object")
-            .insert(key.to_string(), Value::Array(array));
-    }
-
-    pub fn is_disabled(&self, name: &str) -> bool {
-        self.list("disabledPlugins").iter().any(|p| p == name)
-    }
-
-    /// Enables or disables a plugin, keeping both lists consistent.
-    pub fn set_enabled(&mut self, name: &str, enabled: bool) {
-        let mut disabled = self.list("disabledPlugins");
-        let mut explicit = self.list("explicitlyEnabled");
-
-        if enabled {
-            disabled.retain(|p| p != name);
-            if !explicit.iter().any(|p| p == name) {
-                explicit.push(name.to_string());
-            }
-        } else {
-            explicit.retain(|p| p != name);
-            if !disabled.iter().any(|p| p == name) {
-                disabled.push(name.to_string());
-            }
-        }
-
-        self.set_list("disabledPlugins", disabled);
-        self.set_list("explicitlyEnabled", explicit);
     }
 }
 
@@ -1526,54 +1417,6 @@ mod tests {
     }
 
     #[test]
-    fn toggling_a_plugin_updates_both_lists() {
-        let (_dir, paths) = temp_paths();
-        let mut state = PluginState::load(&paths).expect("load");
-
-        state.set_enabled("mine", false);
-        assert!(state.is_disabled("mine"));
-
-        state.set_enabled("mine", true);
-        assert!(!state.is_disabled("mine"));
-
-        state.save().expect("save");
-        let reloaded = PluginState::load(&paths).expect("reload");
-        assert!(!reloaded.is_disabled("mine"));
-    }
-
-    #[test]
-    fn toggling_a_plugin_preserves_installed_versions() {
-        let (_dir, paths) = temp_paths();
-        write(
-            &paths.plugin_state(),
-            json!({
-                "disabledPlugins": [],
-                "installedVersions": { "p": { "version": "1.0.0", "source": "local" } }
-            }),
-        );
-
-        let mut state = PluginState::load(&paths).expect("load");
-        state.set_enabled("p", false);
-        state.save().expect("save");
-
-        let reloaded = read_json(&paths.plugin_state()).expect("reread");
-        assert_eq!(reloaded["installedVersions"]["p"]["version"], "1.0.0");
-        assert_eq!(reloaded["disabledPlugins"][0], "p");
-    }
-
-    #[test]
-    fn disabling_a_plugin_twice_does_not_duplicate_it() {
-        let (_dir, paths) = temp_paths();
-        let mut state = PluginState::load(&paths).expect("load");
-        state.set_enabled("p", false);
-        state.set_enabled("p", false);
-        state.save().expect("save");
-
-        let reloaded = read_json(&paths.plugin_state()).expect("reread");
-        assert_eq!(reloaded["disabledPlugins"].as_array().unwrap().len(), 1);
-    }
-
-    #[test]
     fn reads_mcp_servers_from_the_user_file() {
         let (_dir, paths) = temp_paths();
         write(
@@ -1808,29 +1651,6 @@ mod tests {
         settings.set_telemetry(false, "debug", false);
         settings.save().expect("save");
         assert!(!Settings::load(&paths).expect("reload").log_enabled());
-    }
-
-    #[test]
-    fn marketplace_add_and_remove_round_trip() {
-        let (_dir, paths) = temp_paths();
-        let mut settings = Settings::load(&paths).expect("load");
-        assert!(settings.marketplaces().is_empty());
-        settings.add_marketplace("community", "https://example.com/plugins.json");
-        settings.save().expect("save");
-        let reloaded = Settings::load(&paths).expect("reload");
-        let markets = reloaded.marketplaces();
-        assert_eq!(markets.len(), 1);
-        assert_eq!(markets[0].0, "community");
-        assert_eq!(markets[0].1, "https://example.com/plugins.json");
-    }
-
-    #[test]
-    fn removing_a_marketplace_returns_whether_it_existed() {
-        let (_dir, paths) = temp_paths();
-        let mut settings = Settings::load(&paths).expect("load");
-        settings.add_marketplace("a", "src://a");
-        assert!(settings.remove_marketplace("a"));
-        assert!(!settings.remove_marketplace("nope"));
     }
 
     #[test]

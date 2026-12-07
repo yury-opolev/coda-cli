@@ -72,22 +72,36 @@ impl App {
     /// would not spawn, wiped a perfectly healthy conversation and left the
     /// user with an error message and an empty screen.
     pub(in crate::app) async fn resume_to_session(&mut self, session_id: String) {
+        match self.restart_on_session(session_id.clone(), "Resuming a session").await {
+            Ok(true) => {
+                let escaped = coda_render::text::sanitize(&session_id);
+                self.notice(format!("Resumed session {escaped}."), NoticeLevel::Info);
+            }
+            Ok(false) => {}
+            Err(error) => self.notice(format!("{error}"), NoticeLevel::Error),
+        }
+    }
+
+    /// Starts a new engine on the saved `session_id` and adopts it.
+    ///
+    /// `Ok(true)`: adopted. `Ok(false)`: refused, and the user was told why.
+    /// `Err`: the new engine could not be started on that session; nothing on
+    /// screen was touched and the current engine keeps running.
+    pub(in crate::app) async fn restart_on_session(
+        &mut self,
+        session_id: String,
+        what: &str,
+    ) -> Result<bool, crate::api::boot::BootError> {
         // Before the spawn, not after it: a sign-out's transaction is
         // uncancellable and runs on its own task, so a child started while it
         // is in flight is a child holding a credential that is about to be
         // deleted — and one nobody asked for.
-        if !self.engine_start_allowed("Resuming a session") {
-            return;
+        if !self.engine_start_allowed(what) {
+            return Ok(false);
         }
         let intent = coda_boot::SessionIntent::Resume(session_id.clone());
-        let booted = match crate::api::boot::boot(self.engine_command.clone(), &intent, "coda-tui")
-            .await
-        {
-            Ok(booted) => booted,
-            Err(error) => {
-                return self.notice(format!("{error}"), NoticeLevel::Error);
-            }
-        };
+        let booted =
+            crate::api::boot::boot(self.engine_command.clone(), &intent, "coda-tui").await?;
 
         // Asked again on the far side of the await. Nothing on the loop can
         // start a sign-out while this one is running today, but "the boot is
@@ -99,11 +113,12 @@ impl App {
             tokio::spawn(async move {
                 let _ = booted.engine.shutdown(grace).await;
             });
-            return self.notice(
+            self.notice(
                 "A sign-in or sign-out started while the session was being resumed, so the \
                  engine that had started was stopped and nothing was changed.",
                 NoticeLevel::Warning,
             );
+            return Ok(false);
         }
 
         // Committed: the new engine is up, so the conversation on screen is
@@ -112,14 +127,13 @@ impl App {
         self.close_browser();
         self.apply(UiEvent::Cleared);
         self.adopt_engine(booted);
-        let escaped = coda_render::text::sanitize(&session_id);
-        self.notice(format!("Resumed session {escaped}."), NoticeLevel::Info);
         // The resumed session can be on a different provider or model than
         // the one just left; `adopt_engine` already dropped the previous
         // engine's cached names (see `UiEvent::EngineAdopted`), and this is
         // what re-earns them from the process actually running now, exactly
         // as a fresh sign-in does.
         self.load_models().await;
+        Ok(true)
     }
 
     /// `/fork` — branch the live conversation into a new session.

@@ -249,6 +249,12 @@ impl AuthState {
         self.flow.is_active() || self.booting.is_some()
     }
 
+    /// Makes a sign-in look in flight, for tests of what it must refuse.
+    #[cfg(test)]
+    pub(crate) fn hold_booting_for_test(&mut self, booting: tokio::task::JoinHandle<()>) {
+        self.booting = Some(booting);
+    }
+
     /// How this login opens an address, or `None` when it may not open one.
     fn opener(&self) -> Option<crate::local::login::BrowserOpener> {
         if !self.browser_allowed {

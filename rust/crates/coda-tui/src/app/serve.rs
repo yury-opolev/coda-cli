@@ -1714,6 +1714,7 @@ impl App {
             restarted: None,
             pending_finish: None,
             staged_images: Vec::new(),
+            reviewed_approvals: Default::default(),
             paste_target: None,
             pastes_since_submit: 0,
             selection: crate::selection::TranscriptSelection::new(),
@@ -1842,6 +1843,27 @@ pub(in crate::app) mod tests {
         access_mode: crate::local::AccessMode,
         answer: impl Fn(&str, &Value) -> Option<Result<Value, (i64, String)>> + Send + 'static,
     ) -> Harness {
+        app_pump_raw(access_mode, move |method, params| {
+            answer(method, params).map(|outcome| {
+                outcome.map_err(|(code, message)| json!({ "code": code, "message": message }))
+            })
+        })
+    }
+
+    /// Builds an `App` whose engine may refuse with a complete JSON-RPC
+    /// `error` object — `data` included, which is where the engine's plugin
+    /// service puts the error `kind` and `hint`.
+    pub(in crate::app) fn app_answering_errors(
+        access_mode: crate::local::AccessMode,
+        answer: impl Fn(&str, &Value) -> Result<Value, Value> + Send + 'static,
+    ) -> Harness {
+        app_pump_raw(access_mode, move |method, params| Some(answer(method, params)))
+    }
+
+    fn app_pump_raw(
+        access_mode: crate::local::AccessMode,
+        answer: impl Fn(&str, &Value) -> Option<Result<Value, Value>> + Send + 'static,
+    ) -> Harness {
         let (client_side, server_side) = tokio::io::duplex(256 * 1024);
         let (client_read, client_write) = tokio::io::split(client_side);
         let (connection, inbound, tasks) = coda_client::connect(client_read, client_write);
@@ -1890,10 +1912,10 @@ pub(in crate::app) mod tests {
                     };
                     let response = match outcome {
                         Ok(result) => json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }),
-                        Err((code, message)) => json!({
+                        Err(error) => json!({
                             "jsonrpc": "2.0",
                             "id": request["id"],
-                            "error": { "code": code, "message": message },
+                            "error": error,
                         }),
                     };
                     let bytes = serde_json::to_vec(&response).expect("response");

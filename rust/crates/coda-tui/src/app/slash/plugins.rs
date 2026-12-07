@@ -3,12 +3,26 @@
 //! Everything that installs, lists or configures something outside the
 //! conversation.
 
-use coda_proto::messages::{self, method};
+use std::time::Duration;
 
+use coda_proto::messages::{self, method};
+use coda_proto::plugins::{
+    MarketplaceListResult, PluginInventoryResult, PluginOpResult, PluginStatus,
+};
+use serde_json::{json, Value};
+
+use super::super::serve::ReadFailure;
 use super::super::App;
+use super::plugins_view::{self, Emit, MarketplaceCommand, PluginCommand};
+use crate::api::boot::BootError;
 use crate::commands;
 use crate::config;
+use crate::render::untrusted_line;
 use crate::transcript::NoticeLevel;
+
+/// Bound on one plugin-management request. Generous: an install or update
+/// may clone a repository, and git itself gives up after its own timeout.
+const PLUGIN_CHANGE_TIMEOUT: Duration = Duration::from_secs(600);
 
 impl App {
     /// `/init` — ask the agent to generate a CLAUDE.md for this project.
@@ -46,204 +60,419 @@ impl App {
         }
     }
 
-    /// `/marketplace [list | add <source> | remove <name>]`.
+    /// `/marketplace [list | add <source> … | update [<id>] | remove <id>]`.
+    ///
+    /// Every change is made by the engine host's plugin service over RPC, so
+    /// it works the same against a local engine and an API-only one, and
+    /// nothing is written on this machine.
     pub(super) async fn cmd_marketplace(&mut self, invocation: &commands::Invocation) {
-        let words = invocation.words();
-        let paths = self.paths.clone();
-
-        enum MktOp {
-            List,
-            Add(String),
-            Remove(String),
-            Unsupported(String),
-            BadUsage,
-        }
-
-        let op = match words.as_slice() {
-            [] | ["list"] => MktOp::List,
-            ["add", source] => MktOp::Add((*source).to_string()),
-            ["remove", name] => MktOp::Remove((*name).to_string()),
-            [sub, ..] if ["browse", "install", "search", "refresh"].contains(sub) => {
-                MktOp::Unsupported((*sub).to_string())
-            }
-            _ => MktOp::BadUsage,
+        let command = match plugins_view::parse_marketplace(&invocation.args) {
+            Ok(command) => command,
+            Err(usage) => return self.notice(usage, NoticeLevel::Warning),
         };
-
-        // A write to the marketplace file only means anything when this
-        // client owns the files the engine reads. Refused *before* the
-        // filesystem is touched, never as a silent local edit that the
-        // engine will never see.
-        if matches!(op, MktOp::Add(_) | MktOp::Remove(_))
-            && !self.allow_local_maintenance("Marketplace management")
-        {
-            return;
-        }
-
-        if let MktOp::Unsupported(sub) = op {            self.notice(
-                format!("/{sub} is not yet available in the Rust front-end. Use the C# coda tool."),
-                NoticeLevel::Warning,
-            );
-            return;
-        }
-
-        if matches!(op, MktOp::BadUsage) {
-            self.notice(
-                "Usage: /marketplace [list | add <source> | remove <name>]",
-                NoticeLevel::Warning,
-            );
-            return;
-        }
-
-        let result = tokio::task::spawn_blocking(move || -> Result<String, config::ConfigError> {
-            let mut settings = config::Settings::load(&paths)?;
-            match op {
-                MktOp::List => {
-                    let markets = settings.marketplaces();
-                    if markets.is_empty() {
-                        return Ok("No marketplaces configured. Use /marketplace add <source> to register one.".to_string());
-                    }
-                    let mut out = String::from("Marketplaces\n");
-                    for (name, source) in &markets {
-                        out.push_str(&format!("  {name}  {source}\n"));
-                    }
-                    Ok(out.trim_end().to_string())
+        match command {
+            MarketplaceCommand::List => {
+                if let Ok(result) = self
+                    .plugin_rpc::<MarketplaceListResult>(
+                        "/marketplace list",
+                        method::MARKETPLACES_LIST,
+                        json!({}),
+                    )
+                    .await
+                {
+                    self.output(plugins_view::marketplace_list(&result.marketplaces));
                 }
-                MktOp::Add(source) => {
-                    // Derive a name from the last URL segment or filename.
-                    let name = marketplace_name_from_source(&source);
-                    settings.add_marketplace(&name, &source);
-                    settings.save()?;
-                    Ok(format!("Registered marketplace '{name}' ({source})."))
-                }
-                MktOp::Remove(name) => {
-                    if settings.remove_marketplace(&name) {
-                        settings.save()?;
-                        Ok(format!("Removed marketplace '{name}'."))
-                    } else {
-                        Ok(format!("No marketplace named '{name}'."))
-                    }
-                }
-                _ => unreachable!(),
             }
-        })
-        .await;
-
-        match result {
-            Ok(Ok(text)) => self.output(text),
-            Ok(Err(e)) => self.notice(format!("Settings error: {e}"), NoticeLevel::Error),
-            Err(_) => self.notice("Settings operation was interrupted.", NoticeLevel::Error),
+            MarketplaceCommand::Add(params) => {
+                self.announce_long(plugins_view::long_running(&format!(
+                    "Adding marketplace {}",
+                    untrusted_line(&params.source)
+                )));
+                let subject = params.id.clone().unwrap_or_else(|| params.source.clone());
+                let params = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
+                self.plugin_send("/marketplace add", &subject, method::MARKETPLACES_ADD, params)
+                    .await;
+            }
+            MarketplaceCommand::Update(id) => {
+                let doing = match &id {
+                    Some(id) => format!("Updating marketplace {}", untrusted_line(id)),
+                    None => "Updating marketplaces".to_string(),
+                };
+                self.announce_long(plugins_view::long_running(&doing));
+                let params = match &id {
+                    Some(id) => json!({ "id": id }),
+                    None => json!({}),
+                };
+                let subject = id.unwrap_or_default();
+                self.plugin_send(
+                    "/marketplace update",
+                    &subject,
+                    method::MARKETPLACES_UPDATE,
+                    params,
+                )
+                .await;
+            }
+            MarketplaceCommand::Remove(id) => {
+                self.plugin_send(
+                    "/marketplace remove",
+                    &id,
+                    method::MARKETPLACES_REMOVE,
+                    json!({ "id": id }),
+                )
+                .await;
+            }
+            MarketplaceCommand::NotYet(sub) => self.notice(
+                format!("/marketplace {} is not available yet; use /marketplace list.", untrusted_line(&sub)),
+                NoticeLevel::Info,
+            ),
         }
     }
 
-    /// `/plugin [list | info <name> | enable <name> | disable <name>]`.
+    /// `/plugin [list | info | install | enable | disable | update | remove |
+    /// approve | deny | reload]`.
+    ///
+    /// Like `/marketplace`, every change is the engine host's. Installs and
+    /// updates never ask the engine to prompt (`approval: "none"`): the
+    /// request is awaited inline, so a question the engine raised meanwhile
+    /// could not be answered. Pending components are reported instead and
+    /// approved explicitly with `/plugin approve <name> --yes`.
     pub(super) async fn cmd_plugin(&mut self, invocation: &commands::Invocation) {
-        let words = invocation.words();
-
-        enum PluginOp {
-            List,
-            Info(String),
-            SetEnabled(String, bool),
-            Unsupported(String),
-            BadUsage,
-        }
-
-        let op = match words.as_slice() {
-            [] | ["list"] => PluginOp::List,
-            ["info", name] => PluginOp::Info((*name).to_string()),
-            ["enable", name] => PluginOp::SetEnabled((*name).to_string(), true),
-            ["disable", name] => PluginOp::SetEnabled((*name).to_string(), false),
-            [sub, ..] if ["install", "remove", "update", "prune", "approve", "validate", "new"].contains(sub) => {
-                PluginOp::Unsupported((*sub).to_string())
-            }
-            _ => PluginOp::BadUsage,
+        let command = match plugins_view::parse_plugin(&invocation.args) {
+            Ok(command) => command,
+            Err(usage) => return self.notice(usage, NoticeLevel::Warning),
         };
-
-        // Enabling or disabling a plugin writes this machine's settings file.
-        // Refused before the write when the engine is not this client's.
-        if matches!(op, PluginOp::SetEnabled(..))
-            && !self.allow_local_maintenance("Plugin management")
-        {
-            return;
+        match command {
+            PluginCommand::List => self.plugin_list().await,
+            PluginCommand::Info(name) => {
+                if let Some(plugin) = self.installed_plugin("/plugin info", &name).await {
+                    self.remember_shown(vec![plugins_view::shown_for(&plugin)]);
+                    self.output(plugins_view::plugin_info(&plugin));
+                }
+            }
+            PluginCommand::Install(source) => {
+                self.announce_long(plugins_view::long_running(&format!(
+                    "Installing {}",
+                    untrusted_line(&source)
+                )));
+                self.plugin_send(
+                    "/plugin install",
+                    &source,
+                    method::PLUGINS_INSTALL,
+                    json!({ "source": source, "approval": "none" }),
+                )
+                .await;
+            }
+            PluginCommand::Enable(name) => {
+                self.plugin_send(
+                    "/plugin enable",
+                    &name,
+                    method::PLUGINS_ENABLE,
+                    json!({ "name": name }),
+                )
+                .await;
+            }
+            PluginCommand::Disable(name) => {
+                self.plugin_send(
+                    "/plugin disable",
+                    &name,
+                    method::PLUGINS_DISABLE,
+                    json!({ "name": name }),
+                )
+                .await;
+            }
+            PluginCommand::Update(name) => {
+                self.plugin_update(name.as_deref()).await;
+            }
+            PluginCommand::Remove(name) => {
+                self.plugin_send(
+                    "/plugin remove",
+                    &name,
+                    method::PLUGINS_REMOVE,
+                    json!({ "name": name }),
+                )
+                .await;
+            }
+            PluginCommand::Approve { name, yes } => self.plugin_approve(&name, yes).await,
+            PluginCommand::Deny(name) => {
+                self.plugin_send(
+                    "/plugin deny",
+                    &name,
+                    method::PLUGINS_APPROVE,
+                    json!({ "name": name, "decision": "deny" }),
+                )
+                .await;
+            }
+            PluginCommand::Reload => self.plugin_reload().await,
         }
+    }
 
-        if let PluginOp::Unsupported(sub) = op {
+    /// `/plugin update [<name>]`, and the plugins browser's `u`.
+    pub(in crate::app) async fn plugin_update(&mut self, name: Option<&str>) -> bool {
+        let doing = match name {
+            Some(name) => format!("Updating {}", untrusted_line(name)),
+            None => "Updating plugins".to_string(),
+        };
+        self.announce_long(plugins_view::long_running(&doing));
+        let mut params = json!({ "approval": "none" });
+        if let Some(name) = name {
+            params["name"] = json!(name);
+        }
+        self.plugin_change("/plugin update", name.unwrap_or_default(), method::PLUGINS_UPDATE, params)
+            .await
+            .is_ok()
+    }
+
+    /// Says what is about to happen before a request that may clone, so a
+    /// long wait does not read as a hang. The command is awaited in place, so
+    /// the frame is only marked dirty: the loop draws it once the request
+    /// returns, and there is no way to draw from here.
+    fn announce_long(&mut self, text: String) {
+        if self.engine_connected() {
+            self.notice(text, NoticeLevel::Info);
+            self.dirty = true;
+        }
+    }
+
+    fn emit(&mut self, items: Vec<Emit>) {
+        for item in items {
+            match item {
+                Emit::Notice(text, level) => self.notice(text, level),
+                Emit::Output(text) => self.output(text),
+            }
+        }
+    }
+
+    /// Records the pending components the user was just shown, so `/plugin
+    /// approve <name> --yes` approves those and nothing read later.
+    fn remember_shown(&mut self, shown: Vec<(String, Vec<String>)>) {
+        for (name, keys) in shown {
+            let name = name.to_ascii_lowercase();
+            if keys.is_empty() {
+                self.reviewed_approvals.remove(&name);
+            } else {
+                self.reviewed_approvals.insert(name, keys);
+            }
+        }
+    }
+
+    /// Shows a mutation's result, remembering any pending components in it.
+    fn report_op(&mut self, result: &PluginOpResult, subject: &str) {
+        self.remember_shown(plugins_view::shown_pending(result));
+        self.emit(plugins_view::op_result(result, subject));
+    }
+
+    /// One plugin-management request, bounded generously (a clone can take a
+    /// while). A refusal is reported as an error with the engine's message,
+    /// kind and hint; the error `data` is returned so a caller can react to a
+    /// particular kind.
+    async fn plugin_rpc<T: serde::de::DeserializeOwned>(
+        &mut self,
+        what: &str,
+        rpc_method: &str,
+        params: Value,
+    ) -> Result<T, Option<Value>> {
+        if !self.require_engine(what) {
+            return Err(None);
+        }
+        let timeout = self.metadata_timeout.max(PLUGIN_CHANGE_TIMEOUT);
+        match super::super::serve::bounded(timeout, self.fetch::<T>(rpc_method, Some(params))).await
+        {
+            Ok(value) => Ok(value),
+            Err(failure) => {
+                let data = match &failure {
+                    ReadFailure::Refused(error) => error.data.clone(),
+                    _ => None,
+                };
+                self.emit(plugins_view::failure(what, &failure));
+                Err(data)
+            }
+        }
+    }
+
+    /// A mutation: sent, then its result rendered. `subject` is what the user
+    /// named, for results that do not name it back.
+    pub(in crate::app) async fn plugin_change(
+        &mut self,
+        what: &str,
+        subject: &str,
+        rpc_method: &str,
+        params: Value,
+    ) -> Result<PluginOpResult, Option<Value>> {
+        let result = self.plugin_rpc::<PluginOpResult>(what, rpc_method, params).await?;
+        self.report_op(&result, subject);
+        Ok(result)
+    }
+
+    /// A mutation whose outcome the caller does not need: reported either way.
+    async fn plugin_send(&mut self, what: &str, subject: &str, rpc_method: &str, params: Value) {
+        let _ = self.plugin_change(what, subject, rpc_method, params).await;
+    }
+
+    /// `/plugin list`: the engine host's inventory, marked against what this
+    /// engine loaded (`plugins/list`).
+    async fn plugin_list(&mut self) {
+        let loaded = if self.engine_connected() {
+            self.ask::<messages::PluginsListResult>(method::PLUGINS_LIST, Some(json!({})))
+                .await
+                .ok()
+        } else {
+            None
+        };
+        match self
+            .plugin_rpc::<PluginInventoryResult>("/plugin list", method::PLUGINS_INVENTORY, json!({}))
+            .await
+        {
+            Ok(inventory) => self.output(plugins_view::plugin_list(&inventory, loaded.as_ref())),
+            // An engine without the inventory still says what it loaded.
+            Err(_) => {
+                if let Some(loaded) = loaded {
+                    self.output(loaded_list(&loaded));
+                }
+            }
+        }
+    }
+
+    /// The installed plugin called `name`, from the engine host's inventory.
+    pub(in crate::app) async fn installed_plugin(&mut self, what: &str, name: &str) -> Option<PluginStatus> {
+        let inventory = self
+            .plugin_rpc::<PluginInventoryResult>(what, method::PLUGINS_INVENTORY, json!({}))
+            .await
+            .ok()?;
+        let found = inventory
+            .plugins
+            .into_iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name));
+        if found.is_none() {
             self.notice(
-                format!("Run `coda plugin {sub} …` in a terminal; restart the engine afterwards."),
+                format!(
+                    "No plugin named '{}' is installed on the engine host. See /plugin list.",
+                    untrusted_line(name)
+                ),
                 NoticeLevel::Warning,
             );
+        }
+        found
+    }
+
+    /// `/plugin approve <name> [--yes]`.
+    ///
+    /// Without `--yes` this shows what is pending and remembers it. With it,
+    /// exactly the keys last shown for that plugin are sent (by an install,
+    /// update, enable, `/plugin info` or this review) — never a list read
+    /// afresh, which the user has not seen. A definition that changed since
+    /// is refused by the engine (`approvalChanged`) rather than approved.
+    async fn plugin_approve(&mut self, name: &str, yes: bool) {
+        if !yes {
+            let Some(plugin) = self.installed_plugin("/plugin approve", name).await else {
+                return;
+            };
+            self.remember_shown(vec![plugins_view::shown_for(&plugin)]);
+            return self.output(plugins_view::approval_review(&plugin));
+        }
+        let shown = untrusted_line(name);
+        let remembered = name.to_ascii_lowercase();
+        let Some(keys) = self.reviewed_approvals.get(&remembered).cloned() else {
+            return self.notice(
+                format!("Review the components first with /plugin approve {shown}."),
+                NoticeLevel::Warning,
+            );
+        };
+        if !self.require_engine("/plugin approve") {
             return;
         }
+        self.notice(
+            format!("Approving the {} component(s) of {shown} you reviewed…", keys.len()),
+            NoticeLevel::Info,
+        );
+        let outcome = self
+            .plugin_rpc::<PluginOpResult>(
+                "/plugin approve",
+                method::PLUGINS_APPROVE,
+                json!({ "name": name, "decision": "approve", "keys": keys }),
+            )
+            .await;
+        match outcome {
+            Ok(result) => {
+                self.reviewed_approvals.remove(&remembered);
+                self.report_op(&result, name);
+            }
+            Err(Some(data))
+                if data.get("kind").and_then(Value::as_str) == Some("approvalChanged") =>
+            {
+                self.reviewed_approvals.remove(&remembered);
+                self.notice(
+                    format!(
+                        "Nothing was approved: the pending components of {shown} changed after \
+                         you reviewed them. Review them again with /plugin approve {shown}."
+                    ),
+                    NoticeLevel::Warning,
+                );
+            }
+            Err(_) => {}
+        }
+    }
 
-        match op {
-            PluginOp::List => {
-                // Delegate to the engine for the definitive plugin list.
-                match self
-                    .fetch::<messages::PluginsListResult>(
-                        method::PLUGINS_LIST,
-                        Some(serde_json::json!({})),
-                    )
-                    .await
-                {
-                    Ok(result) => {
-                        let text = if result.plugins.is_empty() {
-                            "No plugins installed.".to_string()
-                        } else {
-                            let mut out = String::from("Plugins\n");
-                            for p in &result.plugins {
-                                out.push_str(&plugin_line(p));
-                            }
-                            for e in &result.errors {
-                                out.push_str(&format!("  ! {e}\n"));
-                            }
-                            out.trim_end().to_string()
-                        };
-                        self.output(text);
-                    }
-                    Err(e) => self.notice(format!("Could not list plugins: {e}"), NoticeLevel::Error),
-                }
-            }
-            PluginOp::Info(name) => {
-                match self
-                    .fetch::<messages::PluginsListResult>(
-                        method::PLUGINS_LIST,
-                        Some(serde_json::json!({})),
-                    )
-                    .await
-                {
-                    Ok(result) => {
-                        if let Some(plugin) = result.plugins.iter().find(|p| p.name.eq_ignore_ascii_case(&name)) {
-                            let version = plugin.version.as_deref().unwrap_or("(unknown)");
-                            self.output(format!("Plugin: {}\nVersion: {version}", plugin.name));
-                        } else {
-                            self.notice(format!("Plugin '{name}' not found."), NoticeLevel::Warning);
-                        }
-                    }
-                    Err(e) => self.notice(format!("Could not fetch plugins: {e}"), NoticeLevel::Error),
-                }
-            }
-            PluginOp::SetEnabled(name, enabled) => {
-                let paths = self.paths.clone();
-                let result = tokio::task::spawn_blocking(move || -> Result<(), config::ConfigError> {
-                    let mut state = config::PluginState::load(&paths)?;
-                    state.set_enabled(&name, enabled);
-                    state.save()
-                })
-                .await;
+    /// `/plugin reload`: an explicit restart of the engine on this same saved
+    /// conversation, so plugin changes load. Never automatic.
+    async fn plugin_reload(&mut self) {
+        if self.state.is_busy() || self.turn.is_some() {
+            return self.notice(
+                "A turn is running. Wait for it to finish (or /interrupt it) before /plugin reload.",
+                NoticeLevel::Warning,
+            );
+        }
+        let Some(session_id) = self.state.session_id.clone() else {
+            return self.notice(
+                "There is no session to reload: /plugin reload restarts the engine on the current \
+                 conversation.",
+                NoticeLevel::Warning,
+            );
+        };
+        // Asked here as well as inside the restart, so nothing claims a
+        // restart is under way when it is about to be refused.
+        if !self.engine_start_allowed("Reloading plugins") {
+            return;
+        }
+        self.notice(
+            "Restarting the engine to load plugin changes; this conversation is kept.",
+            NoticeLevel::Info,
+        );
+        self.dirty = true;
+        match self.restart_on_session(session_id, "Reloading plugins").await {
+            // After adoption, which cleared the screen: this is what stays.
+            Ok(true) => self.report_reloaded_plugins().await,
+            Ok(false) => {}
+            Err(BootError::NotFound(_) | BootError::NoSessions) => self.notice(
+                "This conversation has not been saved yet (it has no messages), so there is no \
+                 session to restart the engine on. Nothing was changed; send a message first, \
+                 then /plugin reload.",
+                NoticeLevel::Error,
+            ),
+            Err(error) => self.notice(
+                format!(
+                    "Could not restart the engine: {}. Nothing was changed; the current \
+                     engine keeps running.",
+                    untrusted_line(&error.to_string())
+                ),
+                NoticeLevel::Error,
+            ),
+        }
+    }
 
-                match result {
-                    Ok(Ok(())) => {
-                        let word = if enabled { "Enabled" } else { "Disabled" };
-                        self.notice(format!("{word} plugin. Restart the engine to apply."), NoticeLevel::Info);
-                    }
-                    Ok(Err(e)) => self.notice(format!("Could not update plugin state: {e}"), NoticeLevel::Error),
-                    Err(_) => self.notice("Plugin state write was interrupted.", NoticeLevel::Error),
-                }
-            }
-            PluginOp::BadUsage => self.notice(
-                "Usage: /plugin [list | info <name> | enable <name> | disable <name>]",
+    /// What the engine adopted by `/plugin reload` loaded.
+    pub(in crate::app) async fn report_reloaded_plugins(&mut self) {
+        match self
+            .ask::<messages::PluginsListResult>(method::PLUGINS_LIST, Some(json!({})))
+            .await
+        {
+            Ok(loaded) => self.output(plugins_view::loaded_plugins(&loaded)),
+            Err(error) => self.notice(
+                format!(
+                    "Reloaded, but the new engine's plugins could not be read: {}",
+                    untrusted_line(&error.to_string())
+                ),
                 NoticeLevel::Warning,
             ),
-            _ => {}
         }
     }
 
@@ -303,14 +532,30 @@ impl App {
     }
 }
 
-/// One `/plugin list` row: name, version, source, state and problems.
+/// The plugins this engine loaded (`plugins/list`), for an engine that has no
+/// `plugins/inventory`.
+fn loaded_list(result: &messages::PluginsListResult) -> String {
+    if result.plugins.is_empty() {
+        return "No plugins loaded in this engine.".to_string();
+    }
+    let mut out = String::from("Plugins loaded in this engine\n");
+    for p in &result.plugins {
+        out.push_str(&plugin_line(p));
+    }
+    for e in &result.errors {
+        out.push_str(&format!("  ! {}\n", untrusted_line(e)));
+    }
+    out.trim_end().to_string()
+}
+
+/// One loaded plugin: name, version, source, state and problems.
 fn plugin_line(p: &messages::WirePlugin) -> String {
     let c = &p.components;
+    let name = untrusted_line(&p.name);
     let mut line = format!(
-        "  {} {}  [{}]  {}  skills:{} agents:{} mcp:{} hooks:{}",
-        p.name,
-        p.version.as_deref().unwrap_or(""),
-        p.source.as_deref().unwrap_or("?"),
+        "  {name} {}  [{}]  {}  skills:{} agents:{} mcp:{} hooks:{}",
+        untrusted_line(p.version.as_deref().unwrap_or("")),
+        untrusted_line(p.source.as_deref().unwrap_or("?")),
         if p.enabled { "enabled" } else { "disabled" },
         c.skills.len() + c.commands.len(),
         c.agents.len(),
@@ -318,26 +563,14 @@ fn plugin_line(p: &messages::WirePlugin) -> String {
         c.hooks.len(),
     );
     if !p.pending_approval.is_empty() {
-        line.push_str(&format!("  needs approval: {} (coda plugin approve {})", p.pending_approval.join(", "), p.name));
+        let labels: Vec<String> = p.pending_approval.iter().map(|l| untrusted_line(l)).collect();
+        line.push_str(&format!("  needs approval: {} (/plugin approve {name})", labels.join(", ")));
     }
     line.push('\n');
     for e in &p.errors {
-        line.push_str(&format!("    ! {e}\n"));
+        line.push_str(&format!("    ! {}\n", untrusted_line(e)));
     }
     line
-}
-
-/// Derives a marketplace name from a source URL or path.
-fn marketplace_name_from_source(source: &str) -> String {
-    // Use the last non-empty path segment, stripping common extensions.
-    source
-        .trim_end_matches('/')
-        .rsplit('/')
-        .find(|s| !s.is_empty())
-        .unwrap_or(source)
-        .trim_end_matches(".json")
-        .trim_end_matches(".git")
-        .to_string()
 }
 
 /// Reads a skill body from local SKILL.md files, binding positional args.
@@ -439,14 +672,6 @@ pub fn bind_skill_args(body: &str, args: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn marketplace_name_strips_extension_and_uses_last_segment() {
-        assert_eq!(marketplace_name_from_source("https://example.com/plugins.json"), "plugins");
-        assert_eq!(marketplace_name_from_source("https://example.com/my-marketplace"), "my-marketplace");
-        assert_eq!(marketplace_name_from_source("git@github.com:org/repo.git"), "repo");
-        assert_eq!(marketplace_name_from_source("/local/path/plugins/"), "plugins");
-    }
 
     #[test]
     fn bind_skill_args_substitutes_positional_placeholders() {

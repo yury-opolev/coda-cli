@@ -6,6 +6,9 @@
 
 mod config;
 mod plugins;
+pub(super) mod plugins_view;
+#[cfg(test)]
+mod plugins_tests;
 mod session;
 
 use coda_proto::messages::{self, method};
