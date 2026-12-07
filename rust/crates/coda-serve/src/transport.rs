@@ -939,6 +939,19 @@ mod tests {
             .write_all(&make_request(1, "marketplaces/add", Some(add)))
             .await
             .unwrap();
+        // Requests are dispatched concurrently: the install must not race the
+        // registration it depends on.
+        let added = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let msg = client.next().await;
+                frames.push(msg.clone());
+                if msg["id"] == 1 && msg.get("method").is_none() {
+                    return;
+                }
+            }
+        })
+        .await;
+        added.expect("the add must answer");
         client_write
             .write_all(&make_request(
                 2,
