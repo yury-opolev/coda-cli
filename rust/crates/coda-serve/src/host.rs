@@ -4074,6 +4074,7 @@ impl ServeBackend for ServeHost {
                         "restart file format {version} is newer than this Coda supports ({})",
                         crate::restart::RESTART_FILE_VERSION
                     ),
+                    data: None,
                 });
             }
             restart = Some((path, check));

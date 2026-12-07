@@ -359,6 +359,7 @@ impl EventBus {
                     "engine instance changed: expected {expected_instance_id}, current {}",
                     self.engine_instance_id
                 ),
+                data: None,
             });
         }
 

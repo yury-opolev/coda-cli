@@ -419,7 +419,13 @@ pub(crate) const PANIC_RESPONSE_MESSAGE: &str = "Internal error while processing
 fn rpc_result_to_response(id: RequestId, result: Result<Value, RpcError>) -> Response {
     match result {
         Ok(value) => Response::success(id, value),
-        Err(e) => Response::failure(id, e.code, e.message),
+        Err(e) => {
+            let mut response = Response::failure(id, e.code, e.message);
+            if let Some(error) = response.error.as_mut() {
+                error.data = e.data;
+            }
+            response
+        }
     }
 }
 
@@ -526,6 +532,19 @@ mod tests {
         let msg = client.next().await;
         assert_eq!(msg["id"], "my-id-42", "string id must echo back verbatim");
         assert_eq!(msg["result"]["ok"], true);
+    }
+
+    /// An error's `data` reaches the wire; an error without one has no key.
+    #[test]
+    fn an_error_response_carries_the_error_data() {
+        let err = RpcError::internal("nope").with_data(json!({"kind": "unsupported"}));
+        let response = rpc_result_to_response(RequestId::Number(3), Err(err));
+        let wire = serde_json::to_value(&response).unwrap();
+        assert_eq!(wire["error"]["code"], -32603);
+        assert_eq!(wire["error"]["data"]["kind"], "unsupported");
+        let plain = rpc_result_to_response(RequestId::Number(4), Err(RpcError::internal("x")));
+        let wire = serde_json::to_value(&plain).unwrap();
+        assert!(wire["error"].get("data").is_none(), "no data ⇒ no data key: {wire}");
     }
 
     /// Unknown method returns -32601 as a proper JSON-RPC error response.
