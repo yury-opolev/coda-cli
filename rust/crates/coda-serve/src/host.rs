@@ -1588,9 +1588,22 @@ impl ServeHost {
                 plugin_tools.push(Arc::new(coda_agent::tools::PluginAwareTaskTool::new(&w.agent_summaries())));
             }
         }
+        // `plugin_manage` refuses changes while draining; the engine state is
+        // built below, so the tool reads it through this cell.
+        let plugin_drain_state: Arc<std::sync::OnceLock<std::sync::Weak<EngineState>>> =
+            Arc::default();
         if let Some(service) = &plugin_service {
             plugin_tools.push(Arc::new(crate::plugins::tool::PluginInventoryTool::new(Arc::clone(service))));
-            plugin_tools.push(Arc::new(crate::plugins::tool::PluginManageTool::new(Arc::clone(service))));
+            let cell = Arc::clone(&plugin_drain_state);
+            plugin_tools.push(Arc::new(
+                crate::plugins::tool::PluginManageTool::new(Arc::clone(service)).with_drain_check(
+                    Arc::new(move || {
+                        cell.get()
+                            .and_then(std::sync::Weak::upgrade)
+                            .is_some_and(|state| state.is_draining())
+                    }),
+                ),
+            ));
         }
         let subagent_registry = Arc::new(coda_agent::SubagentRegistry::new(
             wiring.as_ref().map(|w| w.agents.clone()).unwrap_or_default(),
@@ -1682,6 +1695,7 @@ impl ServeHost {
             capability_catalog(),
             startup_runtime.active_config(initial_permission_mode),
         ));
+        let _ = plugin_drain_state.set(Arc::downgrade(&engine_state));
         // Engine-owned notification bus, created here (eagerly, next to
         // `schedule_store` above) — before `SessionServices` (which builds
         // lazily on the first prompt) so `session/pendingMessages` recovery
@@ -4082,6 +4096,11 @@ impl ServeHost {
         }
         Ok(service)
     }
+
+    /// Whether the engine is draining, for the approval prompts.
+    fn plugin_drain_check(&self) -> impl Fn() -> bool + Send + Sync + '_ {
+        || self.engine_state.is_draining()
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -5365,6 +5384,8 @@ impl ServeBackend for ServeHost {
 
     async fn plugins_inventory(&self) -> Result<Value, RpcError> {
         use crate::plugins::rpc;
+        // Reads without the mutation lock on purpose: a report never blocks
+        // behind a long clone, and each file it reads is replaced atomically.
         let result = rpc::run(self.plugin_service()?, |s| s.inventory()).await?;
         rpc::to_value(&result)
     }
@@ -5375,10 +5396,12 @@ impl ServeBackend for ServeHost {
     ) -> Result<Value, RpcError> {
         use crate::plugins::rpc;
         let service = self.plugin_service_for_change()?;
-        let source = p.source;
+        let source = rpc::resolve_relative_source(&p.source, service.workspace());
         let result = rpc::run(service, move |s| s.install(&source)).await?;
+        let draining = self.plugin_drain_check();
         let result =
-            rpc::apply_approval_mode(service, &self.user_question, p.approval, result).await?;
+            rpc::apply_approval_mode(service, &self.user_question, &draining, p.approval, result)
+                .await?;
         rpc::to_value(&result)
     }
 
@@ -5388,7 +5411,8 @@ impl ServeBackend for ServeHost {
     ) -> Result<Value, RpcError> {
         use crate::plugins::rpc;
         let service = self.plugin_service_for_change()?;
-        let result = rpc::run(service, move |s| s.set_enabled(&p.name, true)).await?;
+        let name = rpc::required(Some(p.name), "name")?;
+        let result = rpc::run(service, move |s| s.set_enabled(&name, true)).await?;
         rpc::to_value(&result)
     }
 
@@ -5398,7 +5422,8 @@ impl ServeBackend for ServeHost {
     ) -> Result<Value, RpcError> {
         use crate::plugins::rpc;
         let service = self.plugin_service_for_change()?;
-        let result = rpc::run(service, move |s| s.set_enabled(&p.name, false)).await?;
+        let name = rpc::required(Some(p.name), "name")?;
+        let result = rpc::run(service, move |s| s.set_enabled(&name, false)).await?;
         rpc::to_value(&result)
     }
 
@@ -5408,10 +5433,12 @@ impl ServeBackend for ServeHost {
     ) -> Result<Value, RpcError> {
         use crate::plugins::rpc;
         let service = self.plugin_service_for_change()?;
-        let name = p.name;
+        let name = rpc::trimmed(p.name);
         let result = rpc::run(service, move |s| s.update(name.as_deref())).await?;
+        let draining = self.plugin_drain_check();
         let result =
-            rpc::apply_approval_mode(service, &self.user_question, p.approval, result).await?;
+            rpc::apply_approval_mode(service, &self.user_question, &draining, p.approval, result)
+                .await?;
         rpc::to_value(&result)
     }
 
@@ -5421,7 +5448,8 @@ impl ServeBackend for ServeHost {
     ) -> Result<Value, RpcError> {
         use crate::plugins::rpc;
         let service = self.plugin_service_for_change()?;
-        let result = rpc::run(service, move |s| s.remove(&p.name)).await?;
+        let name = rpc::required(Some(p.name), "name")?;
+        let result = rpc::run(service, move |s| s.remove(&name)).await?;
         rpc::to_value(&result)
     }
 
@@ -5431,7 +5459,8 @@ impl ServeBackend for ServeHost {
     ) -> Result<Value, RpcError> {
         use crate::plugins::rpc;
         let service = self.plugin_service_for_change()?;
-        let result = rpc::approve(service, &self.user_question, p).await?;
+        let draining = self.plugin_drain_check();
+        let result = rpc::approve(service, &self.user_question, &draining, p).await?;
         rpc::to_value(&result)
     }
 
@@ -5443,10 +5472,13 @@ impl ServeBackend for ServeHost {
 
     async fn marketplaces_add(
         &self,
-        p: coda_proto::plugins::MarketplaceAddParams,
+        mut p: coda_proto::plugins::MarketplaceAddParams,
     ) -> Result<Value, RpcError> {
         use crate::plugins::rpc;
         let service = self.plugin_service_for_change()?;
+        p.source = rpc::resolve_relative_source(&p.source, service.workspace());
+        p.id = rpc::trimmed(p.id);
+        p.git_ref = rpc::trimmed(p.git_ref);
         let result = rpc::run(service, move |s| s.marketplace_add(&p)).await?;
         rpc::to_value(&result)
     }
@@ -5457,7 +5489,8 @@ impl ServeBackend for ServeHost {
     ) -> Result<Value, RpcError> {
         use crate::plugins::rpc;
         let service = self.plugin_service_for_change()?;
-        let result = rpc::run(service, move |s| s.marketplace_update(p.id.as_deref())).await?;
+        let id = rpc::trimmed(p.id);
+        let result = rpc::run(service, move |s| s.marketplace_update(id.as_deref())).await?;
         rpc::to_value(&result)
     }
 
@@ -5467,7 +5500,7 @@ impl ServeBackend for ServeHost {
     ) -> Result<Value, RpcError> {
         use crate::plugins::rpc;
         let service = self.plugin_service_for_change()?;
-        let id = p.id.unwrap_or_default();
+        let id = rpc::required(p.id, "id")?;
         let result = rpc::run(service, move |s| s.marketplace_remove(&id)).await?;
         rpc::to_value(&result)
     }

@@ -444,6 +444,104 @@ async fn approve_with_a_prompt_asks_and_records() {
 }
 
 #[tokio::test]
+async fn an_approval_answered_after_a_drain_began_records_nothing() {
+    let mut fx = Fixture::new(true);
+    fx.add_marketplace().await;
+    let task = fx.spawn(
+        "plugins/install",
+        json!({"source": "alpha@m", "approval": "prompt"}),
+    );
+    let (id, _, _) = fx.next_question().await;
+    fx.host
+        .begin_draining(None, chrono::Utc::now() + chrono::Duration::seconds(60))
+        .await
+        .unwrap();
+    fx.answer(id, "Approve");
+    let r = finish(task).await.unwrap();
+    assert_eq!(r["status"], "cancelled", "{r}");
+    assert_eq!(r["approval"]["state"], "cancelled");
+    assert_eq!(r["approval"]["approved"], json!([]));
+    assert!(
+        r["warnings"][0].as_str().unwrap().contains("restarting"),
+        "{r}"
+    );
+    assert!(!fx.trust_file().exists());
+}
+
+#[tokio::test]
+async fn definitions_too_long_to_show_are_never_asked_about() {
+    let mut fx = Fixture::new(true);
+    let root = fx._ws.path().join("long");
+    plugin(&root, "long");
+    let arg = "a".repeat(5_000);
+    write(
+        &root.join(".mcp.json"),
+        &json!({"mcpServers": {"srv": {"command": "node", "args": [arg]}}}).to_string(),
+    );
+    let r = tokio::time::timeout(
+        Duration::from_secs(10),
+        fx.call(
+            "plugins/install",
+            json!({"source": root.to_string_lossy(), "approval": "prompt"}),
+        ),
+    )
+    .await
+    .expect("no question is awaited")
+    .unwrap();
+    assert_eq!(r["status"], "approvalRequired", "{r}");
+    assert_eq!(r["approval"]["state"], "pending");
+    let key = r["approval"]["pending"][0]["key"].as_str().unwrap();
+    let warning = r["warnings"][0].as_str().unwrap();
+    assert!(
+        warning.contains("too long to show") && warning.contains("plugins/inventory"),
+        "{warning}"
+    );
+    assert!(warning.contains(key), "{warning}");
+    assert!(!fx.trust_file().exists());
+    while let Ok(bytes) = fx.rx.try_recv() {
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("request/question"),
+            "no question is asked"
+        );
+    }
+}
+
+#[tokio::test]
+async fn relative_sources_resolve_against_the_workspace() {
+    let fx = Fixture::new(true);
+    plugin(&fx._ws.path().join("local"), "local");
+    let r = fx
+        .call("plugins/install", json!({"source": "./local"}))
+        .await
+        .unwrap();
+    assert_eq!(r["plugin"]["name"], "local", "{r}");
+}
+
+#[tokio::test]
+async fn names_and_ids_are_trimmed() {
+    let fx = Fixture::new(true);
+    fx.add_marketplace().await;
+    fx.call("plugins/install", json!({"source": "alpha@m"}))
+        .await
+        .unwrap();
+    let r = fx
+        .call("plugins/disable", json!({"name": " alpha "}))
+        .await
+        .unwrap();
+    assert_eq!(r["status"], "disabled", "{r}");
+    let r = fx
+        .call("marketplaces/remove", json!({"id": "  m  "}))
+        .await
+        .unwrap();
+    assert_eq!(r["operation"], "marketplaceRemove", "{r}");
+    let err = fx
+        .call("marketplaces/remove", json!({"id": "  "}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, -32602);
+}
+
+#[tokio::test]
 async fn a_draining_engine_refuses_changes_but_still_reports() {
     let fx = Fixture::new(true);
     fx.host

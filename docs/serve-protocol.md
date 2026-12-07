@@ -503,9 +503,26 @@ engine sends an ordinary `request/question` (options `Approve` / `Deny`) naming 
 source and each pending component with its definition. Because it is a normal reverse request,
 `session/getPendingRequests`, `session/resolveRequest`, `session/cancelRequest` and a client
 disconnect all apply. Answering `Approve` approves exactly the components shown (`status:
-"approved"`, `approval.state` `approved` or `partial`); any other answer, a JSON-RPC error reply
-or `session/cancelRequest` is a dismissal (`denied`); a disconnect, timeout or malformed reply is
-`cancelled`. Denied and cancelled record nothing, and the install or update itself stands.
+"approved"`); any other answer, a JSON-RPC error reply, `session/cancelRequest` or another
+explicit dismissal is `denied`; a disconnect, timeout or malformed reply is `cancelled`, and so is
+an `Approve` that arrives after the engine began draining for a restart (with a warning). Denied
+and cancelled record nothing, and the install or update itself stands. Definitions are never
+truncated: when one is longer than 4,000 characters or the whole question exceeds the 8 KB
+display cap, the engine does not ask; the plugin stays `approvalRequired` with a warning to review
+it with `plugins/inventory` and approve with `plugins/approve` and the listed keys. When several
+plugins are asked about, `approval.state` (and `status`) aggregate: nothing approved gives the
+shared failure state (`denied` when mixed and any was denied, otherwise `cancelled`); everything
+approved gives `approved`; otherwise — including one plugin whose approval leaves components
+pending — `partial`.
+
+Relative filesystem sources (`.`, `..`, or starting with `./`, `../`, `.\`, `..\`) in
+`plugins/install` and `marketplaces/add` resolve against the engine's workspace. Names and ids are
+trimmed.
+
+The assistant's `plugin_manage` tool follows the session permission mode: auto-accept modes let
+the assistant register or install plugins without a prompt, but executable components still need
+the user's explicit approval, and nothing loads until a new engine. It is refused while the engine
+drains.
 
 **Errors** carry `data: { kind, hint? }` (`schemas/PluginErrorData.json`). `kind` is one of
 `invalidParams` (`-32602`), `notAuthorized` (`-32001`), or — all `-32000` — `unknownPlugin`,

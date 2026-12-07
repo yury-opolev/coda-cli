@@ -284,12 +284,20 @@ other name (for example `deep-review:review`) to the model's `skill` tool.
 
 The assistant manages plugins with two engine-host tools: read-only `plugin_inventory` (what is
 installed, pending, loaded, and what marketplaces offer) and `plugin_manage` (`marketplace_add`,
-`marketplace_update`, `marketplace_remove`, `install`, `enable`, `disable`, `update`, `remove`;
-behind the normal permission prompt). Requests phrased for Claude Code or Copilot CLI
+`marketplace_update`, `marketplace_remove`, `install`, `enable`, `disable`, `update`, `remove`).
+`plugin_manage` follows the session permission mode: in the default mode each call asks first,
+while auto-accept modes let the assistant register or install plugins without a prompt. Executable
+components still require your explicit approval either way, and nothing loads until a new engine.
+Relative sources (`./dir`, `../dir`) resolve against the session's working directory, and changes
+are refused while the engine is restarting. Requests phrased for Claude Code or Copilot CLI
 (`claude plugin marketplace add …`, `/plugin install p@m`, `copilot plugin install …`) map onto
 these actions. The assistant can never approve executable components: it reports them pending and
 asks you to run `/plugin approve <name>`. Changes load in a new engine (`/plugin reload` or a new
 session).
+
+Serve clients approve with `plugins/approve`. With `decision: "prompt"` the engine asks; answering
+anything but `Approve`, `session/cancelRequest` or another explicit dismissal reports `denied`,
+while a disconnect or timeout reports `cancelled`. Neither records anything.
 
 ### Variable interpolation
 

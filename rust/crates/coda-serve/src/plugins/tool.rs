@@ -9,6 +9,7 @@ use coda_agent::tool::{Tool, ToolContext, ToolOutcome, ToolResult};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
+use super::rpc::{resolve_relative_source, RESTARTING};
 use super::service::{
     MarketplaceAddParams, PluginError, PluginErrorKind, PluginInventoryResult, PluginOpResult,
     PluginService,
@@ -103,23 +104,37 @@ impl Tool for PluginInventoryTool {
         &self,
         _input: &Value,
         _ctx: &ToolContext,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> ToolOutcome {
-        match blocking(&self.service, |s| s.inventory()).await {
-            Ok(inventory) => ToolResult::ok(compact_inventory(&inventory).to_string()),
-            Err(e) => error_result(&e),
+        match cancellable(blocking(&self.service, |s| s.inventory()), &cancel).await {
+            Err(cancelled) => cancelled,
+            Ok(Ok(inventory)) => ToolResult::ok(compact_inventory(&inventory).to_string()),
+            Ok(Err(e)) => error_result(&e),
         }
     }
 }
 
+/// Whether the engine is draining for a planned restart.
+pub type DrainCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// `plugin_manage`: every mutation, behind the normal permission gate.
 pub struct PluginManageTool {
     service: Arc<PluginService>,
+    draining: DrainCheck,
 }
 
 impl PluginManageTool {
     pub fn new(service: Arc<PluginService>) -> Self {
-        Self { service }
+        Self {
+            service,
+            draining: Arc::new(|| false),
+        }
+    }
+
+    /// Refuses every change while `draining` answers `true`.
+    pub fn with_drain_check(mut self, draining: DrainCheck) -> Self {
+        self.draining = draining;
+        self
     }
 }
 
@@ -144,8 +159,8 @@ impl Tool for PluginManageTool {
     async fn execute(
         &self,
         input: &Value,
-        _ctx: &ToolContext,
-        _cancel: CancellationToken,
+        ctx: &ToolContext,
+        cancel: CancellationToken,
     ) -> ToolOutcome {
         let text = |key: &str| {
             input
@@ -156,6 +171,7 @@ impl Tool for PluginManageTool {
                 .map(str::to_owned)
         };
         let action = text("action").unwrap_or_default();
+        let base = std::path::Path::new(&ctx.working_directory);
         let required = |key: &str| {
             text(key).ok_or_else(|| ToolResult::error(format!("`{action}` requires `{key}`.")))
         };
@@ -163,7 +179,7 @@ impl Tool for PluginManageTool {
             match action.as_str() {
                 "marketplace_add" => {
                     let source = match required("source") {
-                        Ok(s) => s,
+                        Ok(s) => resolve_relative_source(&s, base),
                         Err(e) => return e,
                     };
                     let params = MarketplaceAddParams {
@@ -183,7 +199,10 @@ impl Tool for PluginManageTool {
                     Err(e) => return e,
                 },
                 "install" => match required("source") {
-                    Ok(source) => Box::new(move |s| s.install(&source)),
+                    Ok(source) => {
+                        let source = resolve_relative_source(&source, base);
+                        Box::new(move |s| s.install(&source))
+                    }
                     Err(e) => return e,
                 },
                 "enable" | "disable" => {
@@ -207,10 +226,29 @@ impl Tool for PluginManageTool {
                          cannot approve executable components; only the user can."
                 )),
             };
-        match blocking(&self.service, op).await {
-            Ok(result) => ToolResult::ok(render_result(&result)),
-            Err(e) => error_result(&e),
+        if (self.draining)() {
+            return ToolResult::error(RESTARTING);
         }
+        match cancellable(blocking(&self.service, op), &cancel).await {
+            Err(cancelled) => cancelled,
+            Ok(Ok(result)) => ToolResult::ok(render_result(&result)),
+            Ok(Err(e)) => error_result(&e),
+        }
+    }
+}
+
+/// Runs `work` unless `cancel` fires first. A cancelled blocking operation
+/// keeps running to completion on its own thread.
+async fn cancellable<T>(
+    work: impl std::future::Future<Output = T>,
+    cancel: &CancellationToken,
+) -> Result<T, ToolResult> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ToolResult::error(
+            "cancelled; the operation may still complete on the engine host",
+        )),
+        r = work => Ok(r),
     }
 }
 
@@ -492,6 +530,69 @@ mod tests {
             let out = run(&manage, input).await;
             assert!(!out.is_error, "{action}: {}", out.content);
         }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_returns_a_cancellation_error() {
+        let e = env();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let ctx = ToolContext::new(".");
+        for tool in [
+            Box::new(PluginInventoryTool::new(Arc::clone(&e.service))) as Box<dyn Tool>,
+            Box::new(PluginManageTool::new(Arc::clone(&e.service))),
+        ] {
+            let out = tool
+                .execute(
+                    &json!({"action": "marketplace_update"}),
+                    &ctx,
+                    cancel.clone(),
+                )
+                .await;
+            assert!(
+                out.is_error && out.content.contains("cancelled"),
+                "{}",
+                out.content
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_draining_engine_refuses_changes() {
+        let e = env();
+        let src = tempfile::tempdir().unwrap();
+        let root = src.path().join("exec");
+        exec_plugin(&root);
+        let manage =
+            PluginManageTool::new(Arc::clone(&e.service)).with_drain_check(Arc::new(|| true));
+        let out = run(
+            &manage,
+            json!({"action": "install", "source": root.to_string_lossy()}),
+        )
+        .await;
+        assert!(
+            out.is_error && out.content.contains("restarting"),
+            "{}",
+            out.content
+        );
+        assert!(!e.coda.join("settings.json").exists(), "nothing changed");
+    }
+
+    #[tokio::test]
+    async fn relative_sources_resolve_against_the_working_directory() {
+        let e = env();
+        let cwd = tempfile::tempdir().unwrap();
+        plugin(&cwd.path().join("local"), "local");
+        let manage = PluginManageTool::new(Arc::clone(&e.service));
+        let out = manage
+            .execute(
+                &json!({"action": "install", "source": "./local"}),
+                &ToolContext::new(cwd.path().to_string_lossy()),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("plugin 'local'"), "{}", out.content);
     }
 
     #[tokio::test]

@@ -217,6 +217,11 @@ impl PluginService {
         &self.coda_dir
     }
 
+    /// The workspace relative sources of the serve methods resolve against.
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
     /// Whether this host allows plugin changes. Fails closed: only an absent
     /// `plugins.management` or `"enabled"` allows them.
     pub fn policy(&self) -> ManagementPolicy {
