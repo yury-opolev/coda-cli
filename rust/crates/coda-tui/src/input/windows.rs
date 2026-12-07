@@ -124,6 +124,7 @@ impl WindowsVtInput {
         if self.active {
             return Ok(());
         }
+        self.decoder.reset_mouse_transport();
         self.enable()
     }
 

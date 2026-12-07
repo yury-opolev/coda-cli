@@ -304,6 +304,14 @@ impl Decoder {
         self.abort_paste(PasteAbort::Cancelled);
     }
 
+    /// Forgets which mouse transport the console uses, along with the native
+    /// button state. Call when input is re-taken after another program had
+    /// the console, since its transport may have changed in between.
+    pub fn reset_mouse_transport(&mut self) {
+        self.vt_mouse = false;
+        self.buttons = MouseButtonsPressed::default();
+    }
+
     pub fn next_action(&mut self) -> Option<InputAction> {
         self.queue.pop_front()
     }
@@ -1047,6 +1055,52 @@ mod tests {
         records.push(native(0));
         assert_eq!(
             decode(records),
+            vec![
+                mouse(MouseEventKind::Down(MouseButton::Left), 4, 2),
+                mouse(MouseEventKind::Up(MouseButton::Left), 4, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn resetting_the_mouse_transport_decodes_native_records_again() {
+        let native = |buttons| {
+            Record::Mouse(MouseRecord {
+                column: 4,
+                row: 2,
+                buttons,
+                flags: 0,
+                state: 0,
+            })
+        };
+        let t0 = Instant::now();
+        let mut decoder = Decoder::new();
+        for record in raw("\x1b[<0;5;3M\x1b[<0;5;3m") {
+            decoder.feed(record, t0);
+        }
+        decoder.feed(native(1), t0);
+        decoder.feed(native(0), t0);
+        let mut latched = Vec::new();
+        while let Some(action) = decoder.next_action() {
+            latched.push(action);
+        }
+        assert_eq!(
+            latched,
+            vec![
+                mouse(MouseEventKind::Down(MouseButton::Left), 4, 2),
+                mouse(MouseEventKind::Up(MouseButton::Left), 4, 2),
+            ]
+        );
+
+        decoder.reset_mouse_transport();
+        decoder.feed(native(1), t0);
+        decoder.feed(native(0), t0);
+        let mut after = Vec::new();
+        while let Some(action) = decoder.next_action() {
+            after.push(action);
+        }
+        assert_eq!(
+            after,
             vec![
                 mouse(MouseEventKind::Down(MouseButton::Left), 4, 2),
                 mouse(MouseEventKind::Up(MouseButton::Left), 4, 2),

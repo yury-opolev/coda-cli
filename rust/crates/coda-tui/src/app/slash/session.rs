@@ -145,6 +145,7 @@ impl App {
                     self.selection.clear();
                     self.dragging = false;
                     self.scrollbar.grab = None;
+                    self.cancel_link_press();
                     self.notice(
                         format!("Forked into a new session {escaped} (original frozen)."),
                         NoticeLevel::Info,

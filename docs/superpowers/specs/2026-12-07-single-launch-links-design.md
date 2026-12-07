@@ -57,8 +57,8 @@ transcript row index and the link span's start cell.
 - Cancel the press on: any `Drag`, a button-less `Moved` (the button must
   already be up), another button's press, a wheel scroll, `FocusLost`,
   `FocusGained`, resize, a paste, a scrollbar or header gesture, a surface
-  being open while input is applied (modal interception), and terminal
-  suspension.
+  being open while input is applied (modal interception), and a session
+  reset (new/resumed session).
 - A host-owned press followed by a forwarded release has no press, so it
   opens nothing. The next real press records a fresh target, so later clicks
   are never swallowed.
@@ -70,7 +70,13 @@ transcript row index and the link span's start cell.
 The decoder latches the VT transport on its first SGR mouse report. After
 that it drops native `MOUSE_EVENT` records, so one physical click cannot
 arrive twice. Native records are accepted until a VT report is seen, so the
-legacy conhost path is unaffected.
+legacy conhost path is unaffected. The latch (and the native button state)
+is reset when input is re-taken after a suspension, since another program
+may have left the console using a different transport.
+
+If a console ever delivered a whole click natively before its SGR copy, that
+first click could still be seen twice. This has not been observed: Windows
+Terminal delivers SGR reports only.
 
 ### Diagnostics (coda-diagnostics)
 
@@ -82,6 +88,9 @@ legacy conhost path is unaffected.
 `Event::LinkGestureIgnored { reason }`:
 
 - `reason`: `unmatched_release`, `target_changed` or `intercepted`.
+  `intercepted` is recorded only when a release reaches the transcript while
+  a surface is up; normally the surface or the input guard cancels the press
+  first, so the release logs as `unmatched_release`.
 
 These carry no URL. With diagnostics on, a live session counts launch calls
 per physical gesture.

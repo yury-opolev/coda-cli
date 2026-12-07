@@ -120,7 +120,11 @@ impl App {
                 | BrowserLaunchError::UnsafeUrl
                 | BrowserLaunchError::InvalidUrl,
             ) => "refused",
-            Err(_) => "failed",
+            Err(
+                BrowserLaunchError::LauncherUnavailable
+                | BrowserLaunchError::RuntimeUnavailable
+                | BrowserLaunchError::Launch(_),
+            ) => "failed",
         };
         coda_diagnostics::record(coda_diagnostics::Event::LinkActivation { trigger, outcome });
         match result {
