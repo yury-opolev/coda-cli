@@ -11,6 +11,7 @@ use coda_agent::lsp::LspServerConfig;
 use coda_agent::subagents::SubagentDefinition;
 use coda_agent::tools::SkillEntry;
 use coda_agent::PluginAgentLoader;
+use coda_proto::messages::WirePluginComponents;
 use serde_json::{json, Value};
 
 use super::components;
@@ -107,11 +108,15 @@ pub fn plugin_agents(plugins: &PluginSet) -> Vec<SubagentDefinition> {
     out
 }
 
-/// The `plugins/list` result.
-pub fn inventory(workspace: &Path, plugins: &PluginSet, trust: &PluginTrustStore) -> Value {
+/// The components each plugin contributes, keyed by plugin name. Shared by
+/// `plugins/list` and the plugin service so both report the same thing.
+pub fn components_by_plugin(
+    workspace: &Path,
+    plugins: &PluginSet,
+) -> HashMap<String, WirePluginComponents> {
     let skills = skills::discover(workspace, plugins);
     let agents = plugin_agents(plugins);
-    let items: Vec<Value> = plugins
+    plugins
         .plugins
         .iter()
         .map(|p| {
@@ -150,14 +155,28 @@ pub fn inventory(workspace: &Path, plugins: &PluginSet, trust: &PluginTrustStore
                         .unwrap_or_default()
                 })
                 .collect();
-            let components = json!({
-                "skills": skill_names,
-                "commands": command_names,
-                "agents": agent_names,
-                "mcpServers": names(KIND_MCP_SERVER),
-                "hooks": hook_events,
-                "lspServers": names(KIND_LSP_SERVER),
-            });
+            let components = WirePluginComponents {
+                skills: skill_names,
+                commands: command_names,
+                agents: agent_names,
+                mcp_servers: names(KIND_MCP_SERVER),
+                hooks: hook_events,
+                lsp_servers: names(KIND_LSP_SERVER),
+            };
+            (p.name.clone(), components)
+        })
+        .collect()
+}
+
+/// The `plugins/list` result.
+pub fn inventory(workspace: &Path, plugins: &PluginSet, trust: &PluginTrustStore) -> Value {
+    let mut components = components_by_plugin(workspace, plugins);
+    let items: Vec<Value> = plugins
+        .plugins
+        .iter()
+        .map(|p| {
+            let c = components.remove(&p.name).unwrap_or_default();
+            let components = serde_json::to_value(&c).unwrap_or_else(|_| json!({}));
             let pending: Vec<String> = trust.pending(p).iter().map(|c| c.label()).collect();
             super::inventory_item(p, components, trust.state(p).as_str(), &pending)
         })

@@ -4,8 +4,11 @@
 //! and records where it came from in `.coda-plugin.json`:
 //! `{ source: "git", url, ref, commit, installedAt, contentHash }`.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::{mpsc, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -22,6 +25,23 @@ pub fn looks_like_git_url(source: &str) -> bool {
         || s.split('#').next().is_some_and(|u| u.ends_with(".git"))
 }
 
+/// `true` for a GitHub `owner/repo` shorthand: exactly one `/`, two valid
+/// names and no scheme. Purely syntactic: whether a directory of that name
+/// exists in the working directory does not matter.
+pub fn is_github_shorthand(source: &str) -> bool {
+    let s = source.trim();
+    let Some((owner, repo)) = s.split_once('/') else {
+        return false;
+    };
+    let valid = |part: &str| super::manifest::is_valid_name(part) && !part.starts_with('.');
+    valid(owner) && valid(repo)
+}
+
+/// The clone URL for a GitHub `owner/repo` shorthand.
+pub fn github_url(shorthand: &str) -> String {
+    format!("https://github.com/{}.git", shorthand.trim())
+}
+
 /// Splits `url#ref` into the URL and the optional ref.
 pub fn split_ref(source: &str) -> (String, Option<String>) {
     match source.rsplit_once('#') {
@@ -30,17 +50,55 @@ pub fn split_ref(source: &str) -> (String, Option<String>) {
     }
 }
 
+/// Overrides the git timeout (seconds).
+pub const GIT_TIMEOUT_ENV: &str = "CODA_GIT_TIMEOUT_SECS";
+const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn parse_timeout(value: Option<&str>) -> Duration {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_GIT_TIMEOUT)
+}
+
+fn git_timeout() -> Duration {
+    parse_timeout(std::env::var(GIT_TIMEOUT_ENV).ok().as_deref())
+}
+
 /// Runs `git` with `args` (in `dir` when given); stdout on success.
+///
+/// Git never prompts: stdin is closed, terminal and credential-manager
+/// prompts are off, ssh runs in batch mode (unless the user configured
+/// their own ssh command) and the `ext::` transport is refused. A command
+/// that runs longer than [`GIT_TIMEOUT_ENV`] seconds (default 300) is killed.
 pub fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "credential.interactive=never",
+        "-c",
+        "protocol.ext.allow=never",
+    ]);
     if let Some(d) = dir {
         cmd.arg("-C").arg(d);
     }
-    let out = cmd
-        .args(args)
+    cmd.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
+        .env("GCM_INTERACTIVE", "never");
+    if wants_batch_ssh(|k| std::env::var_os(k).is_some(), configured_ssh_command) {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    let timeout = git_timeout();
+    let out = run_with_deadline(&mut cmd, timeout).map_err(|e| match e {
+        RunError::Spawn(e) => format!("cannot run git: {e}"),
+        RunError::Wait(e) => format!("git {} failed: {e}", args.join(" ")),
+        RunError::TimedOut => format!(
+            "git {} timed out after {} s",
+            args.join(" "),
+            timeout.as_secs()
+        ),
+    })?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     } else {
@@ -49,6 +107,120 @@ pub fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
             args.join(" "),
             String::from_utf8_lossy(&out.stderr).trim()
         ))
+    }
+}
+
+/// Batch-mode ssh is forced only when the user configured no ssh command of
+/// their own (`GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand`), which
+/// would otherwise be overridden.
+fn wants_batch_ssh(env_set: impl Fn(&str) -> bool, configured: impl FnOnce() -> bool) -> bool {
+    !env_set("GIT_SSH_COMMAND") && !env_set("GIT_SSH") && !configured()
+}
+
+/// Whether git's configuration sets `core.sshCommand`; asked once per
+/// process. A failing query counts as "not set".
+fn configured_ssh_command() -> bool {
+    static CONFIGURED: OnceLock<bool> = OnceLock::new();
+    *CONFIGURED.get_or_init(|| {
+        let mut cmd = Command::new("git");
+        cmd.args(["config", "--get", "core.sshCommand"])
+            .env("GIT_TERMINAL_PROMPT", "0");
+        run_with_deadline(&mut cmd, Duration::from_secs(10))
+            .map(|out| out.status.success() && !out.stdout.trim_ascii().is_empty())
+            .unwrap_or(false)
+    })
+}
+
+#[derive(Debug)]
+enum RunError {
+    Spawn(std::io::Error),
+    Wait(std::io::Error),
+    TimedOut,
+}
+
+/// Runs `cmd` with stdin closed and stdout/stderr captured, killing it when
+/// it outlives `timeout`.
+fn run_with_deadline(cmd: &mut Command, timeout: Duration) -> Result<Output, RunError> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(RunError::Spawn)?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let Some(mut p) = pipe else {
+                return;
+            };
+            let mut chunk = [0u8; 8192];
+            loop {
+                match p.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(chunk[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        rx
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // The readers are not joined: a grandchild may still hold the
+                // pipes open, and waiting for it would defeat the timeout.
+                return Err(RunError::TimedOut);
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                let _ = child.kill();
+                return Err(RunError::Wait(e));
+            }
+        }
+    };
+    // A short grace so output written just before a late exit is not lost.
+    let deadline = deadline.max(Instant::now() + Duration::from_millis(250));
+    Ok(Output {
+        status,
+        stdout: collect_until(&stdout, deadline),
+        stderr: collect_until(&stderr, deadline),
+    })
+}
+
+/// Everything a reader sends until its pipe closes or `deadline` passes. A
+/// grandchild may keep the pipe open after the child exits; then only what
+/// arrived in time is returned, rather than waiting for the grandchild.
+fn collect_until(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Vec<u8> {
+    let mut buf = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(chunk) => buf.extend_from_slice(&chunk),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return buf,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                buf.extend(rx.try_iter().flatten());
+                return buf;
+            }
+        }
     }
 }
 
@@ -210,6 +382,109 @@ mod tests {
         );
         assert!(check_arg("ref", "--upload-pack=evil").is_err());
         assert!(clone("https://x/r.git", Some("-x"), Path::new("unused")).is_err());
+    }
+
+    #[test]
+    fn github_shorthand_is_owner_slash_repo_only() {
+        assert!(is_github_shorthand("anthropics/claude-code"));
+        assert!(is_github_shorthand("o.x/r_y"));
+        assert!(!is_github_shorthand("o/r/x"));
+        assert!(!is_github_shorthand("https://github.com/o"));
+        assert!(!is_github_shorthand("o/"));
+        assert!(!is_github_shorthand("../r"));
+        assert!(!is_github_shorthand("o\\r"));
+        assert!(!is_github_shorthand("C:/r"));
+    }
+
+    /// Whether a string is a shorthand must not depend on the working
+    /// directory: `src/plugins` exists relative to this crate.
+    #[test]
+    fn github_shorthand_ignores_the_working_directory() {
+        assert!(Path::new("src/plugins").is_dir());
+        assert!(is_github_shorthand("src/plugins"));
+    }
+
+    #[test]
+    fn a_process_past_its_deadline_is_killed() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        let started = std::time::Instant::now();
+        let err = run_with_deadline(&mut cmd, std::time::Duration::from_millis(300)).unwrap_err();
+        assert!(matches!(err, RunError::TimedOut), "{err:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_process_within_its_deadline_returns_its_output() {
+        let mut cmd = Command::new("git");
+        cmd.arg("--version");
+        let Ok(out) = run_with_deadline(&mut cmd, std::time::Duration::from_secs(60)) else {
+            return;
+        };
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("git version"));
+    }
+
+    /// A grandchild that inherits the pipes keeps them open after the child
+    /// exits; collecting the output must still end at the deadline.
+    #[test]
+    fn a_grandchild_holding_the_pipes_does_not_block_past_the_deadline() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/c", "echo hi & start /b ping -n 15 127.0.0.1"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo hi; sleep 15 &"]);
+            c
+        };
+        let started = std::time::Instant::now();
+        let result = run_with_deadline(&mut cmd, std::time::Duration::from_secs(2));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+        let out = result.unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("hi"));
+    }
+
+    #[test]
+    fn batch_mode_ssh_only_when_the_user_configured_no_ssh_command() {
+        assert!(wants_batch_ssh(|_| false, || false));
+        assert!(!wants_batch_ssh(|k| k == "GIT_SSH_COMMAND", || false));
+        assert!(!wants_batch_ssh(|k| k == "GIT_SSH", || false));
+        assert!(!wants_batch_ssh(|_| false, || true));
+    }
+
+    #[test]
+    fn the_git_timeout_comes_from_the_environment() {
+        assert_eq!(parse_timeout(None), std::time::Duration::from_secs(300));
+        assert_eq!(
+            parse_timeout(Some("12")),
+            std::time::Duration::from_secs(12)
+        );
+        assert_eq!(
+            parse_timeout(Some("0")),
+            std::time::Duration::from_secs(300)
+        );
+        assert_eq!(
+            parse_timeout(Some("x")),
+            std::time::Duration::from_secs(300)
+        );
     }
 
     /// A directory inside another repository is not updated: `reset --hard`

@@ -118,6 +118,42 @@ pub fn parse(value: &Value) -> Result<PluginManifest, String> {
     })
 }
 
+/// Metadata keys that carry no feature, plus the component keys Coda maps.
+const SUPPORTED_KEYS: &[&str] = &[
+    "name",
+    "version",
+    "description",
+    "author",
+    "homepage",
+    "repository",
+    "license",
+    "keywords",
+    "$schema",
+    "skills",
+    "agents",
+    "commands",
+    "mcpServers",
+    "hooks",
+    "lspServers",
+];
+
+/// Manifest keys that name components or features Coda does not support
+/// (e.g. `outputStyles`, `dependencies`, `userConfig`), sorted. Reported to
+/// users so nothing is dropped silently; parsing still ignores them.
+pub fn unsupported_keys(value: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = value
+        .as_object()
+        .map(|o| {
+            o.keys()
+                .filter(|k| !SUPPORTED_KEYS.contains(&k.as_str()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    keys.sort();
+    keys
+}
+
 /// A plugin name becomes part of skill, agent and MCP tool names, and a
 /// directory name for git installs, so it is restricted to a safe alphabet.
 pub fn is_valid_name(name: &str) -> bool {
@@ -127,6 +163,22 @@ pub fn is_valid_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// A valid name that is also safe as a directory name Coda creates: no
+/// trailing `.`, not only dots, and not a Windows reserved device name
+/// (`CON`, `NUL`, `COM1`, … with or without an extension).
+pub fn is_safe_dir_name(name: &str) -> bool {
+    if !is_valid_name(name) || name.ends_with('.') || name.chars().all(|c| c == '.') {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|p| {
+            stem.strip_prefix(p)
+                .is_some_and(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9'))
+        });
+    !reserved
 }
 
 fn string_field(v: Option<&Value>) -> Option<String> {
@@ -189,6 +241,40 @@ mod tests {
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn safe_dir_names_exclude_windows_pitfalls() {
+        for ok in [
+            "team",
+            "a.b",
+            "my-plugin_2",
+            ".hidden",
+            "console",
+            "com10",
+            "lpt0",
+        ] {
+            assert!(is_safe_dir_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "...",
+            "name.",
+            "CON",
+            "con",
+            "Nul.txt",
+            "aux.tar.gz",
+            "com1",
+            "LPT9",
+            "prn",
+            "a/b",
+            "COM1.x",
+        ] {
+            assert!(!is_safe_dir_name(bad), "{bad}");
+        }
+        assert!(is_valid_name("name."), "is_valid_name is unchanged");
     }
 
     #[test]
@@ -257,6 +343,19 @@ mod tests {
                 .as_deref(),
             Some("me")
         );
+    }
+
+    #[test]
+    fn unsupported_keys_name_features_coda_does_not_map() {
+        let keys = unsupported_keys(&json!({
+            "name": "p", "version": "1", "description": "d", "author": "a",
+            "homepage": "h", "repository": "r", "license": "MIT", "keywords": [],
+            "$schema": "s", "skills": [], "agents": [], "commands": [],
+            "mcpServers": {}, "hooks": {}, "lspServers": {},
+            "outputStyles": "./styles", "dependencies": [], "userConfig": {}
+        }));
+        assert_eq!(keys, vec!["dependencies", "outputStyles", "userConfig"]);
+        assert!(unsupported_keys(&json!("not an object")).is_empty());
     }
 
     #[test]

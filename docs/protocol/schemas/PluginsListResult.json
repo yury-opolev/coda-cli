@@ -77,7 +77,15 @@
           "default": null
         },
         "components": {
-          "$ref": "#/$defs/WirePluginComponents"
+          "$ref": "#/$defs/WirePluginComponents",
+          "default": {
+            "skills": [],
+            "commands": [],
+            "agents": [],
+            "mcpServers": [],
+            "hooks": [],
+            "lspServers": []
+          }
         },
         "pendingApproval": {
           "type": "array",
