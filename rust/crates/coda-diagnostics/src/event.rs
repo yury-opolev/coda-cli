@@ -265,6 +265,14 @@ pub enum Event {
     /// A draft that received `pastes` pastes was submitted once, as `submission`
     /// (`prompt`, `steer`, `command` or `shell`).
     PasteDraftSubmitted { pastes: u32, submission: &'static str },
+    /// A transcript link was acted on: `trigger` is `click`, `menu_open` or
+    /// `menu_private`; `outcome` is `launched`, `refused` or `failed`.
+    /// Never the URL.
+    LinkActivation { trigger: &'static str, outcome: &'static str },
+    /// A left release over the transcript did not open a link because the
+    /// gesture was not one whole click on one target: `reason` is
+    /// `unmatched_release`, `target_changed` or `intercepted`.
+    LinkGestureIgnored { reason: &'static str },
 
     /// `count` presentation records of `record_kind` moved to `phase` (`accepted`,
     /// `amended`, `resolved`, `compacted`, `rewound`, `evicted`, `restored` or
@@ -440,6 +448,16 @@ mod tests {
         let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         keys
+    }
+
+    #[test]
+    fn link_events_carry_closed_labels_and_never_a_url() {
+        let value = serde_json::to_value(Event::LinkActivation { trigger: "click", outcome: "launched" }).unwrap();
+        assert_eq!(sorted_keys(&value), ["kind", "outcome", "trigger"]);
+        assert_eq!(value["kind"], "link_activation");
+        let value = serde_json::to_value(Event::LinkGestureIgnored { reason: "unmatched_release" }).unwrap();
+        assert_eq!(sorted_keys(&value), ["kind", "reason"]);
+        assert_eq!(value["kind"], "link_gesture_ignored");
     }
 
     #[test]
