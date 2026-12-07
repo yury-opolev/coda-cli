@@ -57,7 +57,11 @@ impl Fixture {
         let coda = home.path().join(".coda");
         let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let sink = Arc::new(ServeSink::new(tx.clone()));
-        let channel = Arc::new(PromptChannel::with_timeout_for_test(tx, "test-engine", timeout));
+        let channel = Arc::new(PromptChannel::with_timeout_for_test(
+            tx,
+            "test-engine",
+            timeout,
+        ));
         let host = ServeHost::new_with_optional_client_and_mcp(
             None,
             sink,
@@ -98,7 +102,11 @@ impl Fixture {
         .expect("marketplaces/add");
     }
 
-    fn spawn(&self, method: &'static str, params: Value) -> tokio::task::JoinHandle<Result<Value, RpcError>> {
+    fn spawn(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> tokio::task::JoinHandle<Result<Value, RpcError>> {
         let host = Arc::clone(&self.host);
         tokio::spawn(async move { dispatch(method, Some(params), host.as_ref()).await })
     }
@@ -118,7 +126,10 @@ impl Fixture {
                     );
                 }
             }
-            assert!(std::time::Instant::now() < deadline, "no request/question was issued");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no request/question was issued"
+            );
             match self.rx.try_recv() {
                 Ok(bytes) => self.decoder.feed(&bytes),
                 Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
@@ -164,11 +175,20 @@ async fn install_without_prompting_reports_the_pending_components() {
 async fn prompting_and_approving_records_exactly_the_keys_shown() {
     let mut fx = Fixture::new(true);
     fx.add_marketplace().await;
-    let task = fx.spawn("plugins/install", json!({"source": "alpha@m", "approval": "prompt"}));
+    let task = fx.spawn(
+        "plugins/install",
+        json!({"source": "alpha@m", "approval": "prompt"}),
+    );
     let (id, _, params) = fx.next_question().await;
     let question = params["question"].as_str().unwrap();
-    assert!(question.contains("alpha") && question.contains("marketplace:m"), "{question}");
-    assert!(question.contains("mcpServer:srv") && question.contains("server.js"), "{question}");
+    assert!(
+        question.contains("alpha") && question.contains("marketplace:m"),
+        "{question}"
+    );
+    assert!(
+        question.contains("mcpServer:srv") && question.contains("server.js"),
+        "{question}"
+    );
     assert!(question.contains("engine host"), "{question}");
     assert_eq!(params["options"], json!(["Approve", "Deny"]));
     fx.answer(id, "approve");
@@ -188,7 +208,10 @@ async fn prompting_and_approving_records_exactly_the_keys_shown() {
 async fn answering_deny_records_nothing() {
     let mut fx = Fixture::new(true);
     fx.add_marketplace().await;
-    let task = fx.spawn("plugins/install", json!({"source": "alpha@m", "approval": "prompt"}));
+    let task = fx.spawn(
+        "plugins/install",
+        json!({"source": "alpha@m", "approval": "prompt"}),
+    );
     let (id, _, _) = fx.next_question().await;
     fx.answer(id, "Deny");
     let r = finish(task).await.unwrap();
@@ -203,10 +226,16 @@ async fn answering_deny_records_nothing() {
 async fn cancel_request_is_a_dismissal_and_records_nothing() {
     let mut fx = Fixture::new(true);
     fx.add_marketplace().await;
-    let task = fx.spawn("plugins/install", json!({"source": "alpha@m", "approval": "prompt"}));
+    let task = fx.spawn(
+        "plugins/install",
+        json!({"source": "alpha@m", "approval": "prompt"}),
+    );
     let (_, handle, _) = fx.next_question().await;
     fx.host
-        .session_cancel_request(CancelRequestParams { request_id: handle, reason: None })
+        .session_cancel_request(CancelRequestParams {
+            request_id: handle,
+            reason: None,
+        })
         .await
         .unwrap();
     let r = finish(task).await.unwrap();
@@ -219,7 +248,10 @@ async fn cancel_request_is_a_dismissal_and_records_nothing() {
 async fn a_disconnect_cancels_the_approval() {
     let mut fx = Fixture::new(true);
     fx.add_marketplace().await;
-    let task = fx.spawn("plugins/install", json!({"source": "alpha@m", "approval": "prompt"}));
+    let task = fx.spawn(
+        "plugins/install",
+        json!({"source": "alpha@m", "approval": "prompt"}),
+    );
     fx.next_question().await;
     fx.channel.fail_all_pending();
     let r = finish(task).await.unwrap();
@@ -232,7 +264,10 @@ async fn a_disconnect_cancels_the_approval() {
 async fn a_request_timeout_cancels_the_approval() {
     let mut fx = Fixture::with_channel(true, Some(Duration::from_millis(100)));
     fx.add_marketplace().await;
-    let task = fx.spawn("plugins/install", json!({"source": "alpha@m", "approval": "prompt"}));
+    let task = fx.spawn(
+        "plugins/install",
+        json!({"source": "alpha@m", "approval": "prompt"}),
+    );
     fx.next_question().await;
     let r = finish(task).await.unwrap();
     assert_eq!(r["approval"]["state"], "cancelled", "{r}");
@@ -257,11 +292,17 @@ async fn disabled_management_is_not_authorized_and_changes_nothing() {
     assert_eq!(err.code, -32001);
     assert_eq!(err.data.as_ref().unwrap()["kind"], "notAuthorized");
     let err = fx
-        .call("plugins/approve", json!({"name": "alpha", "decision": "prompt"}))
+        .call(
+            "plugins/approve",
+            json!({"name": "alpha", "decision": "prompt"}),
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code, -32001);
-    assert_eq!(std::fs::read(fx.coda.join("settings.json")).unwrap(), before);
+    assert_eq!(
+        std::fs::read(fx.coda.join("settings.json")).unwrap(),
+        before
+    );
     let inv = fx.call("plugins/inventory", Value::Null).await.unwrap();
     assert_eq!(inv["management"]["enabled"], false);
 }
@@ -276,7 +317,10 @@ async fn without_a_plugin_home_every_method_is_unsupported() {
         ("plugins/disable", json!({"name": "alpha"})),
         ("plugins/update", Value::Null),
         ("plugins/remove", json!({"name": "alpha"})),
-        ("plugins/approve", json!({"name": "alpha", "decision": "deny"})),
+        (
+            "plugins/approve",
+            json!({"name": "alpha", "decision": "deny"}),
+        ),
         ("marketplaces/list", Value::Null),
         ("marketplaces/add", json!({"source": "o/r"})),
         ("marketplaces/update", Value::Null),
@@ -285,7 +329,11 @@ async fn without_a_plugin_home_every_method_is_unsupported() {
     for (method, params) in calls {
         let err = fx.call(method, params).await.unwrap_err();
         assert_eq!(err.code, -32000, "{method}");
-        assert_eq!(err.data.as_ref().unwrap()["kind"], "unsupported", "{method}");
+        assert_eq!(
+            err.data.as_ref().unwrap()["kind"],
+            "unsupported",
+            "{method}"
+        );
         assert_eq!(err.message, super::rpc::UNAVAILABLE);
     }
 }
@@ -315,7 +363,10 @@ async fn approve_by_keys_deny_and_enable_disable_remove() {
         .call("plugins/install", json!({"source": "alpha@m"}))
         .await
         .unwrap();
-    let key = r["approval"]["pending"][0]["key"].as_str().unwrap().to_owned();
+    let key = r["approval"]["pending"][0]["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let err = fx
         .call("plugins/approve", json!({"name": "alpha"}))
@@ -323,12 +374,18 @@ async fn approve_by_keys_deny_and_enable_disable_remove() {
         .unwrap_err();
     assert_eq!(err.code, -32602, "approve needs the keys shown");
     let r = fx
-        .call("plugins/approve", json!({"name": "alpha", "decision": "deny"}))
+        .call(
+            "plugins/approve",
+            json!({"name": "alpha", "decision": "deny"}),
+        )
         .await
         .unwrap();
     assert_eq!(r["status"], "denied");
     let err = fx
-        .call("plugins/approve", json!({"name": "alpha", "keys": ["stale"]}))
+        .call(
+            "plugins/approve",
+            json!({"name": "alpha", "keys": ["stale"]}),
+        )
         .await
         .unwrap_err();
     assert_eq!(err.data.as_ref().unwrap()["kind"], "approvalChanged");
@@ -339,13 +396,25 @@ async fn approve_by_keys_deny_and_enable_disable_remove() {
     assert_eq!(r["status"], "approved");
     assert!(fx.trust_file().exists());
 
-    let r = fx.call("plugins/disable", json!({"name": "alpha"})).await.unwrap();
+    let r = fx
+        .call("plugins/disable", json!({"name": "alpha"}))
+        .await
+        .unwrap();
     assert_eq!(r["status"], "disabled");
-    let r = fx.call("plugins/enable", json!({"name": "alpha"})).await.unwrap();
+    let r = fx
+        .call("plugins/enable", json!({"name": "alpha"}))
+        .await
+        .unwrap();
     assert_eq!(r["status"], "enabled");
-    let r = fx.call("plugins/remove", json!({"name": "alpha"})).await.unwrap();
+    let r = fx
+        .call("plugins/remove", json!({"name": "alpha"}))
+        .await
+        .unwrap();
     assert_eq!(r["operation"], "remove");
-    let r = fx.call("marketplaces/remove", json!({"id": "m"})).await.unwrap();
+    let r = fx
+        .call("marketplaces/remove", json!({"id": "m"}))
+        .await
+        .unwrap();
     assert_eq!(r["operation"], "marketplaceRemove", "{r}");
     let err = fx
         .call("plugins/enable", json!({"name": "ghost"}))
@@ -362,7 +431,10 @@ async fn approve_with_a_prompt_asks_and_records() {
     fx.call("plugins/install", json!({"source": "alpha@m"}))
         .await
         .unwrap();
-    let task = fx.spawn("plugins/approve", json!({"name": "alpha", "decision": "prompt"}));
+    let task = fx.spawn(
+        "plugins/approve",
+        json!({"name": "alpha", "decision": "prompt"}),
+    );
     let (id, _, _) = fx.next_question().await;
     fx.answer(id, "Approve");
     let r = finish(task).await.unwrap();

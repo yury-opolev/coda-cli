@@ -1588,6 +1588,10 @@ impl ServeHost {
                 plugin_tools.push(Arc::new(coda_agent::tools::PluginAwareTaskTool::new(&w.agent_summaries())));
             }
         }
+        if let Some(service) = &plugin_service {
+            plugin_tools.push(Arc::new(crate::plugins::tool::PluginInventoryTool::new(Arc::clone(service))));
+            plugin_tools.push(Arc::new(crate::plugins::tool::PluginManageTool::new(Arc::clone(service))));
+        }
         let subagent_registry = Arc::new(coda_agent::SubagentRegistry::new(
             wiring.as_ref().map(|w| w.agents.clone()).unwrap_or_default(),
         ));
@@ -20863,6 +20867,41 @@ mod tests {
             );
             let snapshot = crate::restart::snapshot_messages(&host.message_bus, 0);
             assert_eq!(snapshot[0].presentation_item_id.as_deref(), Some("task:old-engine:task-00000001"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod plugin_tool_registration_tests {
+    use super::*;
+
+    fn host(plugin_home: Option<PathBuf>) -> Arc<ServeHost> {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let sink = Arc::new(ServeSink::new(tx.clone()));
+        let channel = Arc::new(PromptChannel::new(tx));
+        ServeHost::new_with_optional_client_and_mcp(
+            None,
+            sink,
+            channel,
+            ".".into(),
+            McpBundle::disabled(),
+            StartupOptions { plugin_home, ..Default::default() },
+            None,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn the_plugin_tools_exist_only_with_a_plugin_home() {
+        let home = tempfile::tempdir().unwrap();
+        let with = host(Some(home.path().join(".coda")));
+        for name in [crate::plugins::tool::INVENTORY_NAME, crate::plugins::tool::MANAGE_NAME] {
+            assert!(with.tools.resolve(name).is_some(), "{name}");
+        }
+        assert!(!with.tools.resolve(crate::plugins::tool::MANAGE_NAME).unwrap().is_read_only());
+        let without = host(None);
+        for name in [crate::plugins::tool::INVENTORY_NAME, crate::plugins::tool::MANAGE_NAME] {
+            assert!(without.tools.resolve(name).is_none(), "{name}");
         }
     }
 }

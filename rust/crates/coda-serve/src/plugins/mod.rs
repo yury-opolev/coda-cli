@@ -27,6 +27,7 @@ pub mod migrate;
 pub mod rpc;
 pub mod service;
 pub mod settings;
+pub mod tool;
 pub mod trust;
 pub mod wiring;
 

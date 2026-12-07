@@ -98,7 +98,9 @@ pub async fn approve(
                 if !policy.enabled {
                     return Err(PluginError::new(
                         PluginErrorKind::NotAuthorized,
-                        policy.reason.unwrap_or_else(|| "plugin management is disabled".into()),
+                        policy
+                            .reason
+                            .unwrap_or_else(|| "plugin management is disabled".into()),
                     ));
                 }
                 s.status(&name)
@@ -134,7 +136,9 @@ async fn prompt_for_approval(
     let mut candidates: Vec<PluginStatus> = Vec::new();
     for status in result.plugin.iter().chain(result.plugins.iter()) {
         if !status.pending_approval.is_empty()
-            && !candidates.iter().any(|c| c.name.eq_ignore_ascii_case(&status.name))
+            && !candidates
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&status.name))
         {
             candidates.push(status.clone());
         }
@@ -147,7 +151,11 @@ async fn prompt_for_approval(
     let mut approved = Vec::new();
     let mut pending = Vec::new();
     for plugin in candidates {
-        let keys: Vec<String> = plugin.pending_approval.iter().map(|c| c.key.clone()).collect();
+        let keys: Vec<String> = plugin
+            .pending_approval
+            .iter()
+            .map(|c| c.key.clone())
+            .collect();
         let reply = question
             .ask_impl(
                 &approval_question(&plugin),
@@ -163,7 +171,11 @@ async fn prompt_for_approval(
                 match run(service, move |s| s.approve(&name, &keys)).await {
                     Ok(done) => {
                         let outcome = done.approval.unwrap_or_default();
-                        states.push(if outcome.state == "partial" { "partial" } else { "approved" });
+                        states.push(if outcome.state == "partial" {
+                            "partial"
+                        } else {
+                            "approved"
+                        });
                         approved.extend(outcome.approved);
                         pending.extend(outcome.pending);
                         result.reload.required |= done.reload.required;
@@ -177,9 +189,10 @@ async fn prompt_for_approval(
                     Err(e) => {
                         // Typically `approvalChanged`: the definition changed
                         // while the user was looking at it.
-                        result
-                            .warnings
-                            .push(format!("approval for '{}' was not recorded: {}", plugin.name, e.message));
+                        result.warnings.push(format!(
+                            "approval for '{}' was not recorded: {}",
+                            plugin.name, e.message
+                        ));
                         states.push("pending");
                         pending.extend(plugin.pending_approval.iter().cloned());
                     }
@@ -227,7 +240,8 @@ fn replace_status(result: &mut PluginOpResult, updated: PluginStatus) {
 /// The approval question: the plugin, where it comes from, and every pending
 /// component with its definition.
 pub fn approval_question(plugin: &PluginStatus) -> String {
-    let mut text = format!(
+    let mut text =
+        format!(
         "Plugin '{}'{} from {} ({}) wants to run these executable components on the engine host:\n",
         plugin.name,
         plugin.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default(),
@@ -236,11 +250,13 @@ pub fn approval_question(plugin: &PluginStatus) -> String {
     );
     for c in &plugin.pending_approval {
         let definition = serde_json::to_string(&c.definition).unwrap_or_default();
-        text.push_str(&format!("\n- {}: {}", c.label, truncate(&definition, DEFINITION_CAP)));
+        text.push_str(&format!(
+            "\n- {}: {}",
+            c.label,
+            truncate(&definition, DEFINITION_CAP)
+        ));
     }
-    text.push_str(
-        "\n\nThey will run with your permissions on the engine host. Approve them?",
-    );
+    text.push_str("\n\nThey will run with your permissions on the engine host. Approve them?");
     text
 }
 
