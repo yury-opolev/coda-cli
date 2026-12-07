@@ -1,0 +1,33 @@
+{
+  "type": "object",
+  "properties": {
+    "source": {
+      "type": "string",
+      "description": "A directory, a git URL (`url[#ref]`) or `name@marketplace`.",
+      "default": ""
+    },
+    "approval": {
+      "$ref": "#/$defs/ApprovalMode",
+      "default": "none"
+    }
+  },
+  "title": "PluginInstallParams",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "ApprovalMode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "none",
+          "description": "Report pending components (`status: \"approvalRequired\"`)."
+        },
+        {
+          "type": "string",
+          "const": "prompt",
+          "description": "Ask the user through a reverse request."
+        }
+      ],
+      "description": "How a mutating operation handles executable components needing approval."
+    }
+  }
+}

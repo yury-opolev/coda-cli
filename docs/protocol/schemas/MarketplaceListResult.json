@@ -1,0 +1,119 @@
+{
+  "type": "object",
+  "properties": {
+    "marketplaces": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/MarketplaceStatus"
+      },
+      "default": []
+    }
+  },
+  "description": "The result of `marketplaces/list`.",
+  "title": "MarketplaceListResult",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "MarketplaceStatus": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "default": ""
+        },
+        "kind": {
+          "type": "string",
+          "description": "`directory`, `git` or `legacy`.",
+          "default": ""
+        },
+        "path": {
+          "type": "string",
+          "default": ""
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "available": {
+          "type": "boolean",
+          "description": "The catalog directory exists (a git marketplace may not be cloned yet).",
+          "default": false
+        },
+        "plugins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CatalogEntryStatus"
+          },
+          "default": []
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "legacy": {
+          "type": "boolean",
+          "description": "Read from the legacy top-level `marketplaces` settings key.",
+          "default": false
+        }
+      },
+      "description": "A registered marketplace."
+    },
+    "CatalogEntryStatus": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "default": ""
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sourceKind": {
+          "type": "string",
+          "description": "`relative`, `github`, `url`, `git-subdir`, `git` or `unsupported:<type>`.",
+          "default": ""
+        },
+        "supported": {
+          "type": "boolean",
+          "default": false
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "installed": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "description": "One entry of a marketplace catalog."
+    }
+  }
+}

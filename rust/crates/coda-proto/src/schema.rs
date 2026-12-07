@@ -76,6 +76,16 @@ pub fn documents() -> BTreeMap<&'static str, Value> {
         ("AskAsideResult.json", schemars::schema_for!(crate::responses::AskAsideResult).to_value()),
         ("PrepareRestartParams.json", schemars::schema_for!(crate::requests::PrepareRestartParams).to_value()),
         ("PrepareRestartResult.json", schemars::schema_for!(crate::responses::PrepareRestartResult).to_value()),
+        ("PluginInventoryResult.json", schemars::schema_for!(crate::plugins::PluginInventoryResult).to_value()),
+        ("PluginOpResult.json", schemars::schema_for!(crate::plugins::PluginOpResult).to_value()),
+        ("MarketplaceListResult.json", schemars::schema_for!(crate::plugins::MarketplaceListResult).to_value()),
+        ("MarketplaceAddParams.json", schemars::schema_for!(crate::plugins::MarketplaceAddParams).to_value()),
+        ("MarketplaceIdParams.json", schemars::schema_for!(crate::plugins::MarketplaceIdParams).to_value()),
+        ("PluginInstallParams.json", schemars::schema_for!(crate::plugins::PluginInstallParams).to_value()),
+        ("PluginNameParams.json", schemars::schema_for!(crate::plugins::PluginNameParams).to_value()),
+        ("PluginUpdateParams.json", schemars::schema_for!(crate::plugins::PluginUpdateParams).to_value()),
+        ("PluginApproveParams.json", schemars::schema_for!(crate::plugins::PluginApproveParams).to_value()),
+        ("PluginErrorData.json", schemars::schema_for!(crate::plugins::PluginErrorData).to_value()),
     ]);
     for (name, schema) in legacy::documents() {
         assert!(schemas.insert(name, schema).is_none(), "duplicate schema name: {name}");

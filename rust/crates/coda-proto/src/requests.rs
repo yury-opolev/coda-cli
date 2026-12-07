@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Current Rust contract methods that require a completed handshake.
+///
+/// The `plugins/*` and `marketplaces/*` management methods are deliberately
+/// absent: they act on the engine host's plugin home, not on a session, so a
+/// client may inspect and change plugins before (or without) `initialize`.
 pub const INITIALIZATION_GATED_METHODS: &[&str] = &[
     crate::messages::method::GET_HISTORY,
     crate::messages::method::GET_PENDING_REQUESTS,

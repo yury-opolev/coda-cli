@@ -15,6 +15,10 @@ pub use coda_proto::requests::{
     PrepareRestartParams,
 };
 pub use coda_proto::mcp::McpAuthParams;
+pub use coda_proto::plugins::{
+    MarketplaceAddParams, MarketplaceIdParams, PluginApproveParams, PluginInstallParams,
+    PluginNameParams, PluginUpdateParams,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Error
@@ -25,34 +29,36 @@ pub use coda_proto::mcp::McpAuthParams;
 pub struct RpcError {
     pub code: i64,
     pub message: String,
+    /// The JSON-RPC error `data` (e.g. `{"kind": …}` for plugin errors).
+    pub data: Option<Value>,
 }
 
 impl RpcError {
     pub fn method_not_found(method: &str) -> Self {
-        Self { code: -32601, message: format!("Method not found: {method}") }
+        Self { code: -32601, message: format!("Method not found: {method}"), data: None }
     }
     pub fn invalid_params(msg: impl Into<String>) -> Self {
-        Self { code: -32602, message: msg.into() }
+        Self { code: -32602, message: msg.into(), data: None }
     }
     pub fn internal(msg: impl Into<String>) -> Self {
-        Self { code: -32603, message: msg.into() }
+        Self { code: -32603, message: msg.into(), data: None }
     }
     pub fn cancelled() -> Self {
-        Self { code: -32603, message: "cancelled".into() }
+        Self { code: -32603, message: "cancelled".into(), data: None }
     }
     pub fn unauthorized(msg: impl Into<String>) -> Self {
-        Self { code: -32001, message: msg.into() }
+        Self { code: -32001, message: msg.into(), data: None }
     }
     pub fn session_not_found() -> Self {
-        Self { code: -32002, message: "Session not found".into() }
+        Self { code: -32002, message: "Session not found".into(), data: None }
     }
     /// `skills/trust` is always refused in serve mode.
     pub fn skills_trust_refused() -> Self {
-        Self { code: -32600, message: "skills/trust is not permitted in serve mode".into() }
+        Self { code: -32600, message: "skills/trust is not permitted in serve mode".into(), data: None }
     }
     /// `hooks/trust` validation failure (e.g. hash mismatch).
     pub fn hooks_trust_invalid(msg: impl Into<String>) -> Self {
-        Self { code: -32600, message: msg.into() }
+        Self { code: -32600, message: msg.into(), data: None }
     }
     /// A state-dependent method was called before `initialize` (§2.7).
     ///
@@ -65,6 +71,7 @@ impl RpcError {
             message: format!(
                 "{method} requires an initialized session; call `initialize` first"
             ),
+            data: None,
         }
     }
     /// `session/getHistory` was asked for an epoch the engine has moved past.
@@ -75,6 +82,7 @@ impl RpcError {
                 "historyEpoch {requested} is stale (the engine is at {current}); \
                  fork/rewind/compact/resume invalidated those indices — re-read from index 0"
             ),
+            data: None,
         }
     }
     /// A page was requested against a committed-history fence that has since
@@ -86,27 +94,50 @@ impl RpcError {
                 "expectedHistoryLength {expected} no longer matches the committed length \
                  {current}; a turn completed mid-read — re-snapshot before continuing"
             ),
+            data: None,
         }
     }
     pub fn unknown_request(msg: impl Into<String>) -> Self {
-        Self { code: coda_proto::messages::error_code::UNKNOWN_REQUEST, message: msg.into() }
+        Self { code: coda_proto::messages::error_code::UNKNOWN_REQUEST, message: msg.into(), data: None }
     }
     pub fn request_kind_mismatch(msg: impl Into<String>) -> Self {
         Self {
             code: coda_proto::messages::error_code::REQUEST_KIND_MISMATCH,
             message: msg.into(),
+            data: None,
         }
     }
     pub fn instance_changed(msg: impl Into<String>) -> Self {
-        Self { code: error_code::INSTANCE_CHANGED, message: msg.into() }
+        Self { code: error_code::INSTANCE_CHANGED, message: msg.into(), data: None }
     }
     /// New work refused because the engine is draining for a planned restart.
     pub fn restart_pending() -> Self {
-        Self { code: error_code::RESTART_PENDING, message: "restart pending".to_owned() }
+        Self { code: error_code::RESTART_PENDING, message: "restart pending".to_owned(), data: None }
     }
     /// An MCP action on an engine that has no MCP manager.
     pub fn mcp_not_running() -> Self {
-        Self { code: -32600, message: "MCP is not running in this engine".to_owned() }
+        Self { code: -32600, message: "MCP is not running in this engine".to_owned(), data: None }
+    }
+    /// Attaches the JSON-RPC error `data`.
+    pub fn with_data(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
+    }
+}
+
+/// Plugin errors keep their message and carry `{kind, hint?}` as `data`:
+/// `notAuthorized` is `-32001`, `invalidParams` is `-32602`, every other
+/// kind is `-32000` (`-32601` stays reserved for unknown methods).
+impl From<crate::plugins::service::PluginError> for RpcError {
+    fn from(e: crate::plugins::service::PluginError) -> Self {
+        use crate::plugins::service::PluginErrorKind;
+        let code = match e.kind {
+            PluginErrorKind::NotAuthorized => -32001,
+            PluginErrorKind::InvalidParams => -32602,
+            _ => -32000,
+        };
+        let data = serde_json::to_value(e.data()).unwrap_or(Value::Null);
+        Self { code, message: e.message, data: Some(data) }
     }
 }
 
@@ -539,6 +570,45 @@ pub trait ServeBackend: Send + Sync {
     /// Drain the engine and write a restart file. Requires initialization.
     async fn session_prepare_restart(&self, p: PrepareRestartParams) -> Result<Value, RpcError>;
 
+    // ── Plugin and marketplace management (engine host) ─────────────────
+    //
+    // Host-scope maintenance, valid before `initialize`. Defaults answer
+    // "method not found" so backends without a plugin home stay valid.
+
+    /// Installed plugins and registered marketplaces on the engine host.
+    async fn plugins_inventory(&self) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("plugins/inventory"))
+    }
+    async fn plugins_install(&self, _p: PluginInstallParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("plugins/install"))
+    }
+    async fn plugins_enable(&self, _p: PluginNameParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("plugins/enable"))
+    }
+    async fn plugins_disable(&self, _p: PluginNameParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("plugins/disable"))
+    }
+    async fn plugins_update(&self, _p: PluginUpdateParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("plugins/update"))
+    }
+    async fn plugins_remove(&self, _p: PluginNameParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("plugins/remove"))
+    }
+    async fn plugins_approve(&self, _p: PluginApproveParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("plugins/approve"))
+    }
+    async fn marketplaces_list(&self) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("marketplaces/list"))
+    }
+    async fn marketplaces_add(&self, _p: MarketplaceAddParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("marketplaces/add"))
+    }
+    async fn marketplaces_update(&self, _p: MarketplaceIdParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("marketplaces/update"))
+    }
+    async fn marketplaces_remove(&self, _p: MarketplaceIdParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("marketplaces/remove"))
+    }
     /// Whether `initialize` has completed on this connection.
     ///
     /// The gate is enforced in [`dispatch`] rather than in each handler so
@@ -704,6 +774,23 @@ pub async fn dispatch(
         "session/resumeAllTasks" => backend.session_resume_all_tasks().await,
         "session/prepareRestart" => {
             backend.session_prepare_restart(optional_strict(params)?).await
+        }
+        "plugins/inventory" => backend.plugins_inventory().await,
+        "plugins/install" => backend.plugins_install(required(params)?).await,
+        "plugins/enable" => backend.plugins_enable(required(params)?).await,
+        "plugins/disable" => backend.plugins_disable(required(params)?).await,
+        "plugins/update" => backend.plugins_update(optional_strict(params)?).await,
+        "plugins/remove" => backend.plugins_remove(required(params)?).await,
+        "plugins/approve" => backend.plugins_approve(required(params)?).await,
+        "marketplaces/list" => backend.marketplaces_list().await,
+        "marketplaces/add" => backend.marketplaces_add(required(params)?).await,
+        "marketplaces/update" => backend.marketplaces_update(optional_strict(params)?).await,
+        "marketplaces/remove" => {
+            let p: MarketplaceIdParams = required(params)?;
+            if p.id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+                return Err(RpcError::invalid_params("marketplaces/remove requires `id`"));
+            }
+            backend.marketplaces_remove(p).await
         }
         _ => Err(RpcError::method_not_found(method)),
     }
@@ -918,6 +1005,39 @@ mod tests {
         }
         async fn session_prepare_restart(&self, p: PrepareRestartParams) -> Result<Value, RpcError> {
             Ok(json!({ "ok": true, "drainTimeoutMs": p.drain_timeout_ms, "reason": p.reason }))
+        }
+        async fn plugins_inventory(&self) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "inventory" }))
+        }
+        async fn plugins_install(&self, p: PluginInstallParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "install", "source": p.source, "approval": p.approval }))
+        }
+        async fn plugins_enable(&self, p: PluginNameParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "enable", "name": p.name }))
+        }
+        async fn plugins_disable(&self, p: PluginNameParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "disable", "name": p.name }))
+        }
+        async fn plugins_update(&self, p: PluginUpdateParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "update", "name": p.name }))
+        }
+        async fn plugins_remove(&self, p: PluginNameParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "remove", "name": p.name }))
+        }
+        async fn plugins_approve(&self, p: PluginApproveParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "approve", "name": p.name, "decision": p.decision, "keys": p.keys }))
+        }
+        async fn marketplaces_list(&self) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "marketplaces/list" }))
+        }
+        async fn marketplaces_add(&self, p: MarketplaceAddParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "marketplaces/add", "source": p.source }))
+        }
+        async fn marketplaces_update(&self, p: MarketplaceIdParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "marketplaces/update", "id": p.id }))
+        }
+        async fn marketplaces_remove(&self, p: MarketplaceIdParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "marketplaces/remove", "id": p.id }))
         }
         fn is_initialized(&self) -> bool {
             true
@@ -1733,40 +1853,40 @@ mod tests {
     #[async_trait]
     impl ServeBackend for ErrorBackend {
         async fn initialize(&self, _p: InitParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn shutdown(&self) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_prompt(&self, _p: PromptParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_interrupt(&self) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_steer(&self, _p: SteerParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_recall_steering(&self) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_history(&self) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_messages(&self, _p: MessagesParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_models(&self, _p: ModelsParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_get_state(&self, _p: GetStateParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_get_events(&self, _p: GetEventsParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_set_goal(&self, _p: SetGoalParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_set_permission_mode(
         &self,
@@ -1782,125 +1902,125 @@ mod tests {
     }
 
     async fn session_set_system_prompt(&self, _p: SetSystemPromptParams) -> Result<Value, RpcError> {
-        Err(RpcError { code: self.0, message: self.1.into() })
+        Err(RpcError { code: self.0, message: self.1.into(), data: None })
     }
 
     async fn session_set_effort(&self, _p: SetEffortParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn model_adjust_effort(&self, _p: AdjustEffortParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn model_reasoning_capability(&self) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_schedule_list(&self) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_schedule_create(
             &self,
             _p: ScheduleCreateParams,
         ) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_schedule_delete(
             &self,
             _p: ScheduleDeleteParams,
         ) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn hooks_list(&self) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn hooks_info(&self, _p: HooksInfoParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn hooks_trust(&self, _p: HooksTrustParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn skills_list(&self) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn plugins_list(&self) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_compact(&self, _p: CompactParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_fork(&self, _p: ForkParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_rewind(&self, _p: RewindParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_import(&self, _p: ImportParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_get_history(&self, _p: GetHistoryParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_list_sessions(&self, _p: ListSessionsParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_get_pending_requests(&self) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_resolve_request(&self, _p: ResolveRequestParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_cancel_request(&self, _p: CancelRequestParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn config_describe(&self) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn config_set(&self, _p: ConfigSetParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn mcp_list(&self) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn mcp_auth(&self, _p: McpAuthParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_list_tasks(&self, _p: ListTasksParams) -> Result<Value, RpcError> {
             Err(RpcError::internal("boom"))
         }
         async fn session_pending_messages(&self, _p: PendingMessagesParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_background_all(&self) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_stop_all_tasks(&self) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn task_background(&self, _p: TaskIdParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn task_stop(&self, _p: TaskIdParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn task_send(&self, _p: TaskSendParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_ask_aside(&self, _p: AskAsideParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn task_suspend(&self, _p: TaskIdParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn task_resume(&self, _p: TaskIdParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_suspend_all_tasks(&self) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_resume_all_tasks(&self) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_prepare_restart(&self, _p: PrepareRestartParams) -> Result<Value, RpcError> {
-            Err(RpcError { code: self.0, message: self.1.into() })
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         fn is_initialized(&self) -> bool {
             true
@@ -2017,5 +2137,121 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, -32602);
+    }
+
+    // ── plugin errors ────────────────────────────────────────────────────
+
+    #[test]
+    fn with_data_attaches_the_error_data() {
+        let err = RpcError::internal("boom").with_data(json!({"kind": "io"}));
+        assert_eq!(err.data, Some(json!({"kind": "io"})));
+        assert_eq!(err.code, -32603);
+    }
+
+    #[test]
+    fn plugin_errors_map_to_codes_and_carry_their_kind() {
+        use crate::plugins::service::{PluginError, PluginErrorKind};
+        let cases = [
+            (PluginErrorKind::NotAuthorized, -32001, "notAuthorized"),
+            (PluginErrorKind::InvalidParams, -32602, "invalidParams"),
+            (PluginErrorKind::Unsupported, -32000, "unsupported"),
+            (PluginErrorKind::UnknownPlugin, -32000, "unknownPlugin"),
+            (PluginErrorKind::ApprovalChanged, -32000, "approvalChanged"),
+        ];
+        for (kind, code, wire) in cases {
+            let err: RpcError = PluginError::new(kind, "nope").into();
+            assert_eq!(err.code, code, "{wire}");
+            assert_eq!(err.message, "nope");
+            assert_eq!(err.data, Some(json!({"kind": wire})), "no hint ⇒ no hint key");
+        }
+        let err: RpcError = PluginError::new(PluginErrorKind::Git, "clone failed")
+            .with_hint("check the URL")
+            .into();
+        assert_eq!(err.data, Some(json!({"kind": "git", "hint": "check the URL"})));
+    }
+
+    #[tokio::test]
+    async fn plugin_management_methods_are_routed_with_their_params() {
+        let cases = [
+            ("plugins/inventory", None, json!({"op": "inventory"})),
+            ("marketplaces/list", None, json!({"op": "marketplaces/list"})),
+            (
+                "plugins/install",
+                Some(json!({"source": "a@m", "approval": "prompt"})),
+                json!({"op": "install", "source": "a@m", "approval": "prompt"}),
+            ),
+            ("plugins/enable", Some(json!({"name": "a"})), json!({"op": "enable", "name": "a"})),
+            ("plugins/disable", Some(json!({"name": "a"})), json!({"op": "disable", "name": "a"})),
+            ("plugins/remove", Some(json!({"name": "a"})), json!({"op": "remove", "name": "a"})),
+            ("plugins/update", None, json!({"op": "update", "name": null})),
+            ("plugins/update", Some(json!({"name": "a"})), json!({"op": "update", "name": "a"})),
+            (
+                "plugins/approve",
+                Some(json!({"name": "a", "decision": "deny"})),
+                json!({"op": "approve", "name": "a", "decision": "deny", "keys": []}),
+            ),
+            (
+                "marketplaces/add",
+                Some(json!({"source": "o/r"})),
+                json!({"op": "marketplaces/add", "source": "o/r"}),
+            ),
+            ("marketplaces/update", None, json!({"op": "marketplaces/update", "id": null})),
+            (
+                "marketplaces/remove",
+                Some(json!({"id": "m"})),
+                json!({"op": "marketplaces/remove", "id": "m"}),
+            ),
+        ];
+        for (method, params, expected) in cases {
+            let r = dispatch(method, params, &FakeBackend).await.unwrap();
+            assert_eq!(r, expected, "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn plugin_management_params_are_validated() {
+        for method in [
+            "plugins/install",
+            "plugins/enable",
+            "plugins/disable",
+            "plugins/remove",
+            "plugins/approve",
+            "marketplaces/add",
+            "marketplaces/remove",
+        ] {
+            let err = dispatch(method, None, &FakeBackend).await.unwrap_err();
+            assert_eq!(err.code, -32602, "{method} requires params");
+        }
+        let err = dispatch("marketplaces/remove", Some(json!({})), &FakeBackend)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602, "marketplaces/remove requires an id");
+        for method in ["plugins/update", "marketplaces/update"] {
+            let err = dispatch(method, Some(json!({"name": 5, "id": 5})), &FakeBackend)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, -32602, "{method} parses supplied params strictly");
+        }
+        let err = dispatch("plugins/install", Some(json!({"source": "x", "approval": "always"})), &FakeBackend)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602);
+    }
+
+    #[tokio::test]
+    async fn plugin_management_is_host_scope_and_needs_no_initialize() {
+        let backend = UninitialisedBackend(FakeBackend);
+        // The default body answers, not the initialization gate.
+        let err = dispatch("plugins/inventory", None, &backend).await.unwrap_err();
+        assert_eq!(err.code, -32601, "{err:?}");
+        for method in [
+            "plugins/inventory",
+            "plugins/install",
+            "plugins/approve",
+            "marketplaces/add",
+            "marketplaces/remove",
+        ] {
+            assert!(!INITIALIZATION_GATED_METHODS.contains(&method), "{method}");
+        }
     }
 }

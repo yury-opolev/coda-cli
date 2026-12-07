@@ -684,6 +684,11 @@ pub struct StartupOptions {
     /// `None` — tests and embedding hosts — loads no plugins and no skill
     /// tool, so a host never reads the real profile unless asked to.
     pub plugins: Option<Arc<crate::plugins::PluginSet>>,
+    /// The engine host's `.coda` directory, which the `plugins/*` and
+    /// `marketplaces/*` methods manage (and the plugin approvals are read
+    /// from). `None` — tests and embedding hosts — answers every management
+    /// method with `unsupported`.
+    pub plugin_home: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for StartupOptions {
@@ -703,6 +708,7 @@ impl std::fmt::Debug for StartupOptions {
             .field("restore", &self.restore)
             .field("session_id", &self.session_id)
             .field("plugins", &self.plugins.as_ref().map(|p| p.plugins.len()))
+            .field("plugin_home", &self.plugin_home)
             // The resolved decision is deliberately absent: it either repeats
             // `endpoint` or came from the environment, and a resolved base URL
             // can carry a path — which can carry a tenant id.
@@ -797,6 +803,7 @@ impl StartupOptions {
             restore,
             session_id,
             plugins: None,
+            plugin_home: None,
         };
         opts.validate()?;
         // Resolved after `validate`, so `--endpoint requires --api-key` is
@@ -1247,6 +1254,9 @@ pub struct ServeHost {
     plugins: Arc<crate::plugins::PluginSet>,
     /// Plugin approvals as read at startup (what this instance runs).
     plugin_trust: crate::plugins::trust::PluginTrustStore,
+    /// Host-side plugin and marketplace management (`plugins/*`,
+    /// `marketplaces/*`); `None` without a plugin home.
+    plugin_service: Option<Arc<crate::plugins::service::PluginService>>,
     /// Plugin-contributed subagent types, shared with every subagent host.
     subagent_registry: Arc<coda_agent::SubagentRegistry>,
     /// Plugin roots and skill directories the read-only file tools may read.
@@ -1547,14 +1557,27 @@ impl ServeHost {
         // Skipped entirely when the transport did not discover any, so tests
         // and embedding hosts never read the real profile.
         let plugins = startup_opts.plugins.clone();
-        let plugin_trust = match &plugins {
-            Some(_) => crate::plugins::trust::PluginTrustStore::load(&coda_auth::coda_dir()),
-            None => Default::default(),
+        let plugin_home = startup_opts.plugin_home.clone();
+        let plugin_trust = match (&plugin_home, &plugins) {
+            (Some(home), _) => crate::plugins::trust::PluginTrustStore::load(home),
+            (None, Some(_)) => crate::plugins::trust::PluginTrustStore::load(&coda_auth::coda_dir()),
+            (None, None) => Default::default(),
         };
         let wiring = plugins.as_ref().map(|set| {
             crate::plugins::wiring::PluginWiring::build(Path::new(&working_dir), set, &plugin_trust)
         });
         let plugins = plugins.unwrap_or_default();
+        // Host-side plugin management: the service compares the on-disk state
+        // with what this engine loaded, so results can say a new one is needed.
+        let plugin_service = plugin_home.map(|home| {
+            Arc::new(
+                crate::plugins::service::PluginService::new(home, PathBuf::from(&working_dir))
+                    .with_loaded(crate::plugins::service::LoadedSnapshot::capture(
+                        &plugins,
+                        &plugin_trust,
+                    )),
+            )
+        });
         let mut plugin_tools: Vec<Arc<dyn coda_agent::tool::Tool>> = Vec::new();
         if let Some(w) = &wiring {
             if !w.catalog.is_empty() {
@@ -1564,6 +1587,23 @@ impl ServeHost {
                 // Same name as the built-in: the registry keeps the last.
                 plugin_tools.push(Arc::new(coda_agent::tools::PluginAwareTaskTool::new(&w.agent_summaries())));
             }
+        }
+        // `plugin_manage` refuses changes while draining; the engine state is
+        // built below, so the tool reads it through this cell.
+        let plugin_drain_state: Arc<std::sync::OnceLock<std::sync::Weak<EngineState>>> =
+            Arc::default();
+        if let Some(service) = &plugin_service {
+            plugin_tools.push(Arc::new(crate::plugins::tool::PluginInventoryTool::new(Arc::clone(service))));
+            let cell = Arc::clone(&plugin_drain_state);
+            plugin_tools.push(Arc::new(
+                crate::plugins::tool::PluginManageTool::new(Arc::clone(service)).with_drain_check(
+                    Arc::new(move || {
+                        cell.get()
+                            .and_then(std::sync::Weak::upgrade)
+                            .is_some_and(|state| state.is_draining())
+                    }),
+                ),
+            ));
         }
         let subagent_registry = Arc::new(coda_agent::SubagentRegistry::new(
             wiring.as_ref().map(|w| w.agents.clone()).unwrap_or_default(),
@@ -1655,6 +1695,7 @@ impl ServeHost {
             capability_catalog(),
             startup_runtime.active_config(initial_permission_mode),
         ));
+        let _ = plugin_drain_state.set(Arc::downgrade(&engine_state));
         // Engine-owned notification bus, created here (eagerly, next to
         // `schedule_store` above) — before `SessionServices` (which builds
         // lazily on the first prompt) so `session/pendingMessages` recovery
@@ -1753,6 +1794,7 @@ impl ServeHost {
             user_hooks,
             plugins,
             plugin_trust,
+            plugin_service,
             subagent_registry,
             readable_directories,
             session_start_fired: std::sync::atomic::AtomicBool::new(false),
@@ -4036,6 +4078,31 @@ impl Drop for TurnGuard<'_> {
     }
 }
 
+impl ServeHost {
+    /// The plugin service, or `unsupported` on a host without a plugin home.
+    fn plugin_service(
+        &self,
+    ) -> Result<&Arc<crate::plugins::service::PluginService>, RpcError> {
+        self.plugin_service.as_ref().ok_or_else(crate::plugins::rpc::unavailable)
+    }
+
+    /// The plugin service for a change: refused while draining.
+    fn plugin_service_for_change(
+        &self,
+    ) -> Result<&Arc<crate::plugins::service::PluginService>, RpcError> {
+        let service = self.plugin_service()?;
+        if self.engine_state.is_draining() {
+            return Err(RpcError::restart_pending());
+        }
+        Ok(service)
+    }
+
+    /// Whether the engine is draining, for the approval prompts.
+    fn plugin_drain_check(&self) -> impl Fn() -> bool + Send + Sync + '_ {
+        || self.engine_state.is_draining()
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // ServeBackend
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4074,6 +4141,7 @@ impl ServeBackend for ServeHost {
                         "restart file format {version} is newer than this Coda supports ({})",
                         crate::restart::RESTART_FILE_VERSION
                     ),
+                    data: None,
                 });
             }
             restart = Some((path, check));
@@ -5312,6 +5380,129 @@ impl ServeBackend for ServeHost {
             &self.plugins,
             &self.plugin_trust,
         ))
+    }
+
+    async fn plugins_inventory(&self) -> Result<Value, RpcError> {
+        use crate::plugins::rpc;
+        // Reads without the mutation lock on purpose: a report never blocks
+        // behind a long clone, and each file it reads is replaced atomically.
+        let result = rpc::run(self.plugin_service()?, |s| s.inventory()).await?;
+        rpc::to_value(&result)
+    }
+
+    async fn plugins_install(
+        &self,
+        p: coda_proto::plugins::PluginInstallParams,
+    ) -> Result<Value, RpcError> {
+        use crate::plugins::rpc;
+        let service = self.plugin_service_for_change()?;
+        let source = rpc::resolve_relative_source(&p.source, service.workspace());
+        let result = rpc::run(service, move |s| s.install(&source)).await?;
+        let draining = self.plugin_drain_check();
+        let result =
+            rpc::apply_approval_mode(service, &self.user_question, &draining, p.approval, result)
+                .await?;
+        rpc::to_value(&result)
+    }
+
+    async fn plugins_enable(
+        &self,
+        p: coda_proto::plugins::PluginNameParams,
+    ) -> Result<Value, RpcError> {
+        use crate::plugins::rpc;
+        let service = self.plugin_service_for_change()?;
+        let name = rpc::required(Some(p.name), "name")?;
+        let result = rpc::run(service, move |s| s.set_enabled(&name, true)).await?;
+        rpc::to_value(&result)
+    }
+
+    async fn plugins_disable(
+        &self,
+        p: coda_proto::plugins::PluginNameParams,
+    ) -> Result<Value, RpcError> {
+        use crate::plugins::rpc;
+        let service = self.plugin_service_for_change()?;
+        let name = rpc::required(Some(p.name), "name")?;
+        let result = rpc::run(service, move |s| s.set_enabled(&name, false)).await?;
+        rpc::to_value(&result)
+    }
+
+    async fn plugins_update(
+        &self,
+        p: coda_proto::plugins::PluginUpdateParams,
+    ) -> Result<Value, RpcError> {
+        use crate::plugins::rpc;
+        let service = self.plugin_service_for_change()?;
+        let name = rpc::trimmed(p.name);
+        let result = rpc::run(service, move |s| s.update(name.as_deref())).await?;
+        let draining = self.plugin_drain_check();
+        let result =
+            rpc::apply_approval_mode(service, &self.user_question, &draining, p.approval, result)
+                .await?;
+        rpc::to_value(&result)
+    }
+
+    async fn plugins_remove(
+        &self,
+        p: coda_proto::plugins::PluginNameParams,
+    ) -> Result<Value, RpcError> {
+        use crate::plugins::rpc;
+        let service = self.plugin_service_for_change()?;
+        let name = rpc::required(Some(p.name), "name")?;
+        let result = rpc::run(service, move |s| s.remove(&name)).await?;
+        rpc::to_value(&result)
+    }
+
+    async fn plugins_approve(
+        &self,
+        p: coda_proto::plugins::PluginApproveParams,
+    ) -> Result<Value, RpcError> {
+        use crate::plugins::rpc;
+        let service = self.plugin_service_for_change()?;
+        let draining = self.plugin_drain_check();
+        let result = rpc::approve(service, &self.user_question, &draining, p).await?;
+        rpc::to_value(&result)
+    }
+
+    async fn marketplaces_list(&self) -> Result<Value, RpcError> {
+        use crate::plugins::rpc;
+        let marketplaces = rpc::run(self.plugin_service()?, |s| s.marketplace_list()).await?;
+        rpc::to_value(&coda_proto::plugins::MarketplaceListResult { marketplaces })
+    }
+
+    async fn marketplaces_add(
+        &self,
+        mut p: coda_proto::plugins::MarketplaceAddParams,
+    ) -> Result<Value, RpcError> {
+        use crate::plugins::rpc;
+        let service = self.plugin_service_for_change()?;
+        p.source = rpc::resolve_relative_source(&p.source, service.workspace());
+        p.id = rpc::trimmed(p.id);
+        p.git_ref = rpc::trimmed(p.git_ref);
+        let result = rpc::run(service, move |s| s.marketplace_add(&p)).await?;
+        rpc::to_value(&result)
+    }
+
+    async fn marketplaces_update(
+        &self,
+        p: coda_proto::plugins::MarketplaceIdParams,
+    ) -> Result<Value, RpcError> {
+        use crate::plugins::rpc;
+        let service = self.plugin_service_for_change()?;
+        let id = rpc::trimmed(p.id);
+        let result = rpc::run(service, move |s| s.marketplace_update(id.as_deref())).await?;
+        rpc::to_value(&result)
+    }
+
+    async fn marketplaces_remove(
+        &self,
+        p: coda_proto::plugins::MarketplaceIdParams,
+    ) -> Result<Value, RpcError> {
+        use crate::plugins::rpc;
+        let service = self.plugin_service_for_change()?;
+        let id = rpc::required(p.id, "id")?;
+        let result = rpc::run(service, move |s| s.marketplace_remove(&id)).await?;
+        rpc::to_value(&result)
     }
 
     async fn session_compact(&self, p: CompactParams) -> Result<Value, RpcError> {
@@ -20709,6 +20900,41 @@ mod tests {
             );
             let snapshot = crate::restart::snapshot_messages(&host.message_bus, 0);
             assert_eq!(snapshot[0].presentation_item_id.as_deref(), Some("task:old-engine:task-00000001"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod plugin_tool_registration_tests {
+    use super::*;
+
+    fn host(plugin_home: Option<PathBuf>) -> Arc<ServeHost> {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let sink = Arc::new(ServeSink::new(tx.clone()));
+        let channel = Arc::new(PromptChannel::new(tx));
+        ServeHost::new_with_optional_client_and_mcp(
+            None,
+            sink,
+            channel,
+            ".".into(),
+            McpBundle::disabled(),
+            StartupOptions { plugin_home, ..Default::default() },
+            None,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn the_plugin_tools_exist_only_with_a_plugin_home() {
+        let home = tempfile::tempdir().unwrap();
+        let with = host(Some(home.path().join(".coda")));
+        for name in [crate::plugins::tool::INVENTORY_NAME, crate::plugins::tool::MANAGE_NAME] {
+            assert!(with.tools.resolve(name).is_some(), "{name}");
+        }
+        assert!(!with.tools.resolve(crate::plugins::tool::MANAGE_NAME).unwrap().is_read_only());
+        let without = host(None);
+        for name in [crate::plugins::tool::INVENTORY_NAME, crate::plugins::tool::MANAGE_NAME] {
+            assert!(without.tools.resolve(name).is_none(), "{name}");
         }
     }
 }

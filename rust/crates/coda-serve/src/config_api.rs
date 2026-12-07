@@ -239,7 +239,7 @@ pub fn describe(facts: &ConfigFacts) -> Vec<ConfigEntryDto> {
             applies_at: AppliesWhen::NewEngineInstance,
             mutable: false,
             reason: Some(
-                "installing or enabling these writes the machine's filesystem, which Coda never does on a remote client's behalf; this stays local maintenance UX"
+                "managed through plugins/* and marketplaces/* methods on the engine host; changes apply to new engine instances"
                     .into(),
             ),
             value: None,
@@ -459,5 +459,19 @@ mod tests {
         let value = entry(&describe(&f), "mcpServers").value.clone().unwrap();
         assert_eq!(value["enabled"], false);
         assert!(value["serverCount"].is_null(), "unknown must not become a confident zero");
+    }
+
+    #[test]
+    fn plugins_and_marketplaces_point_at_the_management_methods() {
+        let entries = describe(&facts());
+        for key in ["plugins", "marketplaces"] {
+            let e = entry(&entries, key);
+            assert!(!e.mutable, "{key} changes go through plugins/* and marketplaces/*");
+            assert_eq!(e.applies_at, AppliesWhen::NewEngineInstance);
+            let reason = e.reason.as_deref().unwrap();
+            assert!(reason.contains("plugins/*") && reason.contains("marketplaces/*"), "{reason}");
+            assert!(reason.contains("new engine instances"), "{reason}");
+            assert!(!reason.contains("local maintenance UX"), "{reason}");
+        }
     }
 }

@@ -1,0 +1,52 @@
+{
+  "type": "object",
+  "properties": {
+    "source": {
+      "type": "string",
+      "description": "A directory, a git URL or a GitHub `owner/repo`.",
+      "default": ""
+    },
+    "id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ref": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "kind": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MarketplaceSourceKind"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "How to read `source`; detected from its shape when absent."
+    }
+  },
+  "title": "MarketplaceAddParams",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "MarketplaceSourceKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "directory",
+          "description": "An existing local directory, read in place (never cloned)."
+        },
+        {
+          "type": "string",
+          "const": "git",
+          "description": "A git repository (URL, GitHub `owner/repo` or local repository path),\ncloned under the host's marketplaces directory."
+        }
+      ],
+      "description": "How a marketplace source is reached."
+    }
+  }
+}

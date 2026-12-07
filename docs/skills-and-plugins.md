@@ -282,6 +282,23 @@ the write tools: otherwise the model could rewrite a script an approved hook run
 permission prompt. The TUI's `/skill <name>` runs local project/user skills directly and hands any
 other name (for example `deep-review:review`) to the model's `skill` tool.
 
+The assistant manages plugins with two engine-host tools: read-only `plugin_inventory` (what is
+installed, pending, loaded, and what marketplaces offer) and `plugin_manage` (`marketplace_add`,
+`marketplace_update`, `marketplace_remove`, `install`, `enable`, `disable`, `update`, `remove`).
+`plugin_manage` follows the session permission mode: in the default mode each call asks first,
+while auto-accept modes let the assistant register or install plugins without a prompt. Executable
+components still require your explicit approval either way, and nothing loads until a new engine.
+Relative sources (`./dir`, `../dir`) resolve against the session's working directory, and changes
+are refused while the engine is restarting. Requests phrased for Claude Code or Copilot CLI
+(`claude plugin marketplace add …`, `/plugin install p@m`, `copilot plugin install …`) map onto
+these actions. The assistant can never approve executable components: it reports them pending and
+asks you to run `/plugin approve <name>`. Changes load in a new engine (`/plugin reload` or a new
+session).
+
+Serve clients approve with `plugins/approve`. With `decision: "prompt"` the engine asks; answering
+anything but `Approve`, `session/cancelRequest` or another explicit dismissal reports `denied`,
+while a disconnect or timeout reports `cancelled`. Neither records anything.
+
 ### Variable interpolation
 
 `${CLAUDE_PLUGIN_ROOT}` and `${CODA_PLUGIN_ROOT}` expand to the plugin directory in skill and
@@ -433,7 +450,8 @@ command path.
 | Method | Result |
 | --- | --- |
 | `skills/list` | `{ skills: [{ name, description, origin, enabled, userInvocable, sourcePath?, argumentHint?, plugin? }] }` |
-| `plugins/list` | `{ plugins: [ { name, version?, description?, source, root, enabled, trusted, trust, isExternal, components: { skills, commands, agents, mcpServers, hooks, lspServers }, pendingApproval, notes, errors } ], errors }` |
+| `plugins/list` | `{ plugins: [ { name, version?, description?, source, root, enabled, trusted, trust, isExternal, components: { skills, commands, agents, mcpServers, hooks, lspServers }, pendingApproval, notes, errors } ], errors }` — what this engine loaded at startup |
+| `plugins/inventory`, `plugins/install`, `plugins/enable`, `plugins/disable`, `plugins/update`, `plugins/remove`, `plugins/approve`, `marketplaces/list`, `marketplaces/add`, `marketplaces/update`, `marketplaces/remove` | Host-side management through the same service as `coda plugin`; see [Plugin and marketplace management](serve-protocol.md#plugin-and-marketplace-management-rust). |
 | `hooks/list` | Plugin hooks carry `plugin`; `trusted` is `false` until approved. |
 | `skills/trust` | Refused in an unattended serve session (no interactive callback). |
 

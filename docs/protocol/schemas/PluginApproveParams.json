@@ -1,0 +1,33 @@
+{
+  "type": "object",
+  "properties": {
+    "name": {
+      "type": "string",
+      "default": ""
+    },
+    "decision": {
+      "$ref": "#/$defs/ApprovalDecision",
+      "default": "approve"
+    },
+    "keys": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The approval keys the user was shown; required for `approve`.",
+      "default": []
+    }
+  },
+  "title": "PluginApproveParams",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "ApprovalDecision": {
+      "type": "string",
+      "enum": [
+        "approve",
+        "deny",
+        "prompt"
+      ]
+    }
+  }
+}

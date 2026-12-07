@@ -1,0 +1,39 @@
+{
+  "type": "object",
+  "properties": {
+    "kind": {
+      "$ref": "#/$defs/PluginErrorKind"
+    },
+    "hint": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "kind"
+  ],
+  "description": "The `data` of a plugin operation error.",
+  "title": "PluginErrorData",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "PluginErrorKind": {
+      "type": "string",
+      "enum": [
+        "invalidParams",
+        "unknownPlugin",
+        "unknownMarketplace",
+        "invalidCatalog",
+        "unsupportedSource",
+        "git",
+        "conflict",
+        "notAuthorized",
+        "unsupported",
+        "approvalChanged",
+        "io"
+      ],
+      "description": "Why a plugin operation failed; carried as `data.kind` on errors."
+    }
+  }
+}
