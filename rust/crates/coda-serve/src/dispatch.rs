@@ -15,6 +15,10 @@ pub use coda_proto::requests::{
     PrepareRestartParams,
 };
 pub use coda_proto::mcp::McpAuthParams;
+pub use coda_proto::plugins::{
+    MarketplaceAddParams, MarketplaceIdParams, PluginApproveParams, PluginInstallParams,
+    PluginNameParams, PluginUpdateParams,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Error
@@ -566,6 +570,45 @@ pub trait ServeBackend: Send + Sync {
     /// Drain the engine and write a restart file. Requires initialization.
     async fn session_prepare_restart(&self, p: PrepareRestartParams) -> Result<Value, RpcError>;
 
+    // ── Plugin and marketplace management (engine host) ─────────────────
+    //
+    // Host-scope maintenance, valid before `initialize`. Defaults answer
+    // "method not found" so backends without a plugin home stay valid.
+
+    /// Installed plugins and registered marketplaces on the engine host.
+    async fn plugins_inventory(&self) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("plugins/inventory"))
+    }
+    async fn plugins_install(&self, _p: PluginInstallParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("plugins/install"))
+    }
+    async fn plugins_enable(&self, _p: PluginNameParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("plugins/enable"))
+    }
+    async fn plugins_disable(&self, _p: PluginNameParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("plugins/disable"))
+    }
+    async fn plugins_update(&self, _p: PluginUpdateParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("plugins/update"))
+    }
+    async fn plugins_remove(&self, _p: PluginNameParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("plugins/remove"))
+    }
+    async fn plugins_approve(&self, _p: PluginApproveParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("plugins/approve"))
+    }
+    async fn marketplaces_list(&self) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("marketplaces/list"))
+    }
+    async fn marketplaces_add(&self, _p: MarketplaceAddParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("marketplaces/add"))
+    }
+    async fn marketplaces_update(&self, _p: MarketplaceIdParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("marketplaces/update"))
+    }
+    async fn marketplaces_remove(&self, _p: MarketplaceIdParams) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("marketplaces/remove"))
+    }
     /// Whether `initialize` has completed on this connection.
     ///
     /// The gate is enforced in [`dispatch`] rather than in each handler so
@@ -731,6 +774,23 @@ pub async fn dispatch(
         "session/resumeAllTasks" => backend.session_resume_all_tasks().await,
         "session/prepareRestart" => {
             backend.session_prepare_restart(optional_strict(params)?).await
+        }
+        "plugins/inventory" => backend.plugins_inventory().await,
+        "plugins/install" => backend.plugins_install(required(params)?).await,
+        "plugins/enable" => backend.plugins_enable(required(params)?).await,
+        "plugins/disable" => backend.plugins_disable(required(params)?).await,
+        "plugins/update" => backend.plugins_update(optional_strict(params)?).await,
+        "plugins/remove" => backend.plugins_remove(required(params)?).await,
+        "plugins/approve" => backend.plugins_approve(required(params)?).await,
+        "marketplaces/list" => backend.marketplaces_list().await,
+        "marketplaces/add" => backend.marketplaces_add(required(params)?).await,
+        "marketplaces/update" => backend.marketplaces_update(optional_strict(params)?).await,
+        "marketplaces/remove" => {
+            let p: MarketplaceIdParams = required(params)?;
+            if p.id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+                return Err(RpcError::invalid_params("marketplaces/remove requires `id`"));
+            }
+            backend.marketplaces_remove(p).await
         }
         _ => Err(RpcError::method_not_found(method)),
     }
@@ -945,6 +1005,39 @@ mod tests {
         }
         async fn session_prepare_restart(&self, p: PrepareRestartParams) -> Result<Value, RpcError> {
             Ok(json!({ "ok": true, "drainTimeoutMs": p.drain_timeout_ms, "reason": p.reason }))
+        }
+        async fn plugins_inventory(&self) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "inventory" }))
+        }
+        async fn plugins_install(&self, p: PluginInstallParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "install", "source": p.source, "approval": p.approval }))
+        }
+        async fn plugins_enable(&self, p: PluginNameParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "enable", "name": p.name }))
+        }
+        async fn plugins_disable(&self, p: PluginNameParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "disable", "name": p.name }))
+        }
+        async fn plugins_update(&self, p: PluginUpdateParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "update", "name": p.name }))
+        }
+        async fn plugins_remove(&self, p: PluginNameParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "remove", "name": p.name }))
+        }
+        async fn plugins_approve(&self, p: PluginApproveParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "approve", "name": p.name, "decision": p.decision, "keys": p.keys }))
+        }
+        async fn marketplaces_list(&self) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "marketplaces/list" }))
+        }
+        async fn marketplaces_add(&self, p: MarketplaceAddParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "marketplaces/add", "source": p.source }))
+        }
+        async fn marketplaces_update(&self, p: MarketplaceIdParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "marketplaces/update", "id": p.id }))
+        }
+        async fn marketplaces_remove(&self, p: MarketplaceIdParams) -> Result<Value, RpcError> {
+            Ok(json!({ "op": "marketplaces/remove", "id": p.id }))
         }
         fn is_initialized(&self) -> bool {
             true
@@ -2075,5 +2168,90 @@ mod tests {
             .with_hint("check the URL")
             .into();
         assert_eq!(err.data, Some(json!({"kind": "git", "hint": "check the URL"})));
+    }
+
+    #[tokio::test]
+    async fn plugin_management_methods_are_routed_with_their_params() {
+        let cases = [
+            ("plugins/inventory", None, json!({"op": "inventory"})),
+            ("marketplaces/list", None, json!({"op": "marketplaces/list"})),
+            (
+                "plugins/install",
+                Some(json!({"source": "a@m", "approval": "prompt"})),
+                json!({"op": "install", "source": "a@m", "approval": "prompt"}),
+            ),
+            ("plugins/enable", Some(json!({"name": "a"})), json!({"op": "enable", "name": "a"})),
+            ("plugins/disable", Some(json!({"name": "a"})), json!({"op": "disable", "name": "a"})),
+            ("plugins/remove", Some(json!({"name": "a"})), json!({"op": "remove", "name": "a"})),
+            ("plugins/update", None, json!({"op": "update", "name": null})),
+            ("plugins/update", Some(json!({"name": "a"})), json!({"op": "update", "name": "a"})),
+            (
+                "plugins/approve",
+                Some(json!({"name": "a", "decision": "deny"})),
+                json!({"op": "approve", "name": "a", "decision": "deny", "keys": []}),
+            ),
+            (
+                "marketplaces/add",
+                Some(json!({"source": "o/r"})),
+                json!({"op": "marketplaces/add", "source": "o/r"}),
+            ),
+            ("marketplaces/update", None, json!({"op": "marketplaces/update", "id": null})),
+            (
+                "marketplaces/remove",
+                Some(json!({"id": "m"})),
+                json!({"op": "marketplaces/remove", "id": "m"}),
+            ),
+        ];
+        for (method, params, expected) in cases {
+            let r = dispatch(method, params, &FakeBackend).await.unwrap();
+            assert_eq!(r, expected, "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn plugin_management_params_are_validated() {
+        for method in [
+            "plugins/install",
+            "plugins/enable",
+            "plugins/disable",
+            "plugins/remove",
+            "plugins/approve",
+            "marketplaces/add",
+            "marketplaces/remove",
+        ] {
+            let err = dispatch(method, None, &FakeBackend).await.unwrap_err();
+            assert_eq!(err.code, -32602, "{method} requires params");
+        }
+        let err = dispatch("marketplaces/remove", Some(json!({})), &FakeBackend)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602, "marketplaces/remove requires an id");
+        for method in ["plugins/update", "marketplaces/update"] {
+            let err = dispatch(method, Some(json!({"name": 5, "id": 5})), &FakeBackend)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, -32602, "{method} parses supplied params strictly");
+        }
+        let err = dispatch("plugins/install", Some(json!({"source": "x", "approval": "always"})), &FakeBackend)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602);
+    }
+
+    #[tokio::test]
+    async fn plugin_management_is_host_scope_and_needs_no_initialize() {
+        let backend = UninitialisedBackend(FakeBackend);
+        // The default body answers, not the initialization gate.
+        let err = dispatch("plugins/inventory", None, &backend).await.unwrap_err();
+        assert_eq!(err.code, -32601, "{err:?}");
+        for method in [
+            "plugins/inventory",
+            "plugins/install",
+            "plugins/approve",
+            "marketplaces/add",
+            "marketplaces/remove",
+        ] {
+            assert!(!INITIALIZATION_GATED_METHODS.contains(&method), "{method}");
+        }
     }
 }

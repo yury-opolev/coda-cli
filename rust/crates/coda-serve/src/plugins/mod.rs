@@ -24,10 +24,14 @@ pub mod components;
 pub mod install;
 pub mod manifest;
 pub mod migrate;
+pub mod rpc;
 pub mod service;
 pub mod settings;
 pub mod trust;
 pub mod wiring;
+
+#[cfg(test)]
+mod host_tests;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -237,6 +237,14 @@ pub struct PluginInventoryResult {
     pub migrations_pending: Vec<String>,
 }
 
+/// The result of `marketplaces/list`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MarketplaceListResult {
+    pub marketplaces: Vec<MarketplaceStatus>,
+}
+
 /// How a marketplace source is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

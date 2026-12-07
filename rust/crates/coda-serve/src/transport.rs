@@ -110,6 +110,8 @@ pub async fn serve_stdio() -> anyhow::Result<()> {
     let plugins = Arc::new(crate::plugins::load_for_workspace(std::path::Path::new(&working_dir)));
     let mcp = crate::mcp::connect_mcp(&working_dir, &plugins).await;
     startup.plugins = Some(plugins);
+    // Plugin management always acts on this engine host's own `.coda`.
+    startup.plugin_home = Some(coda_auth::coda_dir());
     serve_inner(tokio::io::stdin(), tokio::io::stdout(), client, working_dir, mcp, startup, copilot_diagnostic).await
 }
 
@@ -893,6 +895,85 @@ mod tests {
             prompt_channel.registry().is_empty(),
             "nothing may be left pending on a connection that no longer exists"
         );
+    }
+
+    /// A plugin install with an interactive approval over the real pipe:
+    /// every frame the engine writes is JSON-RPC, never human text.
+    #[tokio::test]
+    async fn plugin_management_over_the_pipe_writes_only_json_rpc() {
+        use crate::plugins::test_support::{plugin, write};
+
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let market = tempfile::tempdir().unwrap();
+        let root = market.path().join("plugins/alpha");
+        plugin(&root, "alpha");
+        write(&root.join(".mcp.json"), r#"{"mcpServers":{"srv":{"command":"x"}}}"#);
+        write(
+            &market.path().join(".claude-plugin/marketplace.json"),
+            r#"{"name":"m","plugins":[{"name":"alpha","source":"./plugins/alpha"}]}"#,
+        );
+        let coda = home.path().join(".coda");
+
+        let (server_end, client_end) = duplex(256 * 1024);
+        let (server_read, server_write) = split(server_end);
+        let (client_read, mut client_write) = split(client_end);
+        let mut client = TestReader::new(client_read);
+        let startup = crate::host::StartupOptions {
+            plugin_home: Some(coda.clone()),
+            ..Default::default()
+        };
+        tokio::spawn(serve_inner(
+            server_read,
+            server_write,
+            None,
+            ws.path().to_string_lossy().into_owned(),
+            crate::mcp::McpBundle::disabled(),
+            startup,
+            None,
+        ));
+
+        let mut frames = Vec::new();
+        let add = json!({"source": market.path().to_string_lossy(), "id": "m"});
+        client_write
+            .write_all(&make_request(1, "marketplaces/add", Some(add)))
+            .await
+            .unwrap();
+        client_write
+            .write_all(&make_request(
+                2,
+                "plugins/install",
+                Some(json!({"source": "alpha@m", "approval": "prompt"})),
+            ))
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let msg = client.next().await;
+                frames.push(msg.clone());
+                if msg["method"] == "request/question" {
+                    let reply = coda_proto::Response::success(
+                        RequestId::Number(msg["id"].as_i64().unwrap()),
+                        json!({"answer": "Approve"}),
+                    );
+                    client_write
+                        .write_all(&encode_frame(&serde_json::to_vec(&reply).unwrap()))
+                        .await
+                        .unwrap();
+                }
+                if msg["id"] == 2 && msg.get("method").is_none() {
+                    return msg;
+                }
+            }
+        })
+        .await
+        .expect("the install must answer");
+        assert_eq!(result["result"]["status"], "approved", "{result}");
+        assert!(coda.join("plugin-trust.json").is_file());
+        assert!(frames.iter().any(|f| f["id"] == 1 && f["result"]["status"] == "added"));
+        for frame in &frames {
+            assert_eq!(frame["jsonrpc"], "2.0", "every frame is JSON-RPC: {frame}");
+        }
     }
 
     // ── End-to-end tests with a fake LLM client ───────────────────────────────

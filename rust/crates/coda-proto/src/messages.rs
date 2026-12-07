@@ -128,6 +128,27 @@ pub mod method {
     pub const SUSPEND_ALL_TASKS: &str = "session/suspendAllTasks";
     /// Clear every explicit suspension.
     pub const RESUME_ALL_TASKS: &str = "session/resumeAllTasks";
+
+    // ── Plugin and marketplace management (engine host) ─────────────────
+    /// Every plugin installed and marketplace registered on the engine host,
+    /// with `loaded` / `requiresNewEngine` against this engine's startup set.
+    /// (`plugins/list` stays: it reports what this engine loaded.)
+    pub const PLUGINS_INVENTORY: &str = "plugins/inventory";
+    /// Install from a directory, a git URL or `name@marketplace`.
+    pub const PLUGINS_INSTALL: &str = "plugins/install";
+    pub const PLUGINS_ENABLE: &str = "plugins/enable";
+    pub const PLUGINS_DISABLE: &str = "plugins/disable";
+    /// Update git installs (one, or all when `name` is absent).
+    pub const PLUGINS_UPDATE: &str = "plugins/update";
+    pub const PLUGINS_REMOVE: &str = "plugins/remove";
+    /// Approve (by the exact keys shown), deny, or prompt for a plugin's
+    /// pending executable components.
+    pub const PLUGINS_APPROVE: &str = "plugins/approve";
+    pub const MARKETPLACES_LIST: &str = "marketplaces/list";
+    pub const MARKETPLACES_ADD: &str = "marketplaces/add";
+    /// Refresh git marketplaces (one, or all when `id` is absent).
+    pub const MARKETPLACES_UPDATE: &str = "marketplaces/update";
+    pub const MARKETPLACES_REMOVE: &str = "marketplaces/remove";
 }
 
 /// Method names the server may call on us. Each expects a reply.
