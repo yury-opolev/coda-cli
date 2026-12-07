@@ -376,6 +376,27 @@ pub fn canonical(path: &Path) -> PathBuf {
     c
 }
 
+/// A temp file next to `path`, unique per call so concurrent writers (other
+/// processes included) never share one.
+pub(crate) fn temp_path(path: &Path) -> PathBuf {
+    path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()))
+}
+
+/// Writes `value` as pretty JSON to a unique temp file, then renames it over
+/// `path`. The temp file is removed when the write or rename fails.
+pub(crate) fn write_json_atomic(path: &Path, value: &Value) -> std::io::Result<()> {
+    let tmp = temp_path(path);
+    let result = std::fs::write(
+        &tmp,
+        serde_json::to_string_pretty(value).unwrap_or_default(),
+    )
+    .and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Expands `${CLAUDE_PLUGIN_ROOT}` and `${CODA_PLUGIN_ROOT}`.
 pub fn expand_root(text: &str, root: &Path) -> String {
     let root = root.to_string_lossy();
@@ -440,6 +461,19 @@ mod tests {
 
     fn settings() -> PluginSettings {
         PluginSettings::default()
+    }
+
+    #[test]
+    fn json_files_are_written_through_a_unique_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        assert_ne!(temp_path(&path), temp_path(&path));
+        assert!(temp_path(&path).starts_with(dir.path()));
+        write_json_atomic(&path, &json!({"a": 1})).unwrap();
+        write_json_atomic(&path, &json!({"a": 2})).unwrap();
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["a"], 2);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

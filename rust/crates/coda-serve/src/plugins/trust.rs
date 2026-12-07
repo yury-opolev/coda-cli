@@ -208,9 +208,7 @@ impl PluginTrustStore {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(&doc).unwrap_or_default())?;
-        std::fs::rename(&tmp, &self.path)
+        super::write_json_atomic(&self.path, &doc)
     }
 }
 

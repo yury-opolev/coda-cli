@@ -7,6 +7,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -85,7 +86,7 @@ pub fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
     cmd.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never");
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+    if wants_batch_ssh(|k| std::env::var_os(k).is_some(), configured_ssh_command) {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
     }
     let timeout = git_timeout();
@@ -109,6 +110,27 @@ pub fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Batch-mode ssh is forced only when the user configured no ssh command of
+/// their own (`GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand`), which
+/// would otherwise be overridden.
+fn wants_batch_ssh(env_set: impl Fn(&str) -> bool, configured: impl FnOnce() -> bool) -> bool {
+    !env_set("GIT_SSH_COMMAND") && !env_set("GIT_SSH") && !configured()
+}
+
+/// Whether git's configuration sets `core.sshCommand`; asked once per
+/// process. A failing query counts as "not set".
+fn configured_ssh_command() -> bool {
+    static CONFIGURED: OnceLock<bool> = OnceLock::new();
+    *CONFIGURED.get_or_init(|| {
+        let mut cmd = Command::new("git");
+        cmd.args(["config", "--get", "core.sshCommand"])
+            .env("GIT_TERMINAL_PROMPT", "0");
+        run_with_deadline(&mut cmd, Duration::from_secs(10))
+            .map(|out| out.status.success() && !out.stdout.trim_ascii().is_empty())
+            .unwrap_or(false)
+    })
+}
+
 #[derive(Debug)]
 enum RunError {
     Spawn(std::io::Error),
@@ -126,13 +148,24 @@ fn run_with_deadline(cmd: &mut Command, timeout: Duration) -> Result<Output, Run
         .spawn()
         .map_err(RunError::Spawn)?;
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
+            let Some(mut p) = pipe else {
+                return;
+            };
+            let mut chunk = [0u8; 8192];
+            loop {
+                match p.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(chunk[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
             }
-            buf
-        })
+        });
+        rx
     };
     let stdout = drain(
         child
@@ -164,11 +197,31 @@ fn run_with_deadline(cmd: &mut Command, timeout: Duration) -> Result<Output, Run
             }
         }
     };
+    // A short grace so output written just before a late exit is not lost.
+    let deadline = deadline.max(Instant::now() + Duration::from_millis(250));
     Ok(Output {
         status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout: collect_until(&stdout, deadline),
+        stderr: collect_until(&stderr, deadline),
     })
+}
+
+/// Everything a reader sends until its pipe closes or `deadline` passes. A
+/// grandchild may keep the pipe open after the child exits; then only what
+/// arrived in time is returned, rather than waiting for the grandchild.
+fn collect_until(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Vec<u8> {
+    let mut buf = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(chunk) => buf.extend_from_slice(&chunk),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return buf,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                buf.extend(rx.try_iter().flatten());
+                return buf;
+            }
+        }
+    }
 }
 
 /// Refuses refs and URLs git would read as options (`--upload-pack=…`).
@@ -380,6 +433,41 @@ mod tests {
         };
         assert!(out.status.success());
         assert!(String::from_utf8_lossy(&out.stdout).contains("git version"));
+    }
+
+    /// A grandchild that inherits the pipes keeps them open after the child
+    /// exits; collecting the output must still end at the deadline.
+    #[test]
+    fn a_grandchild_holding_the_pipes_does_not_block_past_the_deadline() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/c", "echo hi & start /b ping -n 15 127.0.0.1"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo hi; sleep 15 &"]);
+            c
+        };
+        let started = std::time::Instant::now();
+        let result = run_with_deadline(&mut cmd, std::time::Duration::from_secs(2));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+        let out = result.unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("hi"));
+    }
+
+    #[test]
+    fn batch_mode_ssh_only_when_the_user_configured_no_ssh_command() {
+        assert!(wants_batch_ssh(|_| false, || false));
+        assert!(!wants_batch_ssh(|k| k == "GIT_SSH_COMMAND", || false));
+        assert!(!wants_batch_ssh(|k| k == "GIT_SSH", || false));
+        assert!(!wants_batch_ssh(|_| false, || true));
     }
 
     #[test]

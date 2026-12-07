@@ -311,7 +311,8 @@ reports it. `coda plugin marketplace remove` deletes only a clone Coda made
 files are left in place.
 
 Git always runs non-interactively: stdin is closed, terminal and credential-manager prompts are
-off, ssh runs with `BatchMode=yes` (unless you set `GIT_SSH_COMMAND` or `GIT_SSH`), the `ext::`
+off, ssh runs with `BatchMode=yes` (unless you set `GIT_SSH_COMMAND`, `GIT_SSH` or git's
+`core.sshCommand`), the `ext::`
 transport is refused, and a git command running longer than `CODA_GIT_TIMEOUT_SECS` seconds
 (default 300) is killed. Private repositories therefore need credentials that work without a
 prompt (a credential helper with stored credentials, or an ssh agent).

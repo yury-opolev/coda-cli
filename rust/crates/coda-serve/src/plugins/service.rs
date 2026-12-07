@@ -363,12 +363,13 @@ impl PluginService {
             .marketplace_statuses(&settings, &set)
             .into_iter()
             .find(|m| m.id == id);
+        let reload = self.marketplace_reload(true, &PluginSet::empty(), &BTreeSet::from([id]));
         Ok(PluginOpResult {
             operation: "marketplaceAdd".into(),
             status: "added".into(),
             marketplace,
             migrated,
-            reload: reload_advice(true),
+            reload,
             ..Default::default()
         })
     }
@@ -427,6 +428,7 @@ impl PluginService {
         let (_lock, migrated) = self.begin_change()?;
         let settings = self.read_settings()?;
         let (parsed, _) = PluginSettings::from_settings(&settings, &self.coda_dir);
+        let before = self.discover_with(&settings);
         let selected: Vec<&MarketplaceRef> = match id {
             Some(id) => vec![find_marketplace(&parsed, id)?],
             None => parsed.marketplaces.iter().collect(),
@@ -481,6 +483,7 @@ impl PluginService {
         } else {
             "approvalRequired"
         };
+        let reload = self.marketplace_reload(changed, &before, &ids);
         Ok(PluginOpResult {
             operation: "marketplaceUpdate".into(),
             status: status.into(),
@@ -489,7 +492,7 @@ impl PluginService {
             approval: Some(approval),
             warnings,
             migrated,
-            reload: reload_advice(changed),
+            reload,
             ..Default::default()
         })
     }
@@ -514,6 +517,7 @@ impl PluginService {
         }
         let (parsed, _) = PluginSettings::from_settings(&settings, &self.coda_dir);
         let entry = parsed.marketplaces.iter().find(|m| m.id == id).cloned();
+        let before = self.discover_with(&settings);
         self.edit_settings(|root| {
             if let Some(m) = root
                 .get_mut("plugins")
@@ -532,14 +536,19 @@ impl PluginService {
         })?;
         let mut warnings = Vec::new();
         let clone = git_marketplace_dir(&self.coda_dir, id);
-        let ours = manifest::is_valid_name(id)
+        let ours = manifest::is_safe_dir_name(id)
             && entry.as_ref().is_some_and(|e| {
                 matches!(e.kind, MarketplaceKind::Git { .. })
                     && canonical(&e.path) == canonical(&clone)
             });
         let status = if ours {
             if clone.is_dir() {
-                if let Err(e) = std::fs::remove_dir_all(&clone) {
+                if !self.is_exact_clone_dir(&clone, id) {
+                    warnings.push(format!(
+                        "{} is not exactly the clone of marketplace '{id}'; it was left in place",
+                        clone.display()
+                    ));
+                } else if let Err(e) = std::fs::remove_dir_all(&clone) {
                     warnings.push(format!("cannot delete {}: {e}", clone.display()));
                 }
             }
@@ -553,14 +562,24 @@ impl PluginService {
             }
             "unregistered"
         };
+        let reload = self.marketplace_reload(true, &before, &BTreeSet::from([id.to_owned()]));
         Ok(PluginOpResult {
             operation: "marketplaceRemove".into(),
             status: status.into(),
             warnings,
             migrated,
-            reload: reload_advice(true),
+            reload,
             ..Default::default()
         })
+    }
+
+    /// `true` when `clone`, resolved, is a directory named exactly `id`
+    /// directly inside `<coda_dir>/marketplaces`: nothing else may be deleted.
+    fn is_exact_clone_dir(&self, clone: &Path, id: &str) -> bool {
+        let resolved = canonical(clone);
+        let markets = canonical(&self.coda_dir.join("marketplaces"));
+        resolved.parent() == Some(markets.as_path())
+            && resolved.file_name() == Some(std::ffi::OsStr::new(id))
     }
 
     /// `true` when `m` is checked out under `<coda_dir>/marketplaces/`, where
@@ -602,7 +621,7 @@ impl PluginService {
         }
         let origin = install::git(Some(&m.path), &["remote", "get-url", "origin"])
             .map_err(PluginError::git)?;
-        if origin.trim() != url.trim() {
+        if !same_origin(&origin, url) {
             return Err(PluginError::new(
                 PluginErrorKind::Conflict,
                 format!(
@@ -797,7 +816,7 @@ impl PluginService {
             let paths = array(p, "paths");
             if !paths
                 .iter()
-                .any(|v| v.as_str().is_some_and(|s| canonical(Path::new(s)) == root))
+                .any(|v| v.as_str().is_some_and(|s| is_path_entry(s, &root)))
             {
                 paths.push(Value::String(entry));
             }
@@ -935,7 +954,7 @@ impl PluginService {
                 self.edit_plugins(|p| {
                     let paths = array(p, "paths");
                     let count = paths.len();
-                    paths.retain(|v| !v.as_str().is_some_and(|s| canonical(Path::new(s)) == root));
+                    paths.retain(|v| !v.as_str().is_some_and(|s| is_path_entry(s, &root)));
                     dropped = paths.len() != count;
                     if !dropped {
                         // Referenced through a containing directory: disable instead.
@@ -1077,11 +1096,45 @@ impl PluginService {
     }
 
     /// The reload advice for a change affecting `plugins`. With a snapshot
-    /// of the running engine, a new engine is needed only when an affected
-    /// plugin differs from what it loaded; without one, every change asks.
+    /// of the running engine, a new engine is needed exactly when an
+    /// affected plugin differs from what it loaded (even if this call
+    /// changed nothing on disk); without one, every change asks.
     fn reload_for(&self, changed: bool, plugins: &[&PluginStatus]) -> ReloadAdvice {
-        let required =
-            changed && (self.loaded.is_none() || plugins.iter().any(|p| p.requires_new_engine));
+        reload_advice(match &self.loaded {
+            Some(_) => plugins.iter().any(|p| p.requires_new_engine),
+            None => changed,
+        })
+    }
+
+    /// The reload advice for a change to the marketplaces `ids`, given the
+    /// plugins discovered `before` it. With a snapshot, a new engine is
+    /// needed when an enabled plugin they offer now differs from what was
+    /// loaded, or when one the engine had active is gone.
+    fn marketplace_reload(
+        &self,
+        changed: bool,
+        before: &PluginSet,
+        ids: &BTreeSet<String>,
+    ) -> ReloadAdvice {
+        let Some(snapshot) = &self.loaded else {
+            return reload_advice(changed);
+        };
+        let Ok(after) = self.discover() else {
+            return reload_advice(changed);
+        };
+        let trust = PluginTrustStore::load(&self.coda_dir);
+        let offered = |set: &PluginSet| -> Vec<String> {
+            set.plugins
+                .iter()
+                .filter(|p| matches!(&p.source, PluginSource::Marketplace(m) if ids.contains(m)))
+                .map(|p| p.name.clone())
+                .collect()
+        };
+        let names: BTreeSet<String> = offered(before).into_iter().chain(offered(&after)).collect();
+        let required = names.iter().any(|name| match after.find(name) {
+            Some(p) => p.enabled && snapshot.compare(p, trust.state(p).as_str()).2,
+            None => snapshot.was_active(name),
+        });
         reload_advice(required)
     }
 
@@ -1114,13 +1167,8 @@ impl PluginService {
         }
         if let Some(state) = &migration.plugin_state {
             let path = self.plugin_state_path();
-            let tmp = path.with_extension("json.tmp");
-            std::fs::write(
-                &tmp,
-                serde_json::to_string_pretty(state).unwrap_or_default(),
-            )
-            .and_then(|_| std::fs::rename(&tmp, &path))
-            .map_err(|e| PluginError::io(format!("cannot write {}: {e}", path.display())))?;
+            super::write_json_atomic(&path, state)
+                .map_err(|e| PluginError::io(format!("cannot write {}: {e}", path.display())))?;
         }
         Ok((lock, migration.notes))
     }
@@ -1498,6 +1546,47 @@ fn resolve_marketplace_source(
             }
         }
     }
+}
+
+/// Whether the `plugins.paths` entry `entry` names `root` (canonical).
+fn is_path_entry(entry: &str, root: &Path) -> bool {
+    canonical(&expand_home(entry)) == root
+}
+
+/// Whether two git remote URLs name the same repository: equal strings, or
+/// two spellings of one local path (`file://`, either slash, and on Windows
+/// any case).
+fn same_origin(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if a == b {
+        return true;
+    }
+    match (local_repo_path(a), local_repo_path(b)) {
+        (Some(x), Some(y)) if cfg!(windows) => {
+            x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase()
+        }
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// The canonical directory a local remote URL names; `None` for remote URLs
+/// and paths that do not exist.
+fn local_repo_path(url: &str) -> Option<PathBuf> {
+    let s = url
+        .strip_prefix("file://")
+        .unwrap_or(url)
+        .replace('\\', "/");
+    if s.contains("://") {
+        return None;
+    }
+    // `file:///C:/repo` leaves `/C:/repo`.
+    let s = match s.strip_prefix('/') {
+        Some(rest) if cfg!(windows) && rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
+        _ => s,
+    };
+    let path = Path::new(&s);
+    path.exists().then(|| canonical(path))
 }
 
 /// The `plugins` object of the settings root, created when missing.
@@ -2437,6 +2526,121 @@ mod tests {
         assert_eq!(r.status, "unregistered");
         assert!(elsewhere.path().join(".claude-plugin").is_dir());
         assert!(default_dir.join(".claude-plugin").is_dir());
+    }
+
+    #[test]
+    fn removing_a_marketplace_never_deletes_an_aliased_directory() {
+        let env = Env::new();
+        let team = env.coda.join("marketplaces").join("team");
+        market(&team, "team", "alpha");
+        for id in ["team.", "..."] {
+            let mut markets = Map::new();
+            markets.insert(
+                id.to_owned(),
+                json!({"source": "git", "url": "https://example.com/x.git"}),
+            );
+            env.write_settings(&json!({"plugins": {"marketplaces": markets}}));
+            let r = env.service().marketplace_remove(id).unwrap();
+            assert_eq!(r.status, "unregistered", "{id}");
+            assert!(
+                team.join(".claude-plugin/marketplace.json").is_file(),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn reload_advice_follows_the_snapshot_for_every_change() {
+        let env = Env::new();
+        let src = tempfile::tempdir().unwrap();
+        plugin(&src.path().join("p"), "p");
+        let svc = env.service();
+        svc.install(&src.path().join("p").to_string_lossy())
+            .unwrap();
+        let loaded = env.service().with_loaded(snapshot(&env));
+        svc.set_enabled("p", false).unwrap();
+        let r = loaded.set_enabled("p", false).unwrap();
+        assert!(
+            r.reload.required,
+            "unchanged on disk, but not what is loaded"
+        );
+        let r = loaded.set_enabled("p", true).unwrap();
+        assert!(!r.reload.required, "back to what is loaded");
+
+        let m = tempfile::tempdir().unwrap();
+        market(m.path(), "cat", "alpha");
+        let r = add(&loaded, &m.path().to_string_lossy(), Some("m"), None).unwrap();
+        assert!(
+            !r.reload.required,
+            "nothing the marketplace offers is enabled"
+        );
+        let r = loaded.marketplace_remove("m").unwrap();
+        assert!(!r.reload.required);
+
+        add(&svc, &m.path().to_string_lossy(), Some("m"), None).unwrap();
+        svc.install("alpha@m").unwrap();
+        let loaded = env.service().with_loaded(snapshot(&env));
+        let r = loaded.marketplace_remove("m").unwrap();
+        assert!(r.reload.required, "a loaded plugin went away");
+        let r = add(&loaded, &m.path().to_string_lossy(), Some("m"), None).unwrap();
+        assert!(!r.reload.required, "alpha is back as it was loaded");
+
+        // Without a snapshot every marketplace change asks.
+        assert!(svc.marketplace_remove("m").unwrap().reload.required);
+    }
+
+    #[test]
+    fn path_entries_are_compared_after_expanding_home() {
+        let root = crate::plugins::canonical(&coda_auth::coda_home().join("no-such-plugin-dir"));
+        assert!(is_path_entry("~/no-such-plugin-dir", &root));
+        assert!(!is_path_entry("~/other-dir", &root));
+        let dir = tempfile::tempdir().unwrap();
+        let canon = crate::plugins::canonical(dir.path());
+        assert!(is_path_entry(&dir.path().to_string_lossy(), &canon));
+    }
+
+    #[test]
+    fn local_origins_match_in_any_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().to_string_lossy().into_owned();
+        assert!(same_origin(&plain, &file_url(dir.path())));
+        assert!(same_origin(&plain.replace('\\', "/"), &plain));
+        #[cfg(windows)]
+        assert!(same_origin(&plain.to_uppercase(), &plain));
+        let other = tempfile::tempdir().unwrap();
+        assert!(!same_origin(&plain, &other.path().to_string_lossy()));
+        assert!(same_origin("https://x/r.git", " https://x/r.git "));
+        assert!(!same_origin("https://x/r.git", "https://x/s.git"));
+    }
+
+    #[test]
+    fn a_local_repository_added_as_git_can_be_updated() {
+        if !has_git() {
+            return;
+        }
+        let env = Env::new();
+        let repo = tempfile::tempdir().unwrap();
+        market(repo.path(), "cat", "alpha");
+        commit_all(repo.path(), "one");
+        let svc = env.service();
+        add(
+            &svc,
+            &repo.path().to_string_lossy(),
+            Some("local"),
+            Some(MarketplaceSourceKind::Git),
+        )
+        .unwrap();
+        plugin(&repo.path().join("plugins/beta"), "beta");
+        write(
+            &repo.path().join(".claude-plugin/marketplace.json"),
+            r#"{"name":"cat","plugins":[
+                {"name":"alpha","source":"./plugins/alpha"},
+                {"name":"beta","source":"./plugins/beta"}]}"#,
+        );
+        commit_all(repo.path(), "two");
+        let r = svc.marketplace_update(Some("local")).unwrap();
+        assert_eq!(r.status, "updated");
+        assert_eq!(r.marketplace.unwrap().plugins.len(), 2);
     }
 
     #[test]

@@ -136,6 +136,9 @@ impl PluginSettings {
                 continue;
             }
             match classify_legacy_source(src) {
+                Some(LegacySource::Git { .. }) if !super::manifest::is_safe_dir_name(id) => {
+                    errors.push(unsafe_git_id(id))
+                }
                 Some(LegacySource::Directory(path)) => self.marketplaces.push(MarketplaceRef {
                     id: id.clone(),
                     kind: MarketplaceKind::Directory,
@@ -289,6 +292,9 @@ fn parse_marketplace(id: &str, def: &Value, coda_dir: &Path) -> Result<Marketpla
             })
         }
         "git" => {
+            if !super::manifest::is_safe_dir_name(id) {
+                return Err(unsafe_git_id(id));
+            }
             let url = obj
                 .get("url")
                 .and_then(Value::as_str)
@@ -308,6 +314,15 @@ fn parse_marketplace(id: &str, def: &Value, coda_dir: &Path) -> Result<Marketpla
             "marketplace '{id}' has an unsupported source '{other}'"
         )),
     }
+}
+
+/// A git marketplace id is also its clone directory, so it must not be one
+/// Windows would alias (`team.` is `team`, `...` is the parent).
+fn unsafe_git_id(id: &str) -> String {
+    format!(
+        "git marketplace id '{id}' cannot be used as a directory name; \
+         remove it and add the marketplace again under another id"
+    )
 }
 
 /// Where a git marketplace is cloned.
@@ -411,6 +426,29 @@ mod tests {
             "{errors:?}"
         );
         assert!(errors[0].contains("unsupported source"), "{errors:?}");
+    }
+
+    /// `...` and `team.` are valid names, but as clone directories Windows
+    /// would alias them (trailing dots are stripped), so git entries with
+    /// such ids are reported, never registered.
+    #[test]
+    fn git_marketplace_ids_must_be_safe_directory_names() {
+        let (s, errors) = PluginSettings::from_settings(
+            &json!({
+                "marketplaces": {"...": "https://x/a.git", "nul": "o/r"},
+                "plugins": {"marketplaces": {
+                    "team.": {"source": "git", "url": "https://x/y.git"},
+                    "dir.": {"source": "directory", "path": "D:/m"}
+                }}
+            }),
+            Path::new("."),
+        );
+        let ids: Vec<&str> = s.marketplaces.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["dir."], "{errors:?}");
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("'...'")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("'team.'")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("'nul'")), "{errors:?}");
     }
 
     #[test]
