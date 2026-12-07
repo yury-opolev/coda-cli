@@ -46,8 +46,9 @@ pub fn migrate(settings: &Value, plugin_state: Option<&Value>) -> Migration {
         return out;
     };
     if root.get("plugins").is_some_and(|p| !p.is_object()) {
-        out.unmigrated
-            .push("settings `plugins` is not an object; legacy plugin settings were left in place".into());
+        out.unmigrated.push(
+            "settings `plugins` is not an object; legacy plugin settings were left in place".into(),
+        );
         return out;
     }
     migrate_marketplaces(root, &mut out.notes, &mut out.unmigrated);
@@ -142,7 +143,12 @@ fn migrate_plugin_state(
     let names = |key: &str| -> Vec<String> {
         doc.get(key)
             .and_then(Value::as_array)
-            .map(|l| l.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .map(|l| {
+                l.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
             .unwrap_or_default()
     };
     for (key, value) in [("disabledPlugins", false), ("explicitlyEnabled", true)] {
@@ -166,9 +172,7 @@ fn migrate_plugin_state(
     let mut rest = doc.clone();
     rest.remove("disabledPlugins");
     rest.remove("explicitlyEnabled");
-    notes.push(
-        "removed the disabledPlugins/explicitlyEnabled lists from plugin-state.json".into(),
-    );
+    notes.push("removed the disabledPlugins/explicitlyEnabled lists from plugin-state.json".into());
     Some(Value::Object(rest))
 }
 
@@ -195,7 +199,10 @@ mod tests {
         assert_eq!(m.settings["theme"], "dark");
         assert!(m.settings.get("marketplaces").is_none(), "{}", m.settings);
         let markets = &m.settings["plugins"]["marketplaces"];
-        assert_eq!(markets["local"], json!({"source": "directory", "path": local_s}));
+        assert_eq!(
+            markets["local"],
+            json!({"source": "directory", "path": local_s})
+        );
         assert_eq!(
             markets["team"],
             json!({"source": "git", "url": "https://example.com/t.git", "ref": "v2"})

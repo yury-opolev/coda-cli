@@ -24,6 +24,7 @@ pub mod components;
 pub mod install;
 pub mod manifest;
 pub mod migrate;
+pub mod service;
 pub mod settings;
 pub mod trust;
 pub mod wiring;
@@ -208,7 +209,7 @@ pub fn discover_plugins(workspace: &Path, coda_dir: &Path, settings: &PluginSett
 
 /// Immediate subdirectories of `dir` that are plugin directories. Hidden
 /// directories (staging areas, `.git`) are skipped.
-fn plugin_children(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn plugin_children(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };

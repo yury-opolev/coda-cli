@@ -60,7 +60,10 @@ pub struct MarketplaceRef {
 pub enum LegacySource {
     /// An existing local directory (the string as written).
     Directory(String),
-    Git { url: String, git_ref: Option<String> },
+    Git {
+        url: String,
+        git_ref: Option<String>,
+    },
 }
 
 /// Classifies a legacy marketplace source string; `None` when Coda cannot
@@ -138,13 +141,15 @@ impl PluginSettings {
                     git_ref: None,
                     legacy: true,
                 }),
-                Some(LegacySource::Git { url, git_ref }) => self.marketplaces.push(MarketplaceRef {
-                    id: id.clone(),
-                    kind: MarketplaceKind::Git { url },
-                    path: git_marketplace_dir(coda_dir, id),
-                    git_ref,
-                    legacy: true,
-                }),
+                Some(LegacySource::Git { url, git_ref }) => {
+                    self.marketplaces.push(MarketplaceRef {
+                        id: id.clone(),
+                        kind: MarketplaceKind::Git { url },
+                        path: git_marketplace_dir(coda_dir, id),
+                        git_ref,
+                        legacy: true,
+                    })
+                }
                 None => errors.push(format!(
                     "legacy marketplace '{id}' ({src}) uses an unsupported source; \
                      register a directory, a git URL or a GitHub owner/repo with \
@@ -399,7 +404,10 @@ mod tests {
         assert!(!taken.legacy, "the structured entry wins");
         assert_eq!(s.marketplaces.len(), 4);
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("legacy marketplace 'catalog'"), "{errors:?}");
+        assert!(
+            errors[0].contains("legacy marketplace 'catalog'"),
+            "{errors:?}"
+        );
         assert!(errors[0].contains("unsupported source"), "{errors:?}");
     }
 

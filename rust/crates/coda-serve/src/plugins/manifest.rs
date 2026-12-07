@@ -118,6 +118,42 @@ pub fn parse(value: &Value) -> Result<PluginManifest, String> {
     })
 }
 
+/// Metadata keys that carry no feature, plus the component keys Coda maps.
+const SUPPORTED_KEYS: &[&str] = &[
+    "name",
+    "version",
+    "description",
+    "author",
+    "homepage",
+    "repository",
+    "license",
+    "keywords",
+    "$schema",
+    "skills",
+    "agents",
+    "commands",
+    "mcpServers",
+    "hooks",
+    "lspServers",
+];
+
+/// Manifest keys that name components or features Coda does not support
+/// (e.g. `outputStyles`, `dependencies`, `userConfig`), sorted. Reported to
+/// users so nothing is dropped silently; parsing still ignores them.
+pub fn unsupported_keys(value: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = value
+        .as_object()
+        .map(|o| {
+            o.keys()
+                .filter(|k| !SUPPORTED_KEYS.contains(&k.as_str()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    keys.sort();
+    keys
+}
+
 /// A plugin name becomes part of skill, agent and MCP tool names, and a
 /// directory name for git installs, so it is restricted to a safe alphabet.
 pub fn is_valid_name(name: &str) -> bool {
@@ -257,6 +293,19 @@ mod tests {
                 .as_deref(),
             Some("me")
         );
+    }
+
+    #[test]
+    fn unsupported_keys_name_features_coda_does_not_map() {
+        let keys = unsupported_keys(&json!({
+            "name": "p", "version": "1", "description": "d", "author": "a",
+            "homepage": "h", "repository": "r", "license": "MIT", "keywords": [],
+            "$schema": "s", "skills": [], "agents": [], "commands": [],
+            "mcpServers": {}, "hooks": {}, "lspServers": {},
+            "outputStyles": "./styles", "dependencies": [], "userConfig": {}
+        }));
+        assert_eq!(keys, vec!["dependencies", "outputStyles", "userConfig"]);
+        assert!(unsupported_keys(&json!("not an object")).is_empty());
     }
 
     #[test]

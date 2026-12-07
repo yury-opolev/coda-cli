@@ -327,7 +327,10 @@ mod tests {
             serde_json::to_value(PluginErrorKind::ApprovalChanged).unwrap(),
             json!("approvalChanged")
         );
-        assert_eq!(serde_json::to_value(ApprovalMode::default()).unwrap(), json!("none"));
+        assert_eq!(
+            serde_json::to_value(ApprovalMode::default()).unwrap(),
+            json!("none")
+        );
         let p: PluginInstallParams =
             serde_json::from_value(json!({"source": "a@m", "approval": "prompt"})).unwrap();
         assert_eq!(p.approval, ApprovalMode::Prompt);
