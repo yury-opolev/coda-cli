@@ -10,8 +10,6 @@ use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 use crate::input::{PasteAbort, PasteSource};
 
-use coda_boot::browser::LinkOpenMode;
-
 use super::{App, PointerAction, WHEEL_ROWS};
 use crate::transcript::NoticeLevel;
 
@@ -48,11 +46,13 @@ impl App {
     pub(super) fn decide_pointer_action(&mut self, mouse: MouseEvent) -> Option<PointerAction> {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
+                self.cancel_link_press();
                 self.viewport.scroll_up(WHEEL_ROWS);
                 self.remember_position();
                 self.dirty = true;
             }
             MouseEventKind::ScrollDown => {
+                self.cancel_link_press();
                 self.viewport.scroll_down(WHEEL_ROWS);
                 self.remember_position();
                 self.dirty = true;
@@ -61,6 +61,9 @@ impl App {
             // so without this there is no way to select anything at all — the
             // capture takes the native behaviour away and gives nothing back.
             MouseEventKind::Down(MouseButton::Left) => {
+                // Every press starts a fresh gesture; only a press on a link
+                // in the transcript, below, arms a link click.
+                self.cancel_link_press();
                 // The scrollbar is tested first and claims the gesture outright.
                 // It overlaps the transcript's row range, so anything checked
                 // ahead of it — a fold header, a selection anchor — would be
@@ -94,9 +97,19 @@ impl App {
                     self.header_id_selected = false;
                     self.dragging = true;
                     self.dirty = true;
+                    // Remember the link this press landed on, so the release
+                    // can tell a whole click from a release on its own. A
+                    // press never reaches through an open surface.
+                    self.link_press = if self.surfaces.is_empty() {
+                        self.link_target_at(mouse.column, mouse.row)
+                    } else {
+                        None
+                    };
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                // A drag is a selection, never a click.
+                self.cancel_link_press();
                 // A thumb drag owns the pointer until it is released, wherever
                 // it wanders: the column is one cell wide, so insisting the
                 // pointer stay inside it would abandon the gesture constantly.
@@ -123,6 +136,7 @@ impl App {
                 // selected nothing, so falling through would let the release
                 // open a link sitting under the scrollbar column.
                 if self.scrollbar.grab.take().is_some() {
+                    self.cancel_link_press();
                     self.dirty = true;
                     return None;
                 }
@@ -136,15 +150,14 @@ impl App {
                 // one-cell selection that Ctrl+Y would then copy.
                 if !self.selection.has_selection() {
                     self.selection.clear();
-                    // A click that selected nothing is a click, not a drag: if
-                    // it landed on a link, activate it. Guarded on no surface
-                    // being open, so a click never reaches through a modal to
-                    // the transcript beneath it.
-                    if self.surfaces.is_empty() {
-                        if let Some(url) = self.link_at_pointer(mouse.column, mouse.row) {
-                            self.open_link(&url, LinkOpenMode::Default);
-                        }
-                    }
+                    // A release that selected nothing completes a click — but
+                    // only if its press reached Coda on the same link. A
+                    // release alone is not a click: Windows Terminal can own a
+                    // Ctrl+click on a URL, launch it itself and forward only
+                    // the release, which must not launch it a second time.
+                    self.release_link_press(mouse.column, mouse.row);
+                } else {
+                    self.cancel_link_press();
                 }
                 self.dirty = true;
             }
@@ -154,6 +167,7 @@ impl App {
             // always the composer regardless of where the pointer was, so the
             // gesture does not depend on aim.
             MouseEventKind::Down(MouseButton::Right) => {
+                self.cancel_link_press();
                 self.dirty = true;
                 // A right-click on a link opens its context menu instead. Taken
                 // before the copy/paste gesture so a link never falls through to
@@ -169,7 +183,15 @@ impl App {
             // A bare pointer move — motion with no button held — refreshes the
             // link-hover underline. Redrawing is gated inside the helper so a
             // move that stays on the same link (or on no link) costs nothing.
-            MouseEventKind::Moved => self.update_hovered_link(mouse.column, mouse.row),
+            //
+            // A button-less move also means the left button is already up — a
+            // release the host swallowed — so any link click in progress is
+            // over.
+            MouseEventKind::Moved => {
+                self.cancel_link_press();
+                self.update_hovered_link(mouse.column, mouse.row);
+            }
+            MouseEventKind::Down(_) => self.cancel_link_press(),
             _ => {}
         }
         None
@@ -189,10 +211,12 @@ impl App {
             use crate::surface::stack::StackOutcome;
             match self.surfaces.handle_mouse(mouse, self.surface_content) {
                 StackOutcome::Handled => {
+                    self.cancel_link_press();
                     self.dirty = true;
                     return;
                 }
                 StackOutcome::Action(action) => {
+                    self.cancel_link_press();
                     self.dirty = true;
                     self.surface_action(action).await;
                     return;

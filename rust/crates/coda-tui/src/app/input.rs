@@ -34,6 +34,12 @@ impl App {
     /// bindings: nothing here can turn pasted text into a submission, a
     /// command, an accepted completion or an approval.
     pub(super) async fn apply_input(&mut self, action: InputAction) {
+        // A modal owns input while it is up — including one a key opened
+        // between a link's press and its release — so no link click survives
+        // it.
+        if !self.surfaces.is_empty() {
+            self.cancel_link_press();
+        }
         match action {
             // Windows reports key *release* (and repeat) events as well as
             // presses. Acting on a release is wrong for every binding, but it
@@ -47,7 +53,10 @@ impl App {
                 self.on_key(key).await
             }
             InputAction::Key(_) => {}
-            InputAction::PasteStarted { txn } => self.begin_paste(txn),
+            InputAction::PasteStarted { txn } => {
+                self.cancel_link_press();
+                self.begin_paste(txn)
+            }
             InputAction::PasteText { text, source, txn } => {
                 self.apply_paste_text(text, source, txn)
             }
@@ -55,11 +64,16 @@ impl App {
                 self.abort_paste(txn, reason, bytes)
             }
             InputAction::Resize(..) => {
+                // The transcript reflows, so the pressed run may no longer be
+                // where the pointer is.
+                self.cancel_link_press();
                 self.laid_out_width = 0;
                 self.dirty = true;
             }
             InputAction::Mouse(mouse) => self.on_mouse(mouse).await,
-            InputAction::FocusGained | InputAction::FocusLost => {}
+            // A release that arrives after focus moved away belongs to
+            // whatever the user did elsewhere, not to the press here.
+            InputAction::FocusGained | InputAction::FocusLost => self.cancel_link_press(),
         }
     }
 
