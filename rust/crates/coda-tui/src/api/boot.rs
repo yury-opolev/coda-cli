@@ -383,7 +383,7 @@ fn newest(sessions: &[SessionSummaryDto]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn summary(id: &str, created: &str) -> SessionSummaryDto {
@@ -503,14 +503,14 @@ mod tests {
     }
 
     #[cfg(windows)]
-    mod hanging {
+    pub(crate) mod hanging {
         use super::*;
         use std::path::{Path, PathBuf};
         use std::time::Instant;
 
         /// A child that never answers the handshake and holds `path` open
         /// exclusively, so the file becoming openable proves it is gone.
-        fn hanging_engine(path: &Path) -> EngineCommand {
+        pub(crate) fn hanging_engine(path: &Path) -> EngineCommand {
             std::fs::write(path, b"held").expect("seed the held file");
             let script = format!(
                 "$f=[System.IO.File]::Open('{}','Open','Read','None'); Start-Sleep -Seconds 120",
@@ -523,13 +523,13 @@ mod tests {
                 .arg(script)
         }
 
-        fn openable(path: &Path) -> bool {
+        pub(crate) fn openable(path: &Path) -> bool {
             std::fs::OpenOptions::new().read(true).open(path).is_ok()
         }
 
         /// Generous: starting a shell on a loaded machine is slow, and a slow
         /// start is not the property under test.
-        async fn until_held(path: &Path) {
+        pub(crate) async fn until_held(path: &Path) {
             for _ in 0..1200 {
                 if !openable(path) {
                     return;
@@ -539,7 +539,7 @@ mod tests {
             panic!("the child never took the handle, so the test would prove nothing");
         }
 
-        async fn released(path: &Path) -> bool {
+        pub(crate) async fn released(path: &Path) -> bool {
             for _ in 0..120 {
                 if openable(path) {
                     return true;

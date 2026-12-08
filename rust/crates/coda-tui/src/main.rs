@@ -5,7 +5,7 @@ use clap::Parser;
 use coda_diagnostics::ProcessRole;
 use coda_render::theme::ColorDepth;
 use coda_tui::cli::Cli;
-use coda_tui::terminal::{install_panic_hook, TerminalGuard};
+use coda_tui::terminal::install_panic_hook;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -75,17 +75,26 @@ async fn run(cli: Cli, diagnostics: coda_diagnostics::DiagnosticContext, engine_
         }
     };
 
-    // Connect before touching the terminal, so a failure prints a normal error
-    // instead of a blank alternate screen. The launch — including the
+    // The terminal is entered now, before the engine starts, so a slow start
+    // (an MCP server taking its time) shows an animated progress screen
+    // instead of a silent console. A failure — or a Ctrl+C, which stops the
+    // engine — restores the terminal first, so the error still prints as a
+    // normal error rather than vanishing with a blank alternate screen; a run
+    // without a terminal draws no screen at all. The launch — including the
     // local-maintenance contract it implies — is assembled by the library, so
     // this binary cannot disagree with the one `coda` runs.
-    let (app, engine, inbound) =
-        coda_tui::startup::connect(command, theme, cli.access_mode()).await?;
-
     install_panic_hook();
-    let started_at = std::time::Instant::now();
-    let mut guard = TerminalGuard::enter(!cli.no_mouse).context("failed to set up the terminal")?;
+    let access_mode = cli.access_mode();
+    let app_theme = theme.clone();
+    let started = coda_tui::startup::with_progress(!cli.no_mouse, &theme, |reporter| async move {
+        coda_tui::startup::connect_reporting(command, app_theme, access_mode, &reporter).await
+    })
+    .await?;
+    let coda_tui::startup::Started { value: (mut app, engine, inbound), mut guard, typed_ahead } =
+        started;
+    app.queue_input(typed_ahead);
 
+    let started_at = std::time::Instant::now();
     let exit = app.run(&mut guard, inbound, engine, started_at).await;
 
     coda_tui::exit::finish_interactive(guard, exit)

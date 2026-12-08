@@ -247,6 +247,16 @@ fields are shed from the right as the terminal narrows. **Focus** stays on the c
 type — keyboard shortcuts drive the transcript, overlays, and completion menu without pulling focus away
 from your prompt. A **plain** renderer is always available.
 
+**Startup progress.** From launch until the TUI is interactive, a centred progress box shows the
+current phase — *Starting engine…*, *Loading plugins and MCP servers…*, *Opening session…*,
+*Applying startup options…* — with a spinner and the elapsed time; while MCP servers connect it
+names the ones still starting (e.g. `waiting for MCP server: slow-fixture (0 of 1 ready)`). Keys
+typed meanwhile are kept and applied once the UI opens. **Ctrl+C** cancels the launch: the engine
+(and the MCP servers it started) is stopped, the terminal is restored and `Startup cancelled; no
+session was started.` is printed. A startup failure likewise restores the terminal first and prints
+a readable error on the normal screen. When stdin or stdout is not a terminal (redirected), no
+progress screen is drawn and errors print as plain text.
+
 ```powershell
 # Start in a permission mode, the same modes /permissions offers. These compose with
 # --continue / --resume <id> / --fork [id] in any order.

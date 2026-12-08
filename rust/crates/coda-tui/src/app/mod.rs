@@ -388,10 +388,20 @@ pub struct App {
     mcp_auth: mcp_auth::McpAuthRequests,
     /// Where opening and copying a link actually happen; replaced in tests.
     link_effects: Box<dyn link::LinkEffects>,
+    /// Input typed while the startup screen was up, replayed after the first
+    /// frame (see [`Self::queue_input`]).
+    typed_ahead: Vec<crate::input::InputAction>,
 }
 
 
 impl App {
+    /// Queues input the user typed before the UI was running — behind the
+    /// startup progress screen — to be applied, in order, right after the
+    /// first frame is drawn.
+    pub fn queue_input(&mut self, actions: Vec<crate::input::InputAction>) {
+        self.typed_ahead.extend(actions);
+    }
+
     /// Runs the UI loop until the user quits or the engine disconnects,
     /// returning the summary the caller prints on exit alongside the run's
     /// outcome — the summary survives a failed cleanup.
@@ -477,6 +487,9 @@ impl App {
         // first draw left the terminal blank for as long as they took, with
         // no banner, no composer and nothing to say why.
         self.redraw(guard)?;
+        for action in std::mem::take(&mut self.typed_ahead) {
+            self.on_input(action, guard).await?;
+        }
         self.load_models().await;
         // Says nothing at all when this profile already has a credential, and
         // nothing ever for an engine this client did not start.
