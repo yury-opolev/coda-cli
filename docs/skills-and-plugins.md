@@ -483,7 +483,10 @@ supported (✔), what is reported but not run (✘ reported), and what is not su
 - **No dependency resolution or engine checks.** `dependencies` and `engines` are reported, not
   acted on.
 - **No hot reload** (`/reload-plugins`). Plugins load when an engine starts; use `/plugin reload`
-  (TUI) or a new session.
+  (TUI) or a new session. `/plugin reload` starts the new engine in the background behind a
+  progress box (phase and elapsed time); Esc or Ctrl+C cancels it, stopping the new engine and
+  keeping the current one. A timeout (two minutes) or a failed start is reported the same way:
+  nothing changes.
 - **Settings key.** Enablement lives in `plugins.enabled` in `~/.coda/settings.json`, not
   `enabledPlugins`.
 - **No reserved-name enforcement** for marketplace or plugin names.
