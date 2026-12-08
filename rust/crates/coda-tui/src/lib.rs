@@ -16,6 +16,7 @@ pub mod exit;
 pub mod hint;
 pub mod input;
 pub mod keymap;
+pub mod lifecycle;
 pub mod local;
 pub mod render;
 pub use render::draw;
