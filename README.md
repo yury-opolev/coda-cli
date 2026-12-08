@@ -247,6 +247,19 @@ fields are shed from the right as the terminal narrows. **Focus** stays on the c
 type — keyboard shortcuts drive the transcript, overlays, and completion menu without pulling focus away
 from your prompt. A **plain** renderer is always available.
 
+**Startup progress.** From launch until the TUI is interactive, a centred progress box shows the
+current phase — *Starting engine…*, *Loading plugins and MCP servers…*, *Opening session…*,
+*Applying startup options…* — with a spinner and the elapsed time; while MCP servers connect it
+names the ones still starting (e.g. `waiting for MCP server: slow-fixture (0 of 1 ready)`). Keys
+typed meanwhile are kept and applied once the UI opens. **Ctrl+C** cancels the launch: the engine
+is stopped, the terminal is restored, `Startup cancelled; no session was started.` is printed and
+coda exits with code 130. MCP servers the engine started stop with it — on Windows they share its
+job object; on Unix, servers that exit when their stdin closes (normal MCP behaviour) stop, while
+one that ignores that may outlive it. A startup failure likewise restores the terminal first and
+prints a readable error on the normal screen; startup warnings (an unreadable theme, sign-in notes)
+appear in the transcript. When stdin is not a terminal no progress screen is drawn; when stdout is
+redirected the interactive UI cannot run, so nothing is started and coda says so (use `coda run`).
+
 ```powershell
 # Start in a permission mode, the same modes /permissions offers. These compose with
 # --continue / --resume <id> / --fork [id] in any order.

@@ -77,9 +77,17 @@ impl Progress {
         SPINNER[self.frame % SPINNER.len()]
     }
 
-    /// "<title>: <phase>…", or "<title>…" when the phase is empty.
+    /// "<title>: <phase>…", "<title>…" when the phase is empty, or the phase
+    /// alone ("Starting engine…") when there is no title.
     pub fn headline(&self) -> String {
-        if self.status.phase.is_empty() {
+        if self.title.is_empty() {
+            let mut chars = self.status.phase.chars();
+            let phase: String = match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            };
+            format!("{phase}…")
+        } else if self.status.phase.is_empty() {
             format!("{}…", self.title)
         } else {
             format!("{}: {}…", self.title, self.status.phase)
@@ -489,6 +497,16 @@ mod tests {
             progress.headline(),
             "Shutting down: Restarting engine\u{2026}"
         );
+    }
+
+    #[test]
+    fn headline_without_a_title_is_the_capitalised_phase() {
+        let mut progress = Progress::new("", "starting engine");
+        assert_eq!(progress.headline(), "Starting engine\u{2026}");
+        progress.set(Status::new("\u{e9}tat"));
+        assert_eq!(progress.headline(), "\u{c9}tat\u{2026}");
+        progress.set(Status::new(""));
+        assert_eq!(progress.headline(), "\u{2026}");
     }
 
     #[test]

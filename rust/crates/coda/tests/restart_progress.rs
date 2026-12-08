@@ -65,15 +65,16 @@ async fn counting_provider() -> (String, Arc<AtomicUsize>) {
     (format!("http://127.0.0.1:{port}"), served)
 }
 
-/// A project `.mcp.json` with one stdio server that records its parent (the
-/// engine) and its own pid, then reads (and ignores) stdin until it closes —
-/// never answering `initialize`.
+/// A project `.mcp.json` with one stdio server that records its own pid (the
+/// test looks its parent, the engine, up while it runs), then reads (and
+/// ignores) stdin until it closes — never answering `initialize`. No WMI
+/// query: a cold `Get-CimInstance` can take seconds of the engine's 30 s MCP
+/// connect timeout.
 fn write_hanging_mcp_config(project: &Path, pid_file: &Path) {
     let staging = pid_file.with_extension("tmp");
     // No double quotes: the script travels as one command-line argument.
     let script = format!(
-        "$p = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID)).ParentProcessId; \
-         Set-Content -LiteralPath '{staging}' -Value ('' + $p + ' ' + $PID); \
+        "Set-Content -LiteralPath '{staging}' -Value ('' + $PID); \
          Move-Item -LiteralPath '{staging}' -Destination '{final}'; \
          while ($null -ne [Console]::In.ReadLine()) {{ }}",
         staging = staging.display(),
@@ -251,9 +252,9 @@ fn a_hanging_plugin_reload_keeps_the_tui_live_and_esc_cancels_it() {
     let deadline = Instant::now() + Duration::from_secs(20);
     let pids = loop {
         if let Ok(text) = std::fs::read_to_string(&pid_file) {
-            let numbers: Vec<u32> = text.split_whitespace().filter_map(|n| n.parse().ok()).collect();
-            if numbers.len() == 2 {
-                break numbers;
+            if let Ok(mcp_pid) = text.trim().parse::<u32>() {
+                let engine_pid = conpty::parent_pid(mcp_pid).expect("the hanging MCP server is running");
+                break [engine_pid, mcp_pid];
             }
         }
         if Instant::now() >= deadline {
@@ -264,6 +265,15 @@ fn a_hanging_plugin_reload_keeps_the_tui_live_and_esc_cancels_it() {
     let (engine_pid, mcp_pid) = (pids[0], pids[1]);
     eprintln!("replacement engine pid {engine_pid}, hanging MCP server pid {mcp_pid}");
     assert!(alive(engine_pid), "the replacement engine is not running");
+
+    // ── The engine's own startup progress names the server it waits for ──────
+    let named = session.wait("the box never showed the hanging MCP server", Duration::from_secs(20), |screen| {
+        contains(screen, "loading plugins and MCP servers") && contains(screen, "slow-fixture")
+    });
+    eprintln!(
+        "startup progress rows: {:?}",
+        named.iter().filter(|row| row.contains("MCP")).map(|row| row.trim()).collect::<Vec<_>>()
+    );
 
     let mut samples = Vec::new();
     for _ in 0..5 {

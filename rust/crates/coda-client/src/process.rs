@@ -10,9 +10,10 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
+use coda_proto::startup::STARTUP_PROGRESS_PREFIX;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::error::ClientError;
 use crate::transport::{connect, Connection, ConnectionTasks, Inbound};
@@ -108,6 +109,7 @@ pub struct Engine {
     connection: Connection,
     tasks: ConnectionTasks,
     stderr: Arc<Mutex<VecDeque<String>>>,
+    startup_progress: watch::Receiver<Option<String>>,
 }
 
 impl Engine {
@@ -162,7 +164,8 @@ impl Engine {
             .ok_or(ClientError::MissingStdio("stderr"))?;
 
         let ring = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_LINES)));
-        tokio::spawn(drain_stderr(stderr, Arc::clone(&ring)));
+        let (progress_tx, startup_progress) = watch::channel(None);
+        tokio::spawn(drain_stderr(stderr, Arc::clone(&ring), progress_tx));
 
         let (connection, inbound, tasks) = connect(stdout, stdin);
 
@@ -172,6 +175,7 @@ impl Engine {
                 connection,
                 tasks,
                 stderr: ring,
+                startup_progress,
             },
             inbound,
         ))
@@ -180,6 +184,14 @@ impl Engine {
     /// A cloneable handle for sending requests and notifications.
     pub fn connection(&self) -> Connection {
         self.connection.clone()
+    }
+
+    /// The latest startup progress payload the engine wrote to stderr (the
+    /// JSON after [`STARTUP_PROGRESS_PREFIX`]), when it was asked to via
+    /// [`coda_proto::startup::STARTUP_PROGRESS_ENV`]. The sender closes when
+    /// the engine's stderr does.
+    pub fn startup_progress(&self) -> watch::Receiver<Option<String>> {
+        self.startup_progress.clone()
     }
 
     /// The most recent engine stderr lines, oldest first.
@@ -307,9 +319,26 @@ impl Engine {
 async fn drain_stderr(
     stderr: tokio::process::ChildStderr,
     ring: Arc<Mutex<VecDeque<String>>>,
+    progress: watch::Sender<Option<String>>,
 ) {
-    let mut lines = BufReader::new(stderr).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    // Raw bytes, decoded lossily: a line that is not UTF-8 must not end the
+    // drain, or progress stops and a chatty child blocks on a full pipe.
+    let mut reader = BufReader::new(stderr);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        while matches!(buffer.last(), Some(b'\n' | b'\r')) {
+            buffer.pop();
+        }
+        let line = String::from_utf8_lossy(&buffer).into_owned();
+        if let Some(payload) = line.strip_prefix(STARTUP_PROGRESS_PREFIX) {
+            progress.send_replace(Some(payload.to_owned()));
+            continue;
+        }
         // Scrubbed: no raw stderr content in tracing — it can contain
         // anything the engine process wrote, including provider error text
         // or a credential-bearing URL. The ring buffer below still retains
@@ -366,6 +395,63 @@ mod tests {
             }
             other => panic!("expected a spawn error, got {other:?}"),
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn startup_progress_lines_reach_the_watch_and_stay_out_of_the_crash_ring() {
+        let command = EngineCommand::new("powershell.exe")
+            .arg("-NoProfile")
+            .arg("-NonInteractive")
+            .arg("-Command")
+            .arg(
+                "[Console]::Error.WriteLine('plain warning'); \
+                 [Console]::Error.WriteLine('@coda-progress {\"phase\":\"plugins\"}'); \
+                 [Console]::Error.Flush(); Start-Sleep -Seconds 30",
+            );
+        let (engine, _inbound) = Engine::spawn(command).expect("the child starts");
+        let mut progress = engine.startup_progress();
+        let payload = tokio::time::timeout(
+            NO_HANG,
+            progress.wait_for(|value| value.is_some()),
+        )
+        .await
+        .expect("no progress line arrived")
+        .expect("the progress sender closed early")
+        .clone();
+        assert_eq!(payload.as_deref(), Some(r#"{"phase":"plugins"}"#));
+
+        let stderr = engine.recent_stderr();
+        assert_eq!(stderr, vec!["plain warning".to_owned()]);
+        let _ = engine.shutdown(std::time::Duration::from_millis(250)).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_line_that_is_not_utf8_does_not_end_the_stderr_drain() {
+        let command = EngineCommand::new("powershell.exe")
+            .arg("-NoProfile")
+            .arg("-NonInteractive")
+            .arg("-Command")
+            .arg(
+                "$e = [Console]::OpenStandardError(); \
+                 $e.Write([byte[]](0xff,0xfe,0x0a),0,3); $e.Flush(); \
+                 [Console]::Error.WriteLine('@coda-progress {\"phase\":\"mcp\"}'); \
+                 [Console]::Error.Flush(); Start-Sleep -Seconds 30",
+            );
+        let (engine, _inbound) = Engine::spawn(command).expect("the child starts");
+        let mut progress = engine.startup_progress();
+        let payload = tokio::time::timeout(
+            NO_HANG,
+            progress.wait_for(|value| value.is_some()),
+        )
+        .await
+        .expect("no progress line arrived after the invalid bytes")
+        .expect("the progress sender closed early")
+        .clone();
+        assert_eq!(payload.as_deref(), Some(r#"{"phase":"mcp"}"#));
+        assert_eq!(engine.recent_stderr(), vec!["\u{fffd}\u{fffd}".to_owned()]);
+        let _ = engine.shutdown(std::time::Duration::from_millis(250)).await;
     }
 
     // ── Stopping an engine other handles still hold ──────────────────────────

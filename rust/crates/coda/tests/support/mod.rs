@@ -36,6 +36,7 @@ pub const SENSITIVE_ENV_VARS: &[&str] = &[
     "CODA_SERVE_PROVIDER",
     "CODA_ENGINE",
     "CODA_LOG",
+    "CODA_STARTUP_PROGRESS",
 ];
 
 pub struct Sandbox {

@@ -40,6 +40,7 @@ const SENSITIVE_ENV_VARS: &[&str] = &[
     "CODA_SERVE_PROVIDER",
     "CODA_ENGINE",
     "CODA_LOG",
+    "CODA_STARTUP_PROGRESS",
 ];
 
 /// A one-shot-per-connection fake Anthropic `/v1/messages` endpoint that

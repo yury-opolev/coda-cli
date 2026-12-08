@@ -456,6 +456,17 @@ impl McpClientManager {
         servers: Vec<McpConnectable>,
         connect_timeout_override: Option<Duration>,
     ) -> Vec<McpConnectError> {
+        self.connect_many_reporting(servers, connect_timeout_override, &|_| {}).await
+    }
+
+    /// [`Self::connect_many`], calling `on_done(name)` as each server's
+    /// connect attempt finishes, whether it succeeded or failed.
+    pub async fn connect_many_reporting(
+        &self,
+        servers: Vec<McpConnectable>,
+        connect_timeout_override: Option<Duration>,
+        on_done: &(dyn Fn(&str) + Sync),
+    ) -> Vec<McpConnectError> {
         let connect_timeout = connect_timeout_override.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
         let tool_timeout = self.tool_timeout;
 
@@ -465,6 +476,7 @@ impl McpClientManager {
                 let name = cfg.name.clone();
                 async move {
                     let result = connect_one_stdio(&cfg, connect_timeout, tool_timeout).await;
+                    on_done(&name);
                     (name, ServerSpec::Stdio(Box::new(cfg)), result)
                 }
             })
@@ -508,6 +520,19 @@ impl McpClientManager {
         connect_timeout_override: Option<Duration>,
         credential_store: Option<Arc<dyn CredentialStore>>,
     ) -> Vec<McpConnectError> {
+        self.connect_http_many_reporting(servers, connect_timeout_override, credential_store, &|_| {})
+            .await
+    }
+
+    /// [`Self::connect_http_many`], calling `on_done(name)` as each server's
+    /// connect attempt finishes, whether it succeeded or failed.
+    pub async fn connect_http_many_reporting(
+        &self,
+        servers: Vec<McpHttpConnectable>,
+        connect_timeout_override: Option<Duration>,
+        credential_store: Option<Arc<dyn CredentialStore>>,
+        on_done: &(dyn Fn(&str) + Sync),
+    ) -> Vec<McpConnectError> {
         let connect_timeout = connect_timeout_override.unwrap_or(DEFAULT_HTTP_CONNECT_TIMEOUT);
         let tool_timeout = self.tool_timeout;
 
@@ -520,6 +545,7 @@ impl McpClientManager {
                 async move {
                     let (auth, result) =
                         build_and_connect_http(&cfg, connect_timeout, tool_timeout, store.as_ref(), wiring).await;
+                    on_done(&name);
                     (name, ServerSpec::Http(Box::new(cfg), store), auth, result)
                 }
             })
@@ -1914,6 +1940,42 @@ mod tests {
         let errors = manager.connect_many(vec![], None).await;
         assert!(errors.is_empty());
         assert!(manager.tools().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reporting_connect_calls_back_once_per_server_as_each_finishes() {
+        let manager = Arc::new(McpClientManager::new());
+        let missing = |name: &str| McpConnectable {
+            name: name.into(),
+            command: "definitely-not-a-real-mcp-executable-xyz".into(),
+            args: vec![],
+            env: Default::default(),
+        };
+        let done = std::sync::Mutex::new(Vec::<String>::new());
+        let on_done = |name: &str| done.lock().unwrap().push(name.to_owned());
+        let errors = manager
+            .connect_many_reporting(
+                vec![missing("first"), missing("second")],
+                Some(Duration::from_millis(500)),
+                &on_done,
+            )
+            .await;
+        assert_eq!(errors.len(), 2);
+        let mut seen = done.lock().unwrap().clone();
+        seen.sort();
+        assert_eq!(seen, ["first", "second"]);
+
+        let http_done = std::sync::Mutex::new(Vec::<String>::new());
+        let on_http_done = |name: &str| http_done.lock().unwrap().push(name.to_owned());
+        manager
+            .connect_http_many_reporting(
+                vec![http_server("h", auth_config(McpAuthMode::None))],
+                Some(Duration::from_secs(5)),
+                Some(memory_store()),
+                &on_http_done,
+            )
+            .await;
+        assert_eq!(*http_done.lock().unwrap(), ["h"]);
     }
 
     // ── Auth status and sign-in ──────────────────────────────────────────

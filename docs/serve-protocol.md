@@ -87,6 +87,34 @@ authenticates when required, loads or resumes the requested transcript and metad
 session initialization; the initialize result waits for that readiness before later prompts run.
 MCP connection and provider warnings are written to `stderr`, while protocol stdout remains clean.
 
+### Startup progress (opt-in, stderr)
+
+Credential selection, plugin discovery and MCP connection all happen before the engine reads its
+first frame, so the protocol cannot describe them. A client that launches `coda serve` with
+`CODA_STARTUP_PROGRESS=1` receives one `stderr` line per startup step, each `@coda-progress `
+followed by compact JSON:
+
+```text
+@coda-progress {"phase":"credentials","total":0}
+@coda-progress {"phase":"plugins","total":0}
+@coda-progress {"phase":"mcp","pending":["x","y"],"total":2}
+@coda-progress {"phase":"mcp","pending":["x"],"total":2}
+@coda-progress {"phase":"mcp","total":2}
+@coda-progress {"phase":"ready","total":0}
+```
+
+`phase` is `credentials`, `plugins`, `mcp` or `ready` (about to accept the connection). `mcp` lines
+appear only when servers are configured: the first lists every server about to connect, then one
+line follows as each connection attempt finishes (successfully or not), with `pending` naming the
+servers still starting (omitted when empty) and `total` the number being connected. Server names
+are user configuration and should be sanitised before display; nothing else (paths, errors,
+secrets) is reported. Stdout and the protocol are unaffected. The channel is best-effort: engines
+without this feature (older or custom engines), or engines started without the variable, report
+nothing, so clients must not wait for it and should show their own coarse phase instead — the TUI
+stays at *Starting engine…* until the session opens. The engine reads the variable once at startup
+and removes it from its environment, so the processes it spawns (MCP servers, shell commands, a
+nested `coda serve`) do not inherit it. Other `stderr` lines keep their usual meaning.
+
 ### Exact startup system prompt
 
 `--system-prompt` and `--system-prompt-file` are mutually exclusive, accepted once only, and require

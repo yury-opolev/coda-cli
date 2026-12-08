@@ -1596,9 +1596,32 @@ impl App {
         intent: &coda_boot::SessionIntent,
         access_mode: crate::local::AccessMode,
     ) -> Result<(Self, Engine, mpsc::UnboundedReceiver<Inbound>)> {
-        let booted = crate::api::boot::boot(command.clone(), intent, "coda-tui")
-            .await
-            .map_err(anyhow::Error::new)?;
+        Self::boot_observed(
+            command,
+            theme,
+            intent,
+            access_mode,
+            &mut |_| {},
+            std::future::pending(),
+        )
+        .await
+    }
+
+    /// [`Self::boot`] with the engine's startup phases reported to `observer`,
+    /// stopped — the half-started engine shut down and reaped — when `stop`
+    /// resolves first. What the startup progress screen runs.
+    pub async fn boot_observed(
+        command: EngineCommand,
+        theme: Theme,
+        intent: &coda_boot::SessionIntent,
+        access_mode: crate::local::AccessMode,
+        observer: &mut (dyn FnMut(crate::lifecycle::Status) + Send),
+        stop: impl std::future::Future<Output = crate::api::boot::StopReason>,
+    ) -> Result<(Self, Engine, mpsc::UnboundedReceiver<Inbound>)> {
+        let booted =
+            crate::api::boot::boot_observed(command.clone(), intent, "coda-tui", observer, stop)
+                .await
+                .map_err(anyhow::Error::new)?;
         let crate::api::boot::Booted {
             engine,
             inbound,
@@ -1744,6 +1767,7 @@ impl App {
             shell_jobs: Default::default(),
             mcp_auth: Default::default(),
             link_effects: Box::new(super::link::SystemLinkEffects),
+            startup_input: Default::default(),
         }
     }
 }

@@ -902,7 +902,13 @@ fn every_interactive_launcher_runs_the_preflight_before_it_starts_an_engine() {
             .find("prepare_launch")
             .unwrap_or_else(|| panic!("{name} does not run the launch preflight at all"));
         // Whichever way this binary starts its engine.
-        let spawn = ["App::boot(", "startup::connect(", "App::connect("]
+        let spawn = [
+            "App::boot(",
+            "App::boot_observed(",
+            "startup::connect(",
+            "startup::connect_reporting(",
+            "App::connect(",
+        ]
             .into_iter()
             .filter_map(|needle| code.find(needle))
             .min()

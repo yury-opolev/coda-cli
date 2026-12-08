@@ -24,7 +24,12 @@ use coda_boot::{parse_context_tier, parse_diagnostic_verbosity, parse_effort_lev
 use coda_client::EngineCommand;
 use coda_render::theme::ColorDepth;
 use coda_tui::app::App;
-use coda_tui::terminal::{install_panic_hook, TerminalGuard};
+use coda_tui::terminal::install_panic_hook;
+use coda_tui::transcript::NoticeLevel;
+
+/// Exit code of an interactive launch the user cancelled with Ctrl+C before
+/// any session started (128 + SIGINT, as shells report an interrupt).
+const STARTUP_CANCELLED_EXIT: i32 = 130;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -404,6 +409,17 @@ fn main() -> Result<()> {
                 ctx.clone(),
                 run_interactive(cli.interactive, ctx.clone(), forward_dir),
             ));
+            if let Err(error) = &result {
+                if error.downcast_ref::<coda_tui::startup::StartupCancelled>().is_some() {
+                    // Cancelled with Ctrl+C: the conventional exit code for an
+                    // interrupt, and the message without an `Error:` prefix.
+                    eprintln!("{error:#}");
+                    ctx.record(coda_diagnostics::Event::EntrypointCompleted { exit_code: STARTUP_CANCELLED_EXIT });
+                    // Recorded explicitly: `process::exit` skips `Drop`.
+                    ctx.record(coda_diagnostics::Event::ProcessEnd { exit_code: STARTUP_CANCELLED_EXIT });
+                    std::process::exit(STARTUP_CANCELLED_EXIT);
+                }
+            }
             ctx.record(coda_diagnostics::Event::EntrypointCompleted {
                 exit_code: if result.is_ok() { 0 } else { 1 },
             });
@@ -475,16 +491,19 @@ async fn run_interactive(
 
     let paths = coda_tui::config::Paths::new(&working_dir);
     let startup_theme = coda_tui::appearance::startup_theme(&paths, ColorDepth::detect());
-    if let Some(warning) = &startup_theme.warning {
-        eprintln!("{warning}");
+    // Startup warnings go into the transcript once the UI exists: printed to
+    // the console now, they would vanish behind the alternate screen.
+    let mut startup_notices = Vec::new();
+    if let Some(warning) = startup_theme.warning {
+        startup_notices.push((warning, NoticeLevel::Warning));
     }
     let theme = startup_theme.theme;
 
     // Resolved by the engine, not by reading its files: the front-end spawns
     // the core, asks it read-only which sessions exist, and hands the answer
-    // back through `initialize`. Done before the terminal is touched, so "no
-    // such session" prints as an ordinary error rather than flashing up
-    // behind an alternate screen.
+    // back through `initialize`. Done behind the startup progress screen,
+    // which restores the terminal before any error leaves, so "no such
+    // session" still prints as an ordinary error.
     let intent_for_session = SessionIntent::from_flags(
         args.continue_latest,
         args.resume.clone(),
@@ -525,9 +544,7 @@ async fn run_interactive(
     let startup_model = args.model.clone().filter(|_| launch.keeps_model_intent());
     let command = match launch {
         coda_tui::preflight::Launch::Proceed { command, notes, .. } => {
-            for note in notes {
-                eprintln!("{note}");
-            }
+            startup_notices.extend(notes.into_iter().map(|note| (note, NoticeLevel::Info)));
             command
         }
         // Cancelled, or impossible without a terminal: no engine is started,
@@ -538,30 +555,110 @@ async fn run_interactive(
         }
     };
 
-    // Connect before touching the terminal, so a failure prints a normal error
-    // instead of a blank alternate screen.
-    let (mut app, engine_process, inbound) =
-        App::boot(command, theme, &intent_for_session, access_mode).await?;
+    // The terminal is entered now, before the engine starts, so a slow start
+    // (an MCP server taking its time) shows an animated progress screen —
+    // phase, detail and elapsed time — instead of a silent console. Every
+    // failure below, and a Ctrl+C (which stops the engine), restores the
+    // terminal *before* the error is returned, so it still prints as a normal
+    // error rather than vanishing with a blank alternate screen. Without a
+    // terminal (redirected output) no screen is drawn at all.
+    install_panic_hook();
+    let args = &args;
+    let system_prompt = &system_prompt;
+    let startup_model = &startup_model;
+    let intent_for_session = &intent_for_session;
+    let working_dir = &working_dir;
+    let app_theme = theme.clone();
+    let started = coda_tui::startup::with_progress(!args.no_mouse, &theme, |reporter| async move {
+        let observer = reporter.clone();
+        let (mut app, engine_process, inbound) = App::boot_observed(
+            command,
+            app_theme,
+            intent_for_session,
+            access_mode,
+            &mut move |status| observer.status(status),
+            reporter.stopped(),
+        )
+        .await?;
 
-    // Helper: abort cleanly if any pre-launch RPC fails.
-    macro_rules! apply_or_abort {
-        ($fut:expr) => {{
-            if let Err(err) = $fut {
+        reporter.set(coda_tui::startup::PHASE_APPLYING);
+        // Each pre-launch RPC aborts the launch on failure, and so does a
+        // cancel; either way the engine is shut down before the error leaves.
+        let applied = tokio::select! {
+            applied = apply_startup_options(&mut app, args, startup_model, system_prompt) => Some(applied),
+            _ = reporter.stopped() => None,
+        };
+        match applied {
+            // A Ctrl+C that landed just as the options were applied still
+            // cancels: the startup drops whatever this returns, which would
+            // kill the engine rather than stop it.
+            Some(Ok(())) if !reporter.is_stopped() => {}
+            Some(Err(err)) => {
                 let _ = engine_process.shutdown(std::time::Duration::from_secs(5)).await;
                 return Err(err);
             }
-        }};
-    }
+            // The user is waiting on Ctrl+C: no grace period.
+            Some(Ok(())) | None => {
+                let _ = engine_process.shutdown(std::time::Duration::ZERO).await;
+                return Err(coda_tui::startup::StartupCancelled.into());
+            }
+        }
 
-    // All startup overrides run before the terminal opens so any rejection
-    // surfaces as a normal error rather than appearing behind an alternate screen.
-    //
+        // The banner is seeded into the transcript rather than printed to the
+        // raw console: printed before the alternate screen it would be wiped
+        // the instant that screen is entered, so the user would never see it.
+        // The exit summary still prints, because by then the screen has been
+        // released.
+        app.push_banner(&working_dir.to_string_lossy());
+        Ok((app, engine_process, inbound))
+    })
+    .await;
+    let started = match started {
+        Ok(started) => started,
+        Err(error) => {
+            // The terminal is restored by now; what the transcript would have
+            // shown still matters when the launch failed (not when the user
+            // cancelled it).
+            if error.downcast_ref::<coda_tui::startup::StartupCancelled>().is_none() {
+                for (notice, _) in &startup_notices {
+                    eprintln!("{notice}");
+                }
+            }
+            return Err(error);
+        }
+    };
+    let coda_tui::startup::Started { value: (mut app, engine_process, inbound), mut guard, typed_ahead } =
+        started;
+    for (notice, level) in startup_notices {
+        app.push_notice(notice, level);
+    }
+    app.queue_input(typed_ahead);
+
+    let started_at = std::time::Instant::now();
+    let exit = app.run(&mut guard, inbound, engine_process, started_at).await;
+
+    // Cleanup has finished and no input reader survives the loop. The summary
+    // is written after the alternate screen is released, so it survives in
+    // the scrollback: it reports what the session cost and how to get back to
+    // it — even when cleanup failed, in which case the error still follows on
+    // stderr and the process exits nonzero.
+    coda_tui::exit::finish_interactive(guard, exit)
+}
+
+/// The launch flags that are applied over the running session before the UI
+/// opens. The first failure is returned; the caller shuts the engine down.
+async fn apply_startup_options(
+    app: &mut App,
+    args: &InteractiveArgs,
+    startup_model: &Option<String>,
+    system_prompt: &Option<String>,
+) -> Result<()> {
     // Order matters (Finding C1): the model/provider (the active identity) is
     // established FIRST, and reasoning-effort is applied LAST. Effort is
     // recorded per-model, so applying it before a model switch would leave the
     // explicit level attached to the previous model and silently dropped.
     if let Some(ref model) = startup_model {
-        apply_or_abort!(app.apply_cli_model(model).await);
+        app.apply_cli_model(model).await?;
     }
     // `--provider` on its own deliberately sets no model. The engine was told
     // which provider to connect (`CODA_SERVE_PROVIDER`, forwarded above) and
@@ -573,7 +670,7 @@ async fn run_interactive(
     // engine that ignored the request, or a native engine that fell back, is
     // caught here and fails the launch rather than talking to the wrong account.
     if let Some(ref provider) = args.provider {
-        apply_or_abort!(app.verify_cli_provider(provider).await);
+        app.verify_cli_provider(provider).await?;
     }
     let perm_mode = if args.yolo {
         Some("bypassPermissions".to_owned())
@@ -581,48 +678,28 @@ async fn run_interactive(
         args.permission_mode.clone()
     };
     if let Some(ref mode) = perm_mode {
-        apply_or_abort!(app.apply_cli_permission_mode(mode).await);
+        app.apply_cli_permission_mode(mode).await?;
     }
     if args.goal.is_some() || args.goal_timeout.is_some() || args.max_continuations.is_some() {
-        apply_or_abort!(
-            app.apply_cli_goal(
-                args.goal.as_deref(),
-                args.goal_timeout.as_deref(),
-                args.max_continuations,
-            )
-            .await
-        );
+        app.apply_cli_goal(
+            args.goal.as_deref(),
+            args.goal_timeout.as_deref(),
+            args.max_continuations,
+        )
+        .await?;
     }
     if let Some(ref prompt) = system_prompt {
-        apply_or_abort!(app.apply_cli_system_prompt(prompt).await);
+        app.apply_cli_system_prompt(prompt).await?;
     }
     // The context tier is per model too, so it follows the model.
     if let Some(ref tier) = args.context_tier {
-        apply_or_abort!(app.apply_cli_context(tier).await);
+        app.apply_cli_context(tier).await?;
     }
     // Effort last, after the active model is settled (Finding C1).
     if let Some(ref level) = args.effort {
-        apply_or_abort!(app.apply_cli_effort(level).await);
+        app.apply_cli_effort(level).await?;
     }
-
-    // The banner is seeded into the transcript rather than printed to the raw
-    // console: printed before the alternate screen it would be wiped the
-    // instant that screen is entered, so the user would never see it. The exit
-    // summary still prints, because by then the screen has been released.
-    app.push_banner(&working_dir.to_string_lossy());
-
-    install_panic_hook();
-    let started_at = std::time::Instant::now();
-    let mut guard = TerminalGuard::enter(!args.no_mouse).context("failed to set up the terminal")?;
-
-    let exit = app.run(&mut guard, inbound, engine_process, started_at).await;
-
-    // Cleanup has finished and no input reader survives the loop. The summary
-    // is written after the alternate screen is released, so it survives in
-    // the scrollback: it reports what the session cost and how to get back to
-    // it — even when cleanup failed, in which case the error still follows on
-    // stderr and the process exits nonzero.
-    coda_tui::exit::finish_interactive(guard, exit)
+    Ok(())
 }
 
 /// Runs a single task without a terminal UI and returns the process exit code.
