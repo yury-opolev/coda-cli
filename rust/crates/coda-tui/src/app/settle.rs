@@ -283,6 +283,16 @@ impl App {
     /// Performs a surface's request now, or after the read in flight when it
     /// needs the engine.
     pub(in crate::app) async fn surface_action(&mut self, action: SurfaceAction) {
+        // While an engine restart runs, only what answers or leaves the
+        // current interaction proceeds; anything else could reach an engine
+        // that is about to be replaced, or start a second one.
+        if !matches!(
+            action,
+            SurfaceAction::AnswerPrompt { .. } | SurfaceAction::PasteIntoPrompt | SurfaceAction::CancelAuth
+        ) && self.restart_blocked("that action")
+        {
+            return;
+        }
         if !self.must_hold() || runs_locally(&action) {
             self.apply_surface_action(action).await;
             return;
@@ -397,11 +407,16 @@ impl App {
 
     /// Runs what was held, first in first out, each awaited as it always is.
     /// Stops at a staged restart — what is left runs on the new engine, once
-    /// the loop has swapped it in — and when an action leaves a read due, so
+    /// the loop has swapped it in — and likewise waits out a restart still
+    /// running, and when an action leaves a read due, so
     /// the read goes out before the next held action, as it would have
     /// between two keystrokes.
     async fn run_deferred(&mut self, now: Instant) {
-        while self.user_actions_ready() && self.restarted.is_none() && !self.read_due(now) {
+        while self.user_actions_ready()
+            && self.restarted.is_none()
+            && self.restart.is_none()
+            && !self.read_due(now)
+        {
             let Some(action) = self.deferred.pop_front() else { break };
             match action {
                 Deferred::Submit { text, pastes } => {

@@ -47,6 +47,9 @@ mod paste_tests;
 mod perf_bench;
 #[cfg(test)]
 mod repaint_tests;
+mod restart;
+#[cfg(test)]
+mod restart_tests;
 #[cfg(test)]
 mod timeline_tests;
 mod queue;
@@ -294,6 +297,16 @@ pub struct App {
     engine_command: EngineCommand,
     /// A freshly started engine waiting for the run loop to swap it in.
     restarted: Option<(Engine, mpsc::UnboundedReceiver<Inbound>)>,
+    /// The engine restart (`/plugin reload`, `/resume`) running off the loop,
+    /// shown as a modal progress box until it reports.
+    restart: Option<restart::Restart>,
+    /// The channel restart tasks report on.
+    restarts: restart::Restarts,
+    /// How long a restart may run before its replacement is stopped; a field
+    /// so a test can prove the bound without waiting out the real one.
+    restart_timeout: Duration,
+    /// How a restart starts its engine; replaced in tests.
+    restart_boot: restart::Booter,
     /// A turn whose outcome arrived and whose queued frames are still being
     /// applied, a bounded chunk per loop step.
     pending_finish: Option<turn_finish::PendingFinish>,
@@ -427,6 +440,7 @@ impl App {
     ) -> crate::exit::InteractiveExit {
         let deadline = tokio::time::Instant::now() + self.shutdown_grace;
         self.shell_jobs.abort();
+        self.close_restart(deadline).await;
         let close_result = self.close_out(deadline).await;
         let stop_result = self.stop_owned_engines(deadline).await;
         // Only a failed cleanup leaves the save unconfirmed; a run that failed
@@ -451,6 +465,7 @@ impl App {
         let mut aside_replies = self.asides.take_replies();
         let mut mcp_auth_replies = self.mcp_auth.take_replies();
         let mut shell_replies = self.shell_jobs.take_replies();
+        let mut restart_events = self.restarts.take_events();
 
         // The screen first, before anything off this machine is awaited. The
         // model list is a round-trip and the preflight opens a credential
@@ -503,6 +518,9 @@ impl App {
 
                 // A `/mcp login|logout` finished.
                 Some(reply) = mcp_auth_replies.recv(), if engine_input => self.on_mcp_auth_reply(reply),
+
+                // An engine restart moved on to its next phase, or finished.
+                Some(event) = restart_events.recv(), if engine_input => self.on_restart_event(event),
 
                 // A `!` command finished. Not engine-ordered, so never held
                 // behind a read: the slot frees as soon as the command ends.
@@ -584,6 +602,7 @@ impl App {
                 self.swap_in_restarted(&mut inbound).await;
             }
             self.tick_spinner();
+            self.tick_restart();
             // A tick that moves the displayed second changes the transcript's
             // revision, which is what lays it out again.
             if self.state.tick_thinking(std::time::Instant::now()) {
@@ -619,6 +638,14 @@ impl App {
     // -- Terminal input -----------------------------------------------------
 
     async fn on_key(&mut self, key: KeyEvent) {
+        // A running restart owns Esc and Ctrl+C, ahead of surfaces, chords and
+        // copying: cancelling it must always work, and at once. Every other
+        // key — scrolling, typing — carries on as usual.
+        if self.restart.is_some() && crate::lifecycle::is_cancel_key(&key, true) {
+            self.cancel_restart();
+            return;
+        }
+
         // Ctrl+L repairs the screen whatever has focus: an open surface is
         // exactly when stray output would be hiding something that matters.
         // No surface binds it, so nothing is taken away from them.
@@ -1059,6 +1086,11 @@ impl App {
             });
         }
 
+        // The restart's progress box animates on its own frame.
+        if let Some(due) = self.restart_wakeup() {
+            deadline = Some(deadline.map_or(due, |d| d.min(due)));
+        }
+
         // Hint expiry wakeup.
         if let Some(expiry) = self.state.hints.next_expiry(now) {
             deadline = Some(match deadline {
@@ -1210,6 +1242,7 @@ impl App {
             surface_content = rendered.content;
             draw::draw_surface(frame, &rendered, &self.theme);
         }
+        self.paint_restart(frame);
         (origin, surface_content)
     }
 

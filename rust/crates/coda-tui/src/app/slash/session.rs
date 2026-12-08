@@ -62,78 +62,18 @@ impl App {
         arg.to_string()
     }
 
-    /// Restarts the engine loading `session_id`, replacing the current
-    /// transcript with the engine's own history for it.
+    /// Restarts the engine on `session_id`, replacing the current transcript
+    /// with the engine's own history for it — off the event loop, behind a
+    /// cancellable progress box (`app/restart.rs`); this returns at once.
     ///
     /// The engine validates the id during `initialize` and answers with a
     /// typed "no such session", so there is no pre-check against a directory
     /// this client should not be reading — and nothing is thrown away until
-    /// that answer is in. Clearing first meant a bad id, or an engine that
+    /// the new engine is up. Clearing first meant a bad id, or an engine that
     /// would not spawn, wiped a perfectly healthy conversation and left the
     /// user with an error message and an empty screen.
     pub(in crate::app) async fn resume_to_session(&mut self, session_id: String) {
-        match self.restart_on_session(session_id.clone(), "Resuming a session").await {
-            Ok(true) => {
-                let escaped = coda_render::text::sanitize(&session_id);
-                self.notice(format!("Resumed session {escaped}."), NoticeLevel::Info);
-            }
-            Ok(false) => {}
-            Err(error) => self.notice(format!("{error}"), NoticeLevel::Error),
-        }
-    }
-
-    /// Starts a new engine on the saved `session_id` and adopts it.
-    ///
-    /// `Ok(true)`: adopted. `Ok(false)`: refused, and the user was told why.
-    /// `Err`: the new engine could not be started on that session; nothing on
-    /// screen was touched and the current engine keeps running.
-    pub(in crate::app) async fn restart_on_session(
-        &mut self,
-        session_id: String,
-        what: &str,
-    ) -> Result<bool, crate::api::boot::BootError> {
-        // Before the spawn, not after it: a sign-out's transaction is
-        // uncancellable and runs on its own task, so a child started while it
-        // is in flight is a child holding a credential that is about to be
-        // deleted — and one nobody asked for.
-        if !self.engine_start_allowed(what) {
-            return Ok(false);
-        }
-        let intent = coda_boot::SessionIntent::Resume(session_id.clone());
-        let booted =
-            crate::api::boot::boot(self.engine_command.clone(), &intent, "coda-tui").await?;
-
-        // Asked again on the far side of the await. Nothing on the loop can
-        // start a sign-out while this one is running today, but "the boot is
-        // inline" is not a property this function should have to rely on: a
-        // replacement adopted after a transaction began would be a live engine
-        // on a credential that is being removed.
-        if self.auth.is_active() {
-            let grace = self.shutdown_grace;
-            tokio::spawn(async move {
-                let _ = booted.engine.shutdown(grace).await;
-            });
-            self.notice(
-                "A sign-in or sign-out started while the session was being resumed, so the \
-                 engine that had started was stopped and nothing was changed.",
-                NoticeLevel::Warning,
-            );
-            return Ok(false);
-        }
-
-        // Committed: the new engine is up, so the conversation on screen is
-        // now the wrong one. `adopt_engine` re-reads the replacement's own
-        // history over the top of the cleared transcript.
-        self.close_browser();
-        self.apply(UiEvent::Cleared);
-        self.adopt_engine(booted);
-        // The resumed session can be on a different provider or model than
-        // the one just left; `adopt_engine` already dropped the previous
-        // engine's cached names (see `UiEvent::EngineAdopted`), and this is
-        // what re-earns them from the process actually running now, exactly
-        // as a fresh sign-in does.
-        self.load_models().await;
-        Ok(true)
+        self.start_restart(super::super::restart::RestartKind::Resume, session_id);
     }
 
     /// `/fork` — branch the live conversation into a new session.

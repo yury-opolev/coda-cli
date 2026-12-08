@@ -499,6 +499,10 @@ impl App {
     /// here: that one is the transaction's authorized continuation, started
     /// after the commit landed and told explicitly which account to use.
     pub(in crate::app) fn engine_start_allowed(&mut self, what: &str) -> bool {
+        // A restart already starting an engine: a second would race it.
+        if self.restart_blocked(&what.to_lowercase()) {
+            return false;
+        }
         if !self.auth.is_active() {
             return true;
         }

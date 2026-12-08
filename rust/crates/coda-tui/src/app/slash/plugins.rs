@@ -14,7 +14,6 @@ use serde_json::{json, Value};
 use super::super::serve::ReadFailure;
 use super::super::App;
 use super::plugins_view::{self, Emit, MarketplaceCommand, PluginCommand};
-use crate::api::boot::BootError;
 use crate::commands;
 use crate::config;
 use crate::render::untrusted_line;
@@ -421,7 +420,9 @@ impl App {
     }
 
     /// `/plugin reload`: an explicit restart of the engine on this same saved
-    /// conversation, so plugin changes load. Never automatic.
+    /// conversation, so plugin changes load. Never automatic. Runs off the
+    /// loop behind a progress box; the outcome — the loaded plugins, or why
+    /// nothing changed — is reported when it finishes (`app/restart.rs`).
     async fn plugin_reload(&mut self) {
         if self.state.is_busy() || self.turn.is_some() {
             return self.notice(
@@ -436,52 +437,7 @@ impl App {
                 NoticeLevel::Warning,
             );
         };
-        // Asked here as well as inside the restart, so nothing claims a
-        // restart is under way when it is about to be refused.
-        if !self.engine_start_allowed("Reloading plugins") {
-            return;
-        }
-        self.notice(
-            "Restarting the engine to load plugin changes; this conversation is kept.",
-            NoticeLevel::Info,
-        );
-        self.dirty = true;
-        match self.restart_on_session(session_id, "Reloading plugins").await {
-            // After adoption, which cleared the screen: this is what stays.
-            Ok(true) => self.report_reloaded_plugins().await,
-            Ok(false) => {}
-            Err(BootError::NotFound(_) | BootError::NoSessions) => self.notice(
-                "This conversation has not been saved yet (it has no messages), so there is no \
-                 session to restart the engine on. Nothing was changed; send a message first, \
-                 then /plugin reload.",
-                NoticeLevel::Error,
-            ),
-            Err(error) => self.notice(
-                format!(
-                    "Could not restart the engine: {}. Nothing was changed; the current \
-                     engine keeps running.",
-                    untrusted_line(&error.to_string())
-                ),
-                NoticeLevel::Error,
-            ),
-        }
-    }
-
-    /// What the engine adopted by `/plugin reload` loaded.
-    pub(in crate::app) async fn report_reloaded_plugins(&mut self) {
-        match self
-            .ask::<messages::PluginsListResult>(method::PLUGINS_LIST, Some(json!({})))
-            .await
-        {
-            Ok(loaded) => self.output(plugins_view::loaded_plugins(&loaded)),
-            Err(error) => self.notice(
-                format!(
-                    "Reloaded, but the new engine's plugins could not be read: {}",
-                    untrusted_line(&error.to_string())
-                ),
-                NoticeLevel::Warning,
-            ),
-        }
+        self.start_restart(super::super::restart::RestartKind::Reload, session_id);
     }
 
     /// `/skill [<name> [args...]]` — list skills or run one by name.

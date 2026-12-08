@@ -1712,6 +1712,10 @@ impl App {
             show_history_paging_notice: false,
             engine_command: command,
             restarted: None,
+            restart: None,
+            restarts: Default::default(),
+            restart_timeout: super::restart::RESTART_TIMEOUT,
+            restart_boot: super::restart::default_booter(),
             pending_finish: None,
             staged_images: Vec::new(),
             reviewed_approvals: Default::default(),
@@ -3020,8 +3024,17 @@ pub(in crate::app) mod tests {
         let before = app.state.transcript.len();
 
         // The harness's engine command names a binary that does not exist, so
-        // this is the real failure path: `boot` cannot start it.
+        // this is the real failure path: `boot` cannot start it. The restart
+        // runs off the loop; its outcome is handled as the loop would.
+        let mut events = app.restarts.take_events();
         app.resume_to_session("no-such-session".into()).await;
+        while app.restart.is_some() {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+                .await
+                .expect("the restart reports")
+                .expect("the channel is open");
+            app.on_restart_event(event);
+        }
 
         assert!(
             app.state.transcript.blocks().iter().any(

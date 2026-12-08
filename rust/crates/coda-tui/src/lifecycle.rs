@@ -80,9 +80,9 @@ impl Progress {
     /// "<title>: <phase>…", or "<title>…" when the phase is empty.
     pub fn headline(&self) -> String {
         if self.status.phase.is_empty() {
-            format!("{}\u{2026}", self.title)
+            format!("{}…", self.title)
         } else {
-            format!("{}: {}\u{2026}", self.title, self.status.phase)
+            format!("{}: {}…", self.title, self.status.phase)
         }
     }
 
