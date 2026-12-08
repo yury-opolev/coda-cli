@@ -52,6 +52,9 @@ pub enum BootError {
     /// The caller stopped the boot before it finished; the half-started
     /// engine has been shut down and reaped.
     Stopped(StopReason),
+    /// The work starting the engine failed in an unexpected way (a panic);
+    /// any engine it had started has been dropped, which kills its child.
+    Internal(String),
 }
 
 /// Why a caller stopped a boot that had not finished.
@@ -89,6 +92,9 @@ impl std::fmt::Display for BootError {
             }
             BootError::Stopped(StopReason::TimedOut(bound)) => {
                 write!(f, "the engine did not finish starting within {}s", bound.as_secs())
+            }
+            BootError::Internal(message) => {
+                write!(f, "the restart failed unexpectedly: {message}")
             }
         }
     }

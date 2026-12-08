@@ -1002,9 +1002,15 @@ impl App {
     /// happens in the returned future, which its caller hands to the task that
     /// will do the writing. That is what keeps the loop responsive while a
     /// process is going away, without letting the write start early.
-    fn stop_engine_for_auth(&mut self, why: &str) -> BoxFuture<'static, ()> {
+    pub(in crate::app) fn stop_engine_for_auth(&mut self, why: &str) -> BoxFuture<'static, ()> {
+        // Replaced engines still stopping hold the same credential, connected
+        // or not.
+        let retiring = std::mem::take(&mut self.retiring);
+        let grace = self.shutdown_grace;
         if !self.engine_connected {
-            return Box::pin(async {});
+            return Box::pin(async move {
+                super::serve::await_retiring(retiring, tokio::time::Instant::now() + grace).await;
+            });
         }
         self.notice(
             format!("{why}: stopping the engine this session started, and waiting for it."),
@@ -1014,8 +1020,6 @@ impl App {
         // process started.
         let staged = self.restarted.take().map(|(engine, _)| engine);
         let owned = self.owned_engine.take();
-        // Replaced engines still stopping hold the same credential.
-        let retiring = std::mem::take(&mut self.retiring);
 
         let instance = self.view.engine_instance_id().map(str::to_string);
         self.pending.decline_live(instance.as_deref());
@@ -1023,7 +1027,6 @@ impl App {
         self.set_engine_connected(false);
 
         let connection = self.connection.clone();
-        let grace = self.shutdown_grace;
         Box::pin(async move {
             // Over the connection first, so the engine can close its MCP
             // servers and flush the session instead of being killed after a

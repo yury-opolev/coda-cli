@@ -484,11 +484,17 @@ impl App {
             // Stopped on its own task: an old engine closing its MCP servers
             // or flushing its session must not freeze the screen that has
             // just shown the restart succeeding.
-            self.retiring.retain(|handle| !handle.is_finished());
-            self.retiring.push(tokio::spawn(async move {
-                let _ = previous.shutdown(super::SHUTDOWN_GRACE).await;
-            }));
+            self.retire_engine(previous, super::SHUTDOWN_GRACE);
         }
+    }
+
+    /// Stops `engine` on its own task, tracked in `retiring` so the teardown
+    /// and a sign-in or sign-out wait for it rather than leave it running.
+    pub(in crate::app) fn retire_engine(&mut self, engine: coda_client::Engine, grace: std::time::Duration) {
+        self.retiring.retain(|handle| !handle.is_finished());
+        self.retiring.push(tokio::spawn(async move {
+            let _ = engine.shutdown(grace).await;
+        }));
     }
 
     /// Whether an action that would start an engine may run right now.

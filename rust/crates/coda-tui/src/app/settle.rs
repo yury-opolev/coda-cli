@@ -283,13 +283,12 @@ impl App {
     /// Performs a surface's request now, or after the read in flight when it
     /// needs the engine.
     pub(in crate::app) async fn surface_action(&mut self, action: SurfaceAction) {
-        // While an engine restart runs, only what answers or leaves the
-        // current interaction proceeds; anything else could reach an engine
-        // that is about to be replaced, or start a second one.
-        if !matches!(
-            action,
-            SurfaceAction::AnswerPrompt { .. } | SurfaceAction::PasteIntoPrompt | SurfaceAction::CancelAuth
-        ) && self.restart_blocked("that action")
+        // While an engine restart runs, only what answers the current
+        // interaction or is this client's own business proceeds; anything
+        // else could reach an engine that is about to be replaced, or start a
+        // second one.
+        if !(matches!(action, SurfaceAction::AnswerPrompt { .. }) || runs_locally(&action))
+            && self.restart_blocked("that action")
         {
             return;
         }
@@ -414,6 +413,9 @@ impl App {
     async fn run_deferred(&mut self, now: Instant) {
         while self.user_actions_ready()
             && self.restarted.is_none()
+            // Deliberate: what was held before a restart began runs after it
+            // ends, on whichever engine is current then — the replacement if
+            // it was adopted, the original if not.
             && self.restart.is_none()
             && !self.read_due(now)
         {

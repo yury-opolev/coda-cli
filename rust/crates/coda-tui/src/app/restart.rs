@@ -9,6 +9,8 @@
 //! current engine and conversation keep working, and a cancel, timeout or
 //! failure stops the half-started engine rather than leaving it behind.
 
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +38,10 @@ pub(super) const RESTART_TIMEOUT: Duration = Duration::from_secs(120);
 const HINT: &str = "Esc or Ctrl+C: cancel · scrolling still works";
 
 const KEEPS_RUNNING: &str = "Nothing was changed; the current engine keeps running.";
+
+/// How long the teardown waits for a cancelled restart before aborting it.
+/// A cancelled boot kills and reaps its child within about a second.
+const CLOSE_BOUND: Duration = Duration::from_secs(2);
 
 /// What a restart is for; it decides the wording and the reads after boot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +72,14 @@ impl RestartKind {
             RestartKind::Resume => "Cancelled resuming the session.",
         }
     }
+
+    /// What a running turn holds back, as its refusal names it.
+    fn refused_during_a_turn(self) -> &'static str {
+        match self {
+            RestartKind::Reload => "/plugin reload",
+            RestartKind::Resume => "resuming a session",
+        }
+    }
 }
 
 /// The restart in flight. At most one.
@@ -76,7 +90,10 @@ pub(in crate::app) struct Restart {
     /// Taken by the first cancel, so a cancel is sent once and "was a cancel
     /// asked for" is simply whether it is gone.
     cancel: Option<oneshot::Sender<()>>,
-    handle: tokio::task::JoinHandle<()>,
+    pub(in crate::app) handle: tokio::task::JoinHandle<()>,
+    /// Set by the task as it sends its outcome. A task that has ended
+    /// without setting it never will, and nothing else would end the modal.
+    reported: Arc<AtomicBool>,
     generation: u64,
     /// When the spinner last advanced a frame.
     advanced_at: std::time::Instant,
@@ -182,22 +199,47 @@ struct Job {
     cancel: oneshot::Receiver<()>,
     tx: mpsc::UnboundedSender<RestartEvent>,
     generation: u64,
+    reported: Arc<AtomicBool>,
 }
 
-/// The restart task: boot, read, report. Never panics on a closed channel,
-/// and never leaves an engine nobody owns running.
+/// The text of a panic's payload, for the notice that reports it.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "an internal error occurred".to_string())
+}
+
+/// The restart task: boot, read, report. Always reports — a panic in the
+/// work is reported as a failure, or the modal would never end — never
+/// panics on a closed channel, and never leaves an engine nobody owns
+/// running.
 async fn run(job: Job) {
-    let Job { boot, command, kind, session_id, timeout, read_bound, cancel, tx, generation } = job;
+    let Job { boot, command, kind, session_id, timeout, read_bound, cancel, tx, generation, reported } =
+        job;
     let stop = stop_signal(cancel, timeout);
     let phases = tx.clone();
     let observer = Box::new(move |status| {
         let _ = phases.send(RestartEvent::Phase { generation, status });
     });
     let intent = SessionIntent::Resume(session_id);
-    let result = match boot(command, intent, observer, stop.clone().boxed()).await {
-        Ok(booted) => read_replacement(kind, booted, read_bound, stop, &tx, generation).await,
-        Err(error) => Err(error),
+    let work = {
+        let tx = tx.clone();
+        async move {
+            match boot(command, intent, observer, stop.clone().boxed()).await {
+                Ok(booted) => read_replacement(kind, booted, read_bound, stop, &tx, generation).await,
+                Err(error) => Err(error),
+            }
+        }
     };
+    // A panic unwinds through whatever it owned, an engine included, and
+    // dropping an engine kills its child.
+    let result = match AssertUnwindSafe(work).catch_unwind().await {
+        Ok(result) => result,
+        Err(payload) => Err(BootError::Internal(panic_message(&*payload))),
+    };
+    reported.store(true, Ordering::SeqCst);
     if let Err(mpsc::error::SendError(RestartEvent::Finished { result: Ok(replacement), .. })) =
         tx.send(RestartEvent::Finished { generation, result })
     {
@@ -285,6 +327,18 @@ impl App {
             );
             return false;
         }
+        // A restart replaces the engine a running turn is streaming from, and
+        // while one runs Esc cancels the restart rather than the turn.
+        if self.state.is_busy() || self.turn.is_some() {
+            self.notice(
+                format!(
+                    "A turn is running. Wait for it to finish (or /interrupt it) before {}.",
+                    kind.refused_during_a_turn()
+                ),
+                NoticeLevel::Warning,
+            );
+            return false;
+        }
         // Before the spawn, not after it: a sign-out's transaction is
         // uncancellable and runs on its own task, so a child started while it
         // is in flight is a child holding a credential about to be deleted.
@@ -294,6 +348,7 @@ impl App {
         let (cancel, cancelled) = oneshot::channel();
         self.restarts.next_generation += 1;
         let generation = self.restarts.next_generation;
+        let reported = Arc::new(AtomicBool::new(false));
         let handle = tokio::spawn(run(Job {
             boot: Arc::clone(&self.restart_boot),
             command: self.engine_command.clone(),
@@ -304,6 +359,7 @@ impl App {
             cancel: cancelled,
             tx: self.restarts.tx.clone(),
             generation,
+            reported: Arc::clone(&reported),
         }));
         self.restart = Some(Restart {
             kind,
@@ -311,6 +367,7 @@ impl App {
             progress: Progress::new(kind.title(), boot::PHASE_STARTING),
             cancel: Some(cancel),
             handle,
+            reported,
             generation,
             advanced_at: std::time::Instant::now(),
         });
@@ -336,7 +393,7 @@ impl App {
             }
             RestartEvent::Finished { generation, result } if current != Some(generation) => {
                 if let Ok(replacement) = result {
-                    tokio::spawn(replacement.booted.engine.shutdown(Duration::ZERO));
+                    self.retire_engine(replacement.booted.engine, Duration::ZERO);
                 }
             }
             RestartEvent::Finished { result, .. } => {
@@ -347,7 +404,7 @@ impl App {
                 let cancelled = restart.cancel.is_none();
                 match result {
                     Ok(replacement) if cancelled => {
-                        tokio::spawn(replacement.booted.engine.shutdown(self.shutdown_grace));
+                        self.retire_engine(replacement.booted.engine, self.shutdown_grace);
                         self.report_stopped(restart.kind, StopReason::Cancelled);
                     }
                     Ok(replacement) => {
@@ -369,7 +426,7 @@ impl App {
         // sign-in or sign-out began would be a live engine on a credential
         // that is being changed.
         if self.auth.is_active() {
-            tokio::spawn(booted.engine.shutdown(self.shutdown_grace));
+            self.retire_engine(booted.engine, self.shutdown_grace);
             let doing = match kind {
                 RestartKind::Reload => "plugins were being reloaded",
                 RestartKind::Resume => "the session was being resumed",
@@ -397,6 +454,12 @@ impl App {
         }
         if let Some(effort) = effort {
             self.remember_effort(effort.current);
+        } else {
+            // Unread: the old engine's label would describe a process that
+            // is no longer running, as `refresh_effort` also decides.
+            self.session_effort = None;
+            self.state.effort = None;
+            self.dirty = true;
         }
         match (kind, plugins) {
             (RestartKind::Reload, Some(Ok(loaded))) => {
@@ -466,17 +529,19 @@ impl App {
     }
 
     /// Part of the teardown: a restart still running is cancelled and awaited
-    /// until `deadline`, then aborted — dropping the task drops the engine,
-    /// whose child is killed on drop. A replacement that finished but was
-    /// never handled goes the same way: the loop's receiver is gone by now,
-    /// so the task's own send fails and it shuts the engine down, or the
-    /// queued event is dropped with its engine.
+    /// — for at most [`CLOSE_BOUND`], so the engines the application owns
+    /// keep their share of `deadline` — then aborted: dropping the task drops
+    /// the engine, whose child is killed on drop. A replacement that finished
+    /// but was never handled goes the same way: the loop's receiver is gone
+    /// by now, so the task's own send fails and it shuts the engine down, or
+    /// the queued event is dropped with its engine.
     pub(in crate::app) async fn close_restart(&mut self, deadline: tokio::time::Instant) {
         let Some(mut restart) = self.restart.take() else { return };
         if let Some(cancel) = restart.cancel.take() {
             let _ = cancel.send(());
         }
-        if tokio::time::timeout_at(deadline, &mut restart.handle).await.is_err() {
+        let bound = deadline.min(tokio::time::Instant::now() + CLOSE_BOUND);
+        if tokio::time::timeout_at(bound, &mut restart.handle).await.is_err() {
             restart.handle.abort();
             let _ = restart.handle.await;
         }
@@ -496,9 +561,21 @@ impl App {
         true
     }
 
-    /// Advances the progress spinner when its frame is due.
+    /// Advances the progress spinner when its frame is due — and ends a
+    /// restart whose task is gone without having reported, which would
+    /// otherwise hold the modal, Esc and every command forever.
     pub(in crate::app) fn tick_restart(&mut self) {
         let Some(restart) = self.restart.as_mut() else { return };
+        if restart.handle.is_finished() && !restart.reported.load(Ordering::SeqCst) {
+            let kind = restart.kind;
+            self.restart = None;
+            self.critical_dirty = true;
+            self.report_restart_failure(
+                kind,
+                BootError::Internal("the restart task ended without reporting".into()),
+            );
+            return;
+        }
         if restart.advanced_at.elapsed() >= FRAME {
             restart.progress.advance();
             restart.advanced_at = std::time::Instant::now();

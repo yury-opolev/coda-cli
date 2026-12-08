@@ -136,7 +136,7 @@ type Wire = Arc<Mutex<Vec<String>>>;
 /// A started replacement: a real child (so ownership and shutdown are real)
 /// and an in-process peer answering the post-boot reads.
 #[cfg(windows)]
-async fn fake_booted(command: coda_client::EngineCommand) -> (crate::api::boot::Booted, Wire) {
+async fn fake_booted(command: coda_client::EngineCommand, effort: bool) -> (crate::api::boot::Booted, Wire) {
     use coda_proto::{encode_frame, FrameDecoder};
     let (engine, _child_inbound) = coda_client::Engine::spawn(command).expect("a child starts");
     let (client_side, server_side) = tokio::io::duplex(256 * 1024);
@@ -162,9 +162,11 @@ async fn fake_booted(command: coda_client::EngineCommand) -> (crate::api::boot::
                 recorder.lock().unwrap().push(method.to_owned());
                 let result = match method {
                     "session/models" => json!({ "models": [], "model": null }),
-                    "model/reasoningCapability" => {
+                    "model/reasoningCapability" if effort => {
                         json!({ "supported": true, "levels": ["low", "high"], "current": "high" })
                     }
+                    // Not a capability: the read fails.
+                    "model/reasoningCapability" => json!("unreadable"),
                     "plugins/list" => json!({
                         "plugins": [{ "name": "demo", "version": "1.0.0", "enabled": true }],
                         "errors": []
@@ -214,6 +216,16 @@ fn sleeping() -> coda_client::EngineCommand {
 /// running `command`.
 #[cfg(windows)]
 fn succeeding_booter(command: coda_client::EngineCommand, wire: Arc<Mutex<Option<Wire>>>) -> Booter {
+    booter_answering(command, wire, true)
+}
+
+/// As [`succeeding_booter`]; `effort: false` makes the effort read fail.
+#[cfg(windows)]
+fn booter_answering(
+    command: coda_client::EngineCommand,
+    wire: Arc<Mutex<Option<Wire>>>,
+    effort: bool,
+) -> Booter {
     Arc::new(move |_, _, mut observer, _stop| {
         let command = command.clone();
         let wire = Arc::clone(&wire);
@@ -221,7 +233,7 @@ fn succeeding_booter(command: coda_client::EngineCommand, wire: Arc<Mutex<Option
             observer(Status::new(crate::api::boot::PHASE_STARTING));
             tokio::time::sleep(Duration::from_millis(300)).await;
             observer(Status::new(crate::api::boot::PHASE_OPENING));
-            let (booted, asked) = fake_booted(command).await;
+            let (booted, asked) = fake_booted(command, effort).await;
             *wire.lock().unwrap() = Some(asked);
             Ok(booted)
         }
@@ -346,6 +358,7 @@ async fn a_timeout_stops_the_replacement_and_keeps_everything() {
     let app = &mut harness.app;
     let mut events = app.restarts.take_events();
     app.apply(UiEvent::Submitted { text: "keep me".into() });
+    app.apply(UiEvent::TurnFinished { interrupted: false, error: None });
     app.engine_command = holding(&held);
     app.restart_timeout = Duration::from_millis(500);
     assert!(app.start_restart(RestartKind::Reload, "s1".into()));
@@ -370,6 +383,7 @@ async fn a_failing_engine_is_reported_and_nothing_changes() {
     let app = &mut harness.app;
     let mut events = app.restarts.take_events();
     app.apply(UiEvent::Submitted { text: "keep me".into() });
+    app.apply(UiEvent::TurnFinished { interrupted: false, error: None });
     app.engine_command = coda_client::EngineCommand::new("powershell.exe")
         .arg("-NoProfile")
         .arg("-NonInteractive")
@@ -393,6 +407,7 @@ async fn a_successful_reload_adopts_the_new_engine_and_reports_its_plugins() {
     let app = &mut harness.app;
     let mut events = app.restarts.take_events();
     app.apply(UiEvent::Submitted { text: "old conversation".into() });
+    app.apply(UiEvent::TurnFinished { interrupted: false, error: None });
     let wire = Arc::new(Mutex::new(None));
     app.restart_boot = succeeding_booter(sleeping(), Arc::clone(&wire));
     assert!(app.start_restart(RestartKind::Reload, "s1".into()));
@@ -436,9 +451,9 @@ async fn prompts_and_engine_commands_are_refused_while_restarting() {
     let mut harness = harness();
     harness.app.restart_boot = stoppable_booter();
     assert!(harness.app.start_restart(RestartKind::Reload, "s1".into()));
-    let generation_before = harness.app.restart.as_ref().map(|r| r.progress.started);
+    let started_at = harness.app.restart.as_ref().map(|r| r.progress.started);
 
-    for text in ["hello", "/resume 1", "/plugin reload", "/login", "!echo hi"] {
+    for text in ["hello", "/resume 1", "/plugin reload", "/login"] {
         let before = notices(&harness.app).len();
         harness.app.composer.set_text(text);
         harness.app.submit().await;
@@ -454,7 +469,14 @@ async fn prompts_and_engine_commands_are_refused_while_restarting() {
         !calls.iter().any(|c| c == "session/prompt" || c == "session/listSessions"),
         "{calls:?}"
     );
-    assert!(!harness.app.shell_jobs.is_running(), "no shell command started");
+
+    // A `!` command never touches the engine, so it is not refused.
+    let refusals = |app: &App| notices(app).iter().filter(|n| n.contains("is in progress")).count();
+    let before = refusals(&harness.app);
+    harness.app.composer.set_text("!echo hi");
+    harness.app.submit().await;
+    assert_eq!(refusals(&harness.app), before, "{:?}", notices(&harness.app));
+    assert_eq!(harness.app.composer.text(), "", "the command was taken and run");
 
     let before = notices(&harness.app).len();
     harness
@@ -462,7 +484,7 @@ async fn prompts_and_engine_commands_are_refused_while_restarting() {
         .surface_action(crate::surface::SurfaceAction::ResumeSession("x".into()))
         .await;
     assert_eq!(notices(&harness.app).len(), before + 1);
-    assert_eq!(harness.app.restart.as_ref().map(|r| r.progress.started), generation_before);
+    assert_eq!(harness.app.restart.as_ref().map(|r| r.progress.started), started_at);
     assert_eq!(harness.app.restart.as_ref().unwrap().kind, RestartKind::Reload);
 
     // Reading stays available.
@@ -510,6 +532,7 @@ async fn a_failed_resume_says_what_failed_and_that_nothing_changed() {
     let app = &mut harness.app;
     let mut events = app.restarts.take_events();
     app.apply(UiEvent::Submitted { text: "keep me".into() });
+    app.apply(UiEvent::TurnFinished { interrupted: false, error: None });
     app.restart_boot =
         Arc::new(|_, _, _, _| async { Err(BootError::NotFound("gone".into())) }.boxed());
     app.resume_to_session("gone".into()).await;
@@ -530,6 +553,7 @@ async fn a_sign_in_started_during_the_boot_discards_the_replacement() {
     let mut events = app.restarts.take_events();
     app.shutdown_grace = Duration::ZERO;
     app.apply(UiEvent::Submitted { text: "keep me".into() });
+    app.apply(UiEvent::TurnFinished { interrupted: false, error: None });
     let wire = Arc::new(Mutex::new(None));
     app.restart_boot = succeeding_booter(holding(&held), wire);
     assert!(app.start_restart(RestartKind::Reload, "s1".into()));
@@ -547,11 +571,12 @@ async fn a_sign_in_started_during_the_boot_discards_the_replacement() {
 }
 
 #[tokio::test]
-async fn a_cancel_that_loses_the_race_to_success_still_changes_nothing() {
+async fn a_cancel_racing_a_late_boot_failure_is_reported_as_a_cancel() {
     let mut harness = harness();
     let app = &mut harness.app;
     let mut events = app.restarts.take_events();
     app.apply(UiEvent::Submitted { text: "keep me".into() });
+    app.apply(UiEvent::TurnFinished { interrupted: false, error: None });
     // A boot that ignores the stop signal and fails late, like one finishing
     // just as the key is pressed.
     app.restart_boot = Arc::new(|_, _, _, _| {
@@ -624,4 +649,148 @@ async fn swapping_in_the_replacement_does_not_wait_for_the_old_engine() {
     let _ = exit;
     assert!(released(&old).await, "the old engine is stopped by the teardown");
     assert!(released(&new).await, "the adopted engine is stopped by the teardown");
+}
+
+#[tokio::test]
+async fn a_panicking_restart_ends_with_an_error_and_nothing_changes() {
+    let mut harness = harness();
+    let app = &mut harness.app;
+    let mut events = app.restarts.take_events();
+    app.apply(UiEvent::Submitted { text: "keep me".into() });
+    app.apply(UiEvent::TurnFinished { interrupted: false, error: None });
+    app.restart_boot = Arc::new(|_, _, _, _| async { panic!("boom") }.boxed());
+    assert!(app.start_restart(RestartKind::Reload, "s1".into()));
+    drive_to_finish(app, &mut events, Duration::from_secs(5)).await;
+    assert!(app.restart.is_none(), "the modal is gone");
+    let errors = notices_at(app, NoticeLevel::Error).join("\n");
+    assert!(errors.contains("failed unexpectedly: boom"), "{errors}");
+    assert!(errors.contains("Nothing was changed; the current engine keeps running."), "{errors}");
+    assert!(keeps(app, "keep me"));
+    current_engine_answers(app).await;
+}
+
+#[tokio::test]
+async fn a_restart_task_gone_without_reporting_is_ended_on_the_next_tick() {
+    let mut harness = harness();
+    let app = &mut harness.app;
+    app.restart_boot = stoppable_booter();
+    assert!(app.start_restart(RestartKind::Resume, "s2".into()));
+    app.restart.as_ref().unwrap().handle.abort();
+    for _ in 0..200 {
+        if app.restart.as_ref().unwrap().handle.is_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    app.tick_restart();
+    assert!(app.restart.is_none(), "the modal is gone");
+    let errors = notices_at(app, NoticeLevel::Error).join("\n");
+    assert!(errors.contains("Could not resume the session"), "{errors}");
+    assert!(errors.contains("Nothing was changed; the current engine keeps running."), "{errors}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_cancel_that_loses_the_race_to_a_successful_boot_retires_the_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = dir.path().join("held.bin");
+    let mut harness = harness();
+    let app = &mut harness.app;
+    let mut events = app.restarts.take_events();
+    app.shutdown_grace = Duration::ZERO;
+    app.apply(UiEvent::Submitted { text: "keep me".into() });
+    app.apply(UiEvent::TurnFinished { interrupted: false, error: None });
+    // Succeeds whatever the stop signal says, like a boot finishing just as
+    // the key is pressed.
+    app.restart_boot = succeeding_booter(holding(&held), Arc::new(Mutex::new(None)));
+    assert!(app.start_restart(RestartKind::Reload, "s1".into()));
+    let finished = loop {
+        match next_event(&mut events, Duration::from_secs(30)).await {
+            phase @ RestartEvent::Phase { .. } => app.on_restart_event(phase),
+            finished => break finished,
+        }
+    };
+    assert!(matches!(&finished, RestartEvent::Finished { result: Ok(_), .. }));
+    wait_until_held(&held).await;
+
+    app.on_key(key(KeyCode::Esc, KeyModifiers::NONE)).await;
+    app.on_restart_event(finished);
+    assert!(app.restart.is_none());
+    assert!(app.restarted.is_none(), "nothing was adopted");
+    assert!(keeps(app, "keep me"));
+    let said = notices_at(app, NoticeLevel::Info).join("\n");
+    assert!(said.contains("Cancelled reloading plugins"), "{said}");
+    assert!(!app.retiring.is_empty(), "the replacement is stopped where the teardown waits for it");
+
+    let _ = app.finish(Ok(()), std::time::Instant::now()).await;
+    assert!(released(&held).await, "the replacement process is gone");
+}
+
+#[tokio::test]
+async fn resume_is_refused_during_a_turn() {
+    let mut harness = harness();
+    let app = &mut harness.app;
+    app.restart_boot = stoppable_booter();
+    app.apply(UiEvent::Submitted { text: "work".into() });
+    assert!(app.state.is_busy());
+    app.resume_to_session("other".into()).await;
+    assert!(app.restart.is_none(), "no restart started");
+    let warned = notices_at(app, NoticeLevel::Warning).join("\n");
+    assert!(
+        warned.contains(
+            "A turn is running. Wait for it to finish (or /interrupt it) before resuming a session."
+        ),
+        "{warned}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn an_unreadable_effort_clears_the_previous_engines_label() {
+    let mut harness = harness();
+    let app = &mut harness.app;
+    let mut events = app.restarts.take_events();
+    app.remember_effort(Some("low".into()));
+    app.restart_boot = booter_answering(sleeping(), Arc::new(Mutex::new(None)), false);
+    assert!(app.start_restart(RestartKind::Reload, "s1".into()));
+    drive_to_finish(app, &mut events, Duration::from_secs(10)).await;
+    assert!(app.restarted.is_some(), "the replacement was adopted");
+    assert_eq!(app.state.effort, None);
+    assert_eq!(app.session_effort, None);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn signing_in_without_an_engine_still_waits_for_replaced_engines() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = dir.path().join("held.bin");
+    let mut harness = harness();
+    let app = &mut harness.app;
+    app.shutdown_grace = Duration::ZERO;
+    let (engine, _inbound) = coda_client::Engine::spawn(holding(&held)).expect("a child starts");
+    wait_until_held(&held).await;
+    app.retiring.push(tokio::spawn(async move {
+        let _ = engine.shutdown(Duration::from_secs(60)).await;
+    }));
+    app.set_engine_connected(false);
+    let stopped = app.stop_engine_for_auth("Signing in");
+    assert!(app.retiring.is_empty(), "the sign-in owns them now");
+    tokio::time::timeout(Duration::from_secs(10), stopped)
+        .await
+        .expect("bounded by the grace");
+    assert!(released(&held).await, "stopped before the credential changes");
+}
+
+#[tokio::test]
+async fn exiting_bounds_the_wait_for_a_restart_that_ignores_its_cancel() {
+    let mut harness = harness();
+    let app = &mut harness.app;
+    app.shutdown_grace = Duration::from_secs(30);
+    app.restart_boot = Arc::new(|_, _, _, _| std::future::pending().boxed());
+    assert!(app.start_restart(RestartKind::Reload, "s1".into()));
+    let exit = tokio::time::timeout(Duration::from_secs(10), app.finish(Ok(()), std::time::Instant::now()))
+        .await
+        .expect("the teardown does not wait out the whole grace for the restart");
+    assert!(exit.outcome.is_ok(), "{:?}", exit.outcome);
+    assert!(app.restart.is_none());
 }

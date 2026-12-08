@@ -424,12 +424,6 @@ impl App {
     /// loop behind a progress box; the outcome — the loaded plugins, or why
     /// nothing changed — is reported when it finishes (`app/restart.rs`).
     async fn plugin_reload(&mut self) {
-        if self.state.is_busy() || self.turn.is_some() {
-            return self.notice(
-                "A turn is running. Wait for it to finish (or /interrupt it) before /plugin reload.",
-                NoticeLevel::Warning,
-            );
-        }
         let Some(session_id) = self.state.session_id.clone() else {
             return self.notice(
                 "There is no session to reload: /plugin reload restarts the engine on the current \

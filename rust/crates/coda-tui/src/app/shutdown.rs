@@ -83,9 +83,15 @@ async fn drive_shutdown(
             exit.outcome = combine(exit.outcome, feedback_error.map_or(Ok(()), Err));
             exit
         }
-        Driven::Cancelled { .. } => InteractiveExit {
+        // Unreachable: `classify` never cancels, because shutdown cannot be
+        // cancelled. Were it reached, the cleanup — and the summary it builds
+        // — would already have been dropped, so only the error is left.
+        Driven::Cancelled { feedback_error } => InteractiveExit {
             summary: None,
-            outcome: Err(anyhow!("shutdown feedback was cancelled")),
+            outcome: combine(
+                Err(anyhow!("shutdown was cancelled before cleanup finished")),
+                feedback_error.map_or(Ok(()), Err),
+            ),
         },
     }
 }
