@@ -366,6 +366,10 @@ pub struct App {
     /// it belonged to `main`, so the credential it was using was deleted while
     /// its process was still running and spending it.
     owned_engine: Option<Engine>,
+    /// Engines a restart replaced, still being stopped on their own tasks so
+    /// the swap never waits for them. Awaited by the teardown and before a
+    /// credential change, like the owned engine itself.
+    retiring: Vec<tokio::task::JoinHandle<()>>,
     /// Whether an engine is believed to be answering.
     ///
     /// Cleared by a deliberate disconnection so the loop stops reading a

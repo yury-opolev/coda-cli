@@ -597,3 +597,31 @@ async fn exiting_during_a_restart_stops_the_replacement() {
     assert!(app.restart.is_none());
     assert!(released(&held).await, "the replacement process is gone");
 }
+
+/// Swapping the replacement in must not wait for the previous engine to go
+/// away: a busy old engine (MCP servers closing, a slow flush) froze the
+/// screen for up to the shutdown grace right after a successful reload.
+#[cfg(windows)]
+#[tokio::test]
+async fn swapping_in_the_replacement_does_not_wait_for_the_old_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.bin");
+    let new = dir.path().join("new.bin");
+    let mut harness = harness();
+    let app = &mut harness.app;
+    let (previous, _) = coda_client::Engine::spawn(holding(&old)).expect("old engine");
+    let (replacement, replacement_inbound) = coda_client::Engine::spawn(holding(&new)).expect("new engine");
+    wait_until_held(&old).await;
+    wait_until_held(&new).await;
+    app.owned_engine = Some(previous);
+    app.restarted = Some((replacement, replacement_inbound));
+    let (_tx, mut inbound) = mpsc::unbounded_channel();
+    tokio::time::timeout(Duration::from_millis(500), app.swap_in_restarted(&mut inbound))
+        .await
+        .expect("the swap returns without waiting for the old engine to exit");
+    assert!(app.owned_engine.is_some() && app.restarted.is_none());
+    let exit = app.finish(Ok(()), std::time::Instant::now()).await;
+    let _ = exit;
+    assert!(released(&old).await, "the old engine is stopped by the teardown");
+    assert!(released(&new).await, "the adopted engine is stopped by the teardown");
+}

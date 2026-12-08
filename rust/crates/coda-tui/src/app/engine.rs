@@ -481,7 +481,13 @@ impl App {
         self.abandon_settle(false);
         *inbound = next_inbound;
         if let Some(previous) = self.owned_engine.replace(engine) {
-            let _ = previous.shutdown(super::SHUTDOWN_GRACE).await;
+            // Stopped on its own task: an old engine closing its MCP servers
+            // or flushing its session must not freeze the screen that has
+            // just shown the restart succeeding.
+            self.retiring.retain(|handle| !handle.is_finished());
+            self.retiring.push(tokio::spawn(async move {
+                let _ = previous.shutdown(super::SHUTDOWN_GRACE).await;
+            }));
         }
     }
 

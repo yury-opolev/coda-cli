@@ -1014,6 +1014,8 @@ impl App {
         // process started.
         let staged = self.restarted.take().map(|(engine, _)| engine);
         let owned = self.owned_engine.take();
+        // Replaced engines still stopping hold the same credential.
+        let retiring = std::mem::take(&mut self.retiring);
 
         let instance = self.view.engine_instance_id().map(str::to_string);
         self.pending.decline_live(instance.as_deref());
@@ -1037,6 +1039,7 @@ impl App {
             for engine in [staged, owned].into_iter().flatten() {
                 let _ = engine.shutdown(grace).await;
             }
+            super::serve::await_retiring(retiring, tokio::time::Instant::now() + grace).await;
         })
     }
 
