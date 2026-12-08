@@ -20,6 +20,14 @@ impl App {
             return;
         }
         let pastes = std::mem::take(&mut self.pastes_since_submit);
+        // Never queued behind a restart: the engine it would reach is about to
+        // change or be confirmed, and a silently held prompt is a surprise. A
+        // `!` command never touches the engine, so it runs regardless.
+        if shell::parse(&text).is_none() && self.restart_blocked("your message or command") {
+            self.composer.set_text(text);
+            self.pastes_since_submit = pastes;
+            return;
+        }
         // A `!` command never touches the engine and no longer blocks this
         // task, so it runs now even while engine-bound actions are held.
         // Slash commands are all held: most of them talk to the engine.

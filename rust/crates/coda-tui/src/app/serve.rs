@@ -1474,13 +1474,16 @@ impl App {
     ) -> Result<()> {
         let staged = self.restarted.take().map(|(engine, _)| engine);
         let owned = self.owned_engine.take();
-        let results = futures::future::join_all(
-            [staged, owned]
-                .into_iter()
-                .flatten()
-                .map(|engine| engine.shutdown_until(deadline)),
-        )
-        .await;
+        let retiring = std::mem::take(&mut self.retiring);
+        let (results, ()) = tokio::join!(
+            futures::future::join_all(
+                [staged, owned]
+                    .into_iter()
+                    .flatten()
+                    .map(|engine| engine.shutdown_until(deadline)),
+            ),
+            await_retiring(retiring, deadline),
+        );
         let errors: Vec<String> = results
             .into_iter()
             .filter_map(Result::err)
@@ -1712,6 +1715,10 @@ impl App {
             show_history_paging_notice: false,
             engine_command: command,
             restarted: None,
+            restart: None,
+            restarts: Default::default(),
+            restart_timeout: super::restart::RESTART_TIMEOUT,
+            restart_boot: super::restart::default_booter(),
             pending_finish: None,
             staged_images: Vec::new(),
             reviewed_approvals: Default::default(),
@@ -1729,6 +1736,7 @@ impl App {
             scrollbar: Default::default(),
             header_id_selected: false,
             owned_engine: None,
+            retiring: Vec::new(),
             engine_connected: true,
             auth: super::auth::AuthState::new(),
             auth_port: crate::local::auth::AuthPort::profile(),
@@ -1736,6 +1744,23 @@ impl App {
             shell_jobs: Default::default(),
             mcp_auth: Default::default(),
             link_effects: Box::new(super::link::SystemLinkEffects),
+        }
+    }
+}
+
+/// Waits for engines a restart replaced to finish stopping, until `deadline`
+/// plus the one-second termination allowance `Engine::shutdown_until` also
+/// takes. A task still running then is aborted, which drops its engine and
+/// with it kills the child.
+pub(in crate::app) async fn await_retiring(
+    retiring: Vec<tokio::task::JoinHandle<()>>,
+    deadline: tokio::time::Instant,
+) {
+    let limit = deadline + std::time::Duration::from_secs(1);
+    for mut handle in retiring {
+        if tokio::time::timeout_at(limit, &mut handle).await.is_err() {
+            handle.abort();
+            let _ = handle.await;
         }
     }
 }
@@ -3020,8 +3045,17 @@ pub(in crate::app) mod tests {
         let before = app.state.transcript.len();
 
         // The harness's engine command names a binary that does not exist, so
-        // this is the real failure path: `boot` cannot start it.
+        // this is the real failure path: `boot` cannot start it. The restart
+        // runs off the loop; its outcome is handled as the loop would.
+        let mut events = app.restarts.take_events();
         app.resume_to_session("no-such-session".into()).await;
+        while app.restart.is_some() {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+                .await
+                .expect("the restart reports")
+                .expect("the channel is open");
+            app.on_restart_event(event);
+        }
 
         assert!(
             app.state.transcript.blocks().iter().any(

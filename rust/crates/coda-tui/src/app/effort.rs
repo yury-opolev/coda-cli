@@ -65,7 +65,7 @@ impl App {
         self.reload_browser_with_status(status).await;
     }
 
-    fn remember_effort(&mut self, current: Option<String>) {
+    pub(super) fn remember_effort(&mut self, current: Option<String>) {
         let label = current.unwrap_or_else(|| "auto".into());
         self.session_effort = Some(label.clone());
         self.state.effort = Some(label);

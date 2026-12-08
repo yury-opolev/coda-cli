@@ -380,14 +380,20 @@ async fn reload_is_refused_during_a_turn_and_otherwise_restarts_on_this_session(
     let mut fx = Fixture::new(AccessMode::TrustedLocal, false, false);
     fx.harness.app.state.session_id = Some("s1".into());
     fx.harness.app.output("earlier conversation".to_string());
+    let mut events = fx.harness.app.restarts.take_events();
     fx.run("/plugin reload").await;
-    let said = fx.said();
-    assert!(
-        said.contains("Restarting the engine to load plugin changes; this conversation is kept."),
-        "{said}"
-    );
+    let restart = fx.harness.app.restart.as_ref().expect("the restart runs off the loop");
+    assert_eq!(restart.session_id, "s1");
     // The engine command here is never spawned: the restart fails, says so,
     // and leaves the conversation alone.
+    while fx.harness.app.restart.is_some() {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .expect("the restart reports")
+            .expect("the channel is open");
+        fx.harness.app.on_restart_event(event);
+    }
+    let said = fx.said();
     assert!(
         fx.errors().iter().any(|e| e.contains("Could not restart the engine")),
         "{said}"
@@ -413,19 +419,7 @@ async fn reload_is_refused_without_a_word_of_restarting_during_a_sign_in() {
     assert!(said.contains("sign-in or sign-out is in progress"), "{said}");
     assert!(!said.contains("Restarting the engine"), "{said}");
     assert!(fx.harness.app.restarted.is_none(), "an engine was started anyway");
-}
-
-/// The success path needs a real engine that `boot` can initialize on a
-/// saved session, which this harness cannot spawn; what runs after the
-/// adoption — and so survives the screen being cleared — is tested here.
-#[tokio::test]
-async fn after_a_reload_the_report_survives_the_cleared_screen() {
-    let mut fx = Fixture::new(AccessMode::TrustedLocal, false, false);
-    fx.harness.app.output("before the reload".to_string());
-    fx.harness.app.apply(UiEvent::Cleared);
-    fx.harness.app.report_reloaded_plugins().await;
-    let said = outputs(&fx.harness.app);
-    assert_eq!(said, vec!["Reloaded; the new engine loaded no plugins.".to_string()]);
+    assert!(fx.harness.app.restart.is_none(), "a restart was started anyway");
 }
 
 /// The review records the keys shown; `--yes` sends exactly those, so a

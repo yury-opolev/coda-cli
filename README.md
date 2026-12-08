@@ -201,7 +201,11 @@ TUI, the command line, serve clients and the assistant all behave the same:
 - **TUI:** `/marketplace add <owner/repo | git-url | dir>`, `/plugin install <name>@<marketplace>`
   (or a git URL / directory), `/plugin list | info | enable | disable | update | remove`,
   `/plugin approve <name>` then `/plugin approve <name> --yes`, and `/plugin reload` to start a new
-  engine on the same conversation.
+  engine on the same conversation. The reload (like `/resume`) runs in the background behind a
+  progress box with a spinner, the current phase and the elapsed time; the screen keeps redrawing
+  and scrolling works, prompts and engine-changing commands are refused until it ends (`!` shell
+  commands still run), and Esc or Ctrl+C cancels it — the half-started engine is stopped and the
+  current engine and conversation are kept. Neither starts while a turn is running.
 - **Command line:** `coda plugin list | install | enable | disable | update | remove | approve`
   and `coda plugin marketplace add <id> --git <url|owner/repo> | --path <dir>`, `list`, `update`,
   `remove`.

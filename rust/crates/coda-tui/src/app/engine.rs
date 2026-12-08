@@ -481,8 +481,20 @@ impl App {
         self.abandon_settle(false);
         *inbound = next_inbound;
         if let Some(previous) = self.owned_engine.replace(engine) {
-            let _ = previous.shutdown(super::SHUTDOWN_GRACE).await;
+            // Stopped on its own task: an old engine closing its MCP servers
+            // or flushing its session must not freeze the screen that has
+            // just shown the restart succeeding.
+            self.retire_engine(previous, super::SHUTDOWN_GRACE);
         }
+    }
+
+    /// Stops `engine` on its own task, tracked in `retiring` so the teardown
+    /// and a sign-in or sign-out wait for it rather than leave it running.
+    pub(in crate::app) fn retire_engine(&mut self, engine: coda_client::Engine, grace: std::time::Duration) {
+        self.retiring.retain(|handle| !handle.is_finished());
+        self.retiring.push(tokio::spawn(async move {
+            let _ = engine.shutdown(grace).await;
+        }));
     }
 
     /// Whether an action that would start an engine may run right now.
@@ -499,6 +511,10 @@ impl App {
     /// here: that one is the transaction's authorized continuation, started
     /// after the commit landed and told explicitly which account to use.
     pub(in crate::app) fn engine_start_allowed(&mut self, what: &str) -> bool {
+        // A restart already starting an engine: a second would race it.
+        if self.restart_blocked(&what.to_lowercase()) {
+            return false;
+        }
         if !self.auth.is_active() {
             return true;
         }

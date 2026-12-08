@@ -2,19 +2,15 @@
 
 use std::future::Future;
 use std::io;
-use std::time::Duration;
 
-use anyhow::{Context, Result};
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use anyhow::{anyhow, Result};
+use crossterm::event::Event;
 use futures::{Stream, StreamExt};
-use ratatui::layout::{Alignment, Rect};
-use ratatui::text::Line;
-use ratatui::widgets::Paragraph;
 
 use crate::exit::InteractiveExit;
-use crate::render::glyphs;
+use crate::lifecycle::{self, Control, Driven, Progress};
 use crate::terminal::TerminalGuard;
-use coda_render::theme::{Role, Theme};
+use coda_render::theme::Theme;
 
 pub(super) fn combine<T>(outcome: Result<T>, cleanup: Result<()>) -> Result<T> {
     match (outcome, cleanup) {
@@ -36,81 +32,67 @@ pub(super) async fn feedback(
         Some((crate::terminal::read_event().await, ()))
     })
     .boxed();
-    drive(cleanup, events, |frame, acknowledged| {
+    let mut progress = Progress::new("Shutting down", "");
+    drive_shutdown(cleanup, events, |frame, acknowledged| {
+        progress.frame = frame;
+        progress.acknowledged = acknowledged;
+        let hint = if acknowledged {
+            "Shutdown is already in progress; waiting for safe cleanup."
+        } else {
+            "Finishing session and stopping engine."
+        };
         guard
             .terminal()
-            .draw(|f| {
-                let area = f.area();
-                let row = Rect::new(area.x, area.y + area.height / 2, area.width, 2);
-                let status = format!(
-                    "{} Shutting down...",
-                    glyphs::SPINNER[frame % glyphs::SPINNER.len()]
-                );
-                let hint = if acknowledged {
-                    "Shutdown is already in progress; waiting for safe cleanup."
-                } else {
-                    "Finishing session and stopping engine."
-                };
-                f.render_widget(
-                    Paragraph::new(vec![Line::from(status), Line::from(hint)])
-                        .style(theme.style(Role::Notification))
-                        .alignment(Alignment::Center),
-                    row,
-                );
-            })
+            .draw(|f| lifecycle::render(f, f.area(), &progress, hint, theme))
             .map(|_| ())
     })
     .await
 }
 
-async fn drive(
+/// Shutdown cannot be cancelled: Ctrl+C is only acknowledged, and cleanup
+/// always runs to completion.
+fn classify(event: &Event) -> Control {
+    match event {
+        Event::Key(key) if lifecycle::is_cancel_key(key, false) => Control::Acknowledge,
+        Event::Resize(..) => Control::Redraw,
+        _ => Control::Ignore,
+    }
+}
+
+async fn drive_shutdown(
     cleanup: impl Future<Output = InteractiveExit>,
-    mut events: impl Stream<Item = io::Result<Event>> + Unpin,
-    mut draw: impl FnMut(usize, bool) -> io::Result<()>,
+    events: impl Stream<Item = io::Result<Event>> + Unpin,
+    draw: impl FnMut(usize, bool) -> io::Result<()>,
 ) -> InteractiveExit {
     let started = std::time::Instant::now();
     coda_diagnostics::record(coda_diagnostics::Event::ShutdownStart);
-    let mut feedback_error = draw(0, false).context("shutdown rendering failed").err();
-    let mut tick = tokio::time::interval(Duration::from_millis(80));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    tick.tick().await;
-    let mut frame = 0;
-    let mut acknowledged = false;
-    let mut input_open = true;
-    tokio::pin!(cleanup);
-    loop {
-        tokio::select! {
-            mut exit = &mut cleanup => {
-                coda_diagnostics::record(coda_diagnostics::Event::ShutdownPhase {
-                    phase: "cleanup",
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    outcome: if exit.outcome.is_ok() { "completed" } else { "failed" },
-                });
-                exit.outcome = combine(exit.outcome, feedback_error.map_or(Ok(()), Err));
-                return exit;
-            }
-            event = events.next(), if input_open => match event {
-                Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release
-                    && key.code == KeyCode::Char('c')
-                    && key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    acknowledged = true;
-                }
-                Some(Ok(_)) => {}
-                Some(Err(error)) => {
-                    input_open = false;
-                    feedback_error.get_or_insert_with(|| anyhow::Error::new(error)
-                        .context("shutdown input failed"));
-                }
-                None => input_open = false,
-            },
-            _ = tick.tick() => {
-                frame += 1;
-                if let Err(error) = draw(frame, acknowledged) {
-                    feedback_error.get_or_insert_with(|| anyhow::Error::new(error)
-                        .context("shutdown rendering failed"));
-                }
-            }
+    match lifecycle::drive("shutdown", cleanup, events, classify, draw).await {
+        Driven::Finished {
+            output: mut exit,
+            feedback_error,
+        } => {
+            coda_diagnostics::record(coda_diagnostics::Event::ShutdownPhase {
+                phase: "cleanup",
+                duration_ms: started.elapsed().as_millis() as u64,
+                outcome: if exit.outcome.is_ok() {
+                    "completed"
+                } else {
+                    "failed"
+                },
+            });
+            exit.outcome = combine(exit.outcome, feedback_error.map_or(Ok(()), Err));
+            exit
         }
+        // Unreachable: `classify` never cancels, because shutdown cannot be
+        // cancelled. Were it reached, the cleanup — and the summary it builds
+        // — would already have been dropped, so only the error is left.
+        Driven::Cancelled { feedback_error } => InteractiveExit {
+            summary: None,
+            outcome: combine(
+                Err(anyhow!("shutdown was cancelled before cleanup finished")),
+                feedback_error.map_or(Ok(()), Err),
+            ),
+        },
     }
 }
 
@@ -118,7 +100,9 @@ async fn drive(
 mod tests {
     use super::*;
     use crate::branding::ExitSummary;
-    use crossterm::event::KeyEvent;
+    use anyhow::Context;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::time::Duration;
 
     #[tokio::test]
     async fn cleanup_keeps_animating_and_only_acknowledges_further_input() {
@@ -143,7 +127,7 @@ mod tests {
         };
         let exit = tokio::time::timeout(
             Duration::from_secs(2),
-            drive(cleanup, input, |frame, ack| {
+            drive_shutdown(cleanup, input, |frame, ack| {
                 frames.push((frame, ack));
                 if frame == 3 {
                     tx.take().unwrap().send(()).unwrap();
@@ -156,13 +140,17 @@ mod tests {
         exit.outcome.expect("cleanup");
         assert!(exit.summary.is_some());
         assert_eq!(frames[0], (0, false), "feedback precedes cleanup polling");
+        assert!(
+            frames.contains(&(0, true)),
+            "Ctrl+C is acknowledged at once: {frames:?}"
+        );
         assert_eq!(frames.last(), Some(&(3, true)));
     }
 
     #[tokio::test]
     async fn a_render_failure_does_not_abandon_cleanup_or_hide_its_original_error() {
         let completed = std::cell::Cell::new(false);
-        let exit = drive(
+        let exit = drive_shutdown(
             async {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 completed.set(true);
@@ -181,8 +169,12 @@ mod tests {
         assert!(completed.get());
         let message = exit.outcome.unwrap_err().to_string();
         assert!(message.contains("original application failure"));
+        assert!(message.contains("shutdown rendering failed"), "{message}");
         assert!(message.contains("draw failed"));
-        assert_eq!(exit.summary.and_then(|s| s.session_id).as_deref(), Some("s1"));
+        assert_eq!(
+            exit.summary.and_then(|s| s.session_id).as_deref(),
+            Some("s1")
+        );
     }
 
     #[tokio::test]
@@ -190,7 +182,7 @@ mod tests {
         let completed = std::cell::Cell::new(false);
         let exit = tokio::time::timeout(
             Duration::from_secs(2),
-            drive(
+            drive_shutdown(
                 async {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     completed.set(true);
@@ -209,7 +201,10 @@ mod tests {
         .await
         .expect("shutdown must finish");
         assert!(completed.get());
-        assert_eq!(exit.summary.and_then(|s| s.session_id).as_deref(), Some("s1"));
+        assert_eq!(
+            exit.summary.and_then(|s| s.session_id).as_deref(),
+            Some("s1")
+        );
         let message = format!("{:#}", exit.outcome.unwrap_err());
         assert!(message.contains("shutdown input failed"), "{message}");
         assert!(message.contains("console read failed"), "{message}");
@@ -217,10 +212,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_render_failure_after_clean_cleanup_is_reported_but_keeps_the_summary() {
-        let exit = drive(
+        let exit = drive_shutdown(
             async {
                 tokio::time::sleep(Duration::from_millis(20)).await;
-                InteractiveExit { summary: Some(ExitSummary::default()), outcome: Ok(()) }
+                InteractiveExit {
+                    summary: Some(ExitSummary::default()),
+                    outcome: Ok(()),
+                }
             },
             futures::stream::pending(),
             |_, _| Err(io::Error::other("draw failed")),

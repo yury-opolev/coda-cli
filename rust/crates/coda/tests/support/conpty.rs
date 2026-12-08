@@ -159,6 +159,14 @@ impl Pty {
         unsafe { WriteFile(self.input, bytes.as_ptr(), bytes.len() as u32, &mut written, std::ptr::null_mut()) };
     }
 
+    /// Resizes the pseudo console, as a terminal window resize would.
+    pub fn resize(&self, cols: i16, rows: i16) {
+        use windows_sys::Win32::System::Console::ResizePseudoConsole;
+        // SAFETY: valid pseudo console handle owned by `self`.
+        let result = unsafe { ResizePseudoConsole(self.console, COORD { X: cols, Y: rows }) };
+        assert_eq!(result, 0, "ResizePseudoConsole failed: {result:#x}");
+    }
+
     /// Everything the console host has emitted so far.
     pub fn output(&self) -> String {
         String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()

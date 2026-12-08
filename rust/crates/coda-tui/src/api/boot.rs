@@ -28,9 +28,12 @@ use coda_boot::SessionIntent;
 use coda_client::{ClientError, Connection, Engine, EngineCommand, Inbound};
 use coda_proto::history::SessionSummaryDto;
 use coda_proto::messages::{self, method, InitializeResult};
+use std::future::Future;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 use super::view::client_capabilities;
+use crate::lifecycle::Status;
 
 /// Why a launch could not open the session it was asked for.
 #[derive(Debug)]
@@ -46,7 +49,27 @@ pub enum BootError {
     NoSessions,
     /// The handshake or a bootstrap RPC failed.
     Rpc(ClientError),
+    /// The caller stopped the boot before it finished; the half-started
+    /// engine has been shut down and reaped.
+    Stopped(StopReason),
+    /// The work starting the engine failed in an unexpected way (a panic);
+    /// any engine it had started has been dropped, which kills its child.
+    Internal(String),
 }
+
+/// Why a caller stopped a boot that had not finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// The user asked to stop (Esc / Ctrl+C).
+    Cancelled,
+    /// The boot ran past the caller's bound.
+    TimedOut(Duration),
+}
+
+/// The phase reported while the engine process is being started.
+pub const PHASE_STARTING: &str = "starting engine";
+/// The phase reported while the session is resolved and the handshake runs.
+pub const PHASE_OPENING: &str = "opening session";
 
 impl std::fmt::Display for BootError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -61,6 +84,18 @@ impl std::fmt::Display for BootError {
             ),
             BootError::NoSessions => write!(f, "No sessions in this directory yet."),
             BootError::Rpc(error) => write!(f, "the engine rejected the handshake: {error}"),
+            BootError::Stopped(StopReason::Cancelled) => {
+                write!(f, "the engine start was cancelled")
+            }
+            BootError::Stopped(StopReason::TimedOut(bound)) if *bound < Duration::from_secs(1) => {
+                write!(f, "the engine did not finish starting within {:.1}s", bound.as_secs_f32())
+            }
+            BootError::Stopped(StopReason::TimedOut(bound)) => {
+                write!(f, "the engine did not finish starting within {}s", bound.as_secs())
+            }
+            BootError::Internal(message) => {
+                write!(f, "the restart failed unexpectedly: {message}")
+            }
         }
     }
 }
@@ -91,11 +126,40 @@ pub async fn boot(
     intent: &SessionIntent,
     client_info: &'static str,
 ) -> Result<Booted, BootError> {
+    boot_observed(command, intent, client_info, &mut |_| {}, std::future::pending()).await
+}
+
+/// The one boot path: [`boot`] with its phases reported to `observer`
+/// ([`PHASE_STARTING`], then [`PHASE_OPENING`]) and stopped when `stop`
+/// resolves first.
+///
+/// A stopped boot shuts the half-started engine down without a grace period
+/// and reaps it before returning, so cancelling or timing out never leaves an
+/// orphan process holding the workspace.
+pub async fn boot_observed(
+    command: EngineCommand,
+    intent: &SessionIntent,
+    client_info: &'static str,
+    observer: &mut (dyn FnMut(Status) + Send),
+    stop: impl Future<Output = StopReason>,
+) -> Result<Booted, BootError> {
+    observer(Status::new(PHASE_STARTING));
     let (engine, inbound) = Engine::spawn(command).map_err(BootError::Spawn)?;
     let connection = engine.connection();
+    observer(Status::new(PHASE_OPENING));
 
-    match resolve_and_initialize(&connection, intent, client_info).await {
-        Ok(opened) => Ok(Booted {
+    let outcome = {
+        // Scoped so the in-flight resolve, which borrows the connection, is
+        // dropped before a stopped engine is shut down.
+        let resolve = resolve_and_initialize(&connection, intent, client_info);
+        tokio::select! {
+            resolved = resolve => Ok(resolved),
+            reason = stop => Err(reason),
+        }
+    };
+
+    match outcome {
+        Ok(Ok(opened)) => Ok(Booted {
             engine,
             inbound,
             connection,
@@ -107,9 +171,13 @@ pub async fn boot(
         // A child left running behind a failed launch is a stray process
         // holding the workspace open, and on Windows it also holds file
         // handles.
-        Err(error) => {
-            let _ = engine.shutdown(std::time::Duration::from_secs(5)).await;
+        Ok(Err(error)) => {
+            let _ = engine.shutdown(Duration::from_secs(5)).await;
             Err(error)
+        }
+        Err(reason) => {
+            let _ = engine.shutdown(Duration::ZERO).await;
+            Err(BootError::Stopped(reason))
         }
     }
 }
@@ -268,5 +336,191 @@ mod tests {
         let error = BootError::NotFound("a\u{1b}[31mb".into());
         let text = error.to_string();
         assert!(!text.contains('\u{1b}'), "an escape sequence reached the terminal: {text:?}");
+    }
+
+    fn recorder(phases: &std::sync::Mutex<Vec<String>>) -> impl FnMut(Status) + Send + '_ {
+        move |status: Status| phases.lock().unwrap().push(status.phase)
+    }
+
+    #[tokio::test]
+    async fn a_spawn_failure_is_reported_before_opening() {
+        let phases = std::sync::Mutex::new(Vec::new());
+        let mut observer = recorder(&phases);
+        let command = EngineCommand::new("coda-no-such-program-for-boot-tests");
+        let result = boot_observed(
+            command,
+            &SessionIntent::New,
+            "coda-test",
+            &mut observer,
+            std::future::pending(),
+        )
+        .await;
+        assert!(matches!(result, Err(BootError::Spawn(_))), "{:?}", result.err());
+        assert_eq!(*phases.lock().unwrap(), vec![PHASE_STARTING.to_string()]);
+    }
+
+    #[test]
+    fn a_stop_reason_reads_as_what_happened() {
+        assert_eq!(
+            BootError::Stopped(StopReason::Cancelled).to_string(),
+            "the engine start was cancelled"
+        );
+        assert_eq!(
+            BootError::Stopped(StopReason::TimedOut(Duration::from_secs(30))).to_string(),
+            "the engine did not finish starting within 30s"
+        );
+        assert_eq!(
+            BootError::Stopped(StopReason::TimedOut(Duration::from_millis(300))).to_string(),
+            "the engine did not finish starting within 0.3s"
+        );
+    }
+
+    #[cfg(windows)]
+    mod hanging {
+        use super::*;
+        use std::path::{Path, PathBuf};
+        use std::time::Instant;
+
+        /// A child that never answers the handshake and holds `path` open
+        /// exclusively, so the file becoming openable proves it is gone.
+        fn hanging_engine(path: &Path) -> EngineCommand {
+            std::fs::write(path, b"held").expect("seed the held file");
+            let script = format!(
+                "$f=[System.IO.File]::Open('{}','Open','Read','None'); Start-Sleep -Seconds 120",
+                path.display()
+            );
+            EngineCommand::new("powershell.exe")
+                .arg("-NoProfile")
+                .arg("-NonInteractive")
+                .arg("-Command")
+                .arg(script)
+        }
+
+        fn openable(path: &Path) -> bool {
+            std::fs::OpenOptions::new().read(true).open(path).is_ok()
+        }
+
+        /// Generous: starting a shell on a loaded machine is slow, and a slow
+        /// start is not the property under test.
+        async fn until_held(path: &Path) {
+            for _ in 0..1200 {
+                if !openable(path) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("the child never took the handle, so the test would prove nothing");
+        }
+
+        async fn released(path: &Path) -> bool {
+            for _ in 0..120 {
+                if openable(path) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            false
+        }
+
+        fn held_file(dir: &tempfile::TempDir) -> PathBuf {
+            dir.path().join("held.txt")
+        }
+
+        #[tokio::test]
+        async fn a_stop_cancels_a_hanging_engine_and_reaps_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = held_file(&dir);
+            let command = hanging_engine(&path);
+            let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+            let cancelled_at = std::sync::Mutex::new(None::<Instant>);
+            let watcher = {
+                let path = path.clone();
+                tokio::spawn(async move {
+                    until_held(&path).await;
+                    Instant::now()
+                })
+            };
+            let phases = std::sync::Mutex::new(Vec::new());
+            let mut observer = recorder(&phases);
+            let stop = async {
+                let _ = cancelled.await;
+                *cancelled_at.lock().unwrap() = Some(Instant::now());
+                StopReason::Cancelled
+            };
+            let boot = boot_observed(command, &SessionIntent::New, "coda-test", &mut observer, stop);
+            let canceller = async {
+                watcher.await.unwrap();
+                cancel.send(()).unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+                tokio::join!(boot, canceller)
+            })
+            .await
+            .expect("the boot must end once cancelled");
+            let ended = Instant::now();
+            assert!(
+                matches!(result, Err(BootError::Stopped(StopReason::Cancelled))),
+                "{:?}",
+                result.err()
+            );
+            let at = cancelled_at.lock().unwrap().expect("the stop fired");
+            assert!(ended - at < Duration::from_secs(5), "took {:?}", ended - at);
+            assert!(released(&path).await, "the cancelled engine was left running");
+            assert_eq!(
+                *phases.lock().unwrap(),
+                vec![PHASE_STARTING.to_string(), PHASE_OPENING.to_string()]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_timeout_stops_the_engine_and_reports_its_bound() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = held_file(&dir);
+            let command = hanging_engine(&path);
+            let bound = Duration::from_millis(100);
+            let stop = {
+                let path = path.clone();
+                async move {
+                    until_held(&path).await;
+                    tokio::time::sleep(bound).await;
+                    StopReason::TimedOut(bound)
+                }
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(60),
+                boot_observed(command, &SessionIntent::New, "coda-test", &mut |_| {}, stop),
+            )
+            .await
+            .expect("the boot must end at its bound");
+            let error = result.err().expect("a hanging engine cannot boot");
+            assert!(
+                matches!(error, BootError::Stopped(StopReason::TimedOut(d)) if d == bound),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("did not finish starting"), "{error}");
+            assert!(released(&path).await, "the timed-out engine was left running");
+        }
+
+        #[tokio::test]
+        async fn an_engine_that_exits_reports_an_error_and_leaves_no_process() {
+            let command = EngineCommand::new("powershell.exe")
+                .arg("-NoProfile")
+                .arg("-NonInteractive")
+                .arg("-Command")
+                .arg("exit 3");
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                boot_observed(
+                    command,
+                    &SessionIntent::New,
+                    "coda-test",
+                    &mut |_| {},
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("an exited engine must not hang the boot");
+            assert!(matches!(result, Err(BootError::Rpc(_))), "{:?}", result.err());
+        }
     }
 }
