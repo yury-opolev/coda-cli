@@ -14,6 +14,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use coda_llm::LlmClient;
+use coda_proto::startup::StartupPhase;
 use coda_proto::{FrameDecoder, Message, Response, RequestId, encode_frame};
 use futures::FutureExt;
 use serde_json::Value;
@@ -56,6 +57,8 @@ pub async fn serve_stdio() -> anyhow::Result<()> {
     // would actually be spent (1 with `--provider anthropic`, and 2). It is
     // carried, never discarded: the host keeps the refusal for the life of the
     // process, so a later `initialize(apiKey)` cannot lose it either.
+    let reporter = crate::startup_progress::StartupReporter::from_env();
+    reporter.phase(StartupPhase::Credentials);
     let (client, copilot_diagnostic) = if let Some(provider) = startup.provider.as_deref() {
         let endpoint = match startup.api_key_endpoint() {
             Ok(endpoint) => endpoint,
@@ -107,11 +110,13 @@ pub async fn serve_stdio() -> anyhow::Result<()> {
     // in the registry from the first turn. Disabled/failed servers are handled
     // inside `connect_mcp` and never block startup.
     // Plugins are discovered once: MCP startup and the host share the set.
+    reporter.phase(StartupPhase::Plugins);
     let plugins = Arc::new(crate::plugins::load_for_workspace(std::path::Path::new(&working_dir)));
-    let mcp = crate::mcp::connect_mcp(&working_dir, &plugins).await;
+    let mcp = crate::mcp::connect_mcp(&working_dir, &plugins, &reporter).await;
     startup.plugins = Some(plugins);
     // Plugin management always acts on this engine host's own `.coda`.
     startup.plugin_home = Some(coda_auth::coda_dir());
+    reporter.phase(StartupPhase::Ready);
     serve_inner(tokio::io::stdin(), tokio::io::stdout(), client, working_dir, mcp, startup, copilot_diagnostic).await
 }
 

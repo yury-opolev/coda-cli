@@ -265,6 +265,15 @@ fn a_hanging_plugin_reload_keeps_the_tui_live_and_esc_cancels_it() {
     eprintln!("replacement engine pid {engine_pid}, hanging MCP server pid {mcp_pid}");
     assert!(alive(engine_pid), "the replacement engine is not running");
 
+    // ── The engine's own startup progress names the server it waits for ──────
+    let named = session.wait("the box never showed the hanging MCP server", Duration::from_secs(20), |screen| {
+        contains(screen, "loading plugins and MCP servers") && contains(screen, "slow-fixture")
+    });
+    eprintln!(
+        "startup progress rows: {:?}",
+        named.iter().filter(|row| row.contains("MCP")).map(|row| row.trim()).collect::<Vec<_>>()
+    );
+
     let mut samples = Vec::new();
     for _ in 0..5 {
         let screen = session.pty.screen();

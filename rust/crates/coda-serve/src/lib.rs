@@ -43,6 +43,7 @@ pub mod session;
 pub mod settings;
 pub mod sink;
 pub mod skills;
+mod startup_progress;
 pub mod state;
 pub mod state_sink;
 pub mod task_events;

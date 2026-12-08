@@ -18,6 +18,7 @@ pub mod requests;
 pub mod responses;
 #[cfg(feature = "schema")]
 pub mod schema;
+pub mod startup;
 pub mod state;
 pub mod state_events;
 

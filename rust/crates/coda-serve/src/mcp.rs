@@ -26,6 +26,7 @@ use coda_mcp::config::{McpConnectable, McpHttpConnectable};
 use coda_mcp::McpClientManager;
 use coda_tool::Tool;
 
+use crate::startup_progress::StartupReporter;
 /// Everything the host needs to wire MCP into a session.
 pub(crate) struct McpBundle {
     /// The management tools (`restart_mcp_server` …) for the registry. The
@@ -82,7 +83,14 @@ pub(crate) fn project_mcp_disabled() -> bool {
 /// secret resolution treats an unresolvable `coda-secret:` reference as an
 /// empty value, so without the notice a server would simply fail to
 /// authenticate with no explanation.
-pub(crate) async fn connect_mcp(working_dir: &str, plugins: &crate::plugins::PluginSet) -> McpBundle {
+///
+/// `reporter` hears which servers are being connected and when each attempt
+/// finishes (startup progress).
+pub(crate) async fn connect_mcp(
+    working_dir: &str,
+    plugins: &crate::plugins::PluginSet,
+    reporter: &StartupReporter,
+) -> McpBundle {
     // Approved plugin servers join the user/project layers. Unapproved ones
     // are never started (plugins/list reports them as pending approval).
     let plugin_servers = if plugins.plugins.is_empty() {
@@ -93,13 +101,20 @@ pub(crate) async fn connect_mcp(working_dir: &str, plugins: &crate::plugins::Plu
     };
     match crate::host::credential_storage() {
         Ok(storage) => {
-            connect_mcp_with_store_and_extra(working_dir, Arc::clone(&storage.store), plugin_servers).await
+            connect_mcp_with_store_and_extra(
+                working_dir,
+                Arc::clone(&storage.store),
+                plugin_servers,
+                reporter,
+            )
+            .await
         }
         Err(e) => {
             let mut bundle = connect_mcp_with_store_and_extra(
                 working_dir,
                 Arc::new(coda_auth::store::InMemoryStore::new()),
                 plugin_servers,
+                reporter,
             )
             .await;
             // Sanitised: the raw error can carry paths and store details.
@@ -124,7 +139,13 @@ pub(crate) async fn connect_mcp_with_store(
     working_dir: &str,
     store: Arc<dyn CredentialStore>,
 ) -> McpBundle {
-    connect_mcp_with_store_and_extra(working_dir, store, (Vec::new(), Vec::new())).await
+    connect_mcp_with_store_and_extra(
+        working_dir,
+        store,
+        (Vec::new(), Vec::new()),
+        &StartupReporter::disabled(),
+    )
+    .await
 }
 
 /// [`connect_mcp_with_store`] plus extra servers (approved plugin servers),
@@ -133,6 +154,7 @@ pub(crate) async fn connect_mcp_with_store_and_extra(
     working_dir: &str,
     store: Arc<dyn CredentialStore>,
     extra: (Vec<McpConnectable>, Vec<McpHttpConnectable>),
+    reporter: &StartupReporter,
 ) -> McpBundle {
     if env_flag("CODA_SERVE_DISABLE_MCP") {
         tracing::info!("MCP disabled by CODA_SERVE_DISABLE_MCP");
@@ -184,8 +206,15 @@ pub(crate) async fn connect_mcp_with_store_and_extra(
     let http = resolve_http_secrets(http, &*store, &mut notices).await;
 
     let manager = Arc::new(McpClientManager::new());
-    let mut errors = manager.connect_many(stdio, None).await;
-    errors.extend(manager.connect_http_many(http, None, Some(Arc::clone(&store))).await);
+    let names = stdio.iter().map(|s| s.name.clone()).chain(http.iter().map(|s| s.name.clone()));
+    reporter.begin_mcp(names.collect());
+    let on_done = |name: &str| reporter.mcp_done(name);
+    let mut errors = manager.connect_many_reporting(stdio, None, &on_done).await;
+    errors.extend(
+        manager
+            .connect_http_many_reporting(http, None, Some(Arc::clone(&store)), &on_done)
+            .await,
+    );
 
     let tools = coda_mcp::management_tools::mcp_management_tools(Arc::clone(&manager));
 
@@ -376,6 +405,48 @@ mod tests {
             bundle.tools.iter().all(|t| !t.name().starts_with("mcp__")),
             "a failed server must not contribute callable MCP tools"
         );
+    }
+
+    #[tokio::test]
+    async fn startup_progress_lists_the_servers_then_reports_each_finished_attempt() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        let mcp_json = r#"{
+            "mcpServers": {
+                "alpha": { "command": "definitely-not-a-real-mcp-binary-xyz", "args": [] },
+                "beta":  { "command": "also-not-a-real-mcp-binary-xyz", "args": [] }
+            }
+        }"#;
+        std::fs::write(project.path().join(".mcp.json"), mcp_json).unwrap();
+        std::env::set_var("CODA_USER_MCP_DIR", user.path());
+        std::env::remove_var("CODA_SERVE_DISABLE_MCP");
+        std::env::remove_var("CODA_DISABLE_PROJECT_MCP");
+
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink_lines = Arc::clone(&lines);
+        let reporter = crate::startup_progress::StartupReporter::with_sink(Box::new(move |line| {
+            sink_lines.lock().unwrap().push(line.to_owned());
+        }));
+        let _bundle = connect_mcp_with_store_and_extra(
+            &project.path().to_string_lossy(),
+            empty_store(),
+            (Vec::new(), Vec::new()),
+            &reporter,
+        )
+        .await;
+        std::env::remove_var("CODA_USER_MCP_DIR");
+
+        let lines = lines.lock().unwrap().clone();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].contains(r#""phase":"mcp""#)
+                && lines[0].contains("alpha")
+                && lines[0].contains("beta")
+                && lines[0].ends_with(r#""total":2}"#),
+            "{lines:?}"
+        );
+        assert_eq!(lines[2], r#"@coda-progress {"phase":"mcp","total":2}"#);
     }
 
     #[tokio::test]

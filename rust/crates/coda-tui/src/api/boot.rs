@@ -28,9 +28,10 @@ use coda_boot::SessionIntent;
 use coda_client::{ClientError, Connection, Engine, EngineCommand, Inbound};
 use coda_proto::history::SessionSummaryDto;
 use coda_proto::messages::{self, method, InitializeResult};
+use coda_proto::startup::{StartupPhase, StartupProgress, STARTUP_PROGRESS_ENV};
 use std::future::Future;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::view::client_capabilities;
 use crate::lifecycle::Status;
@@ -68,8 +69,56 @@ pub enum StopReason {
 
 /// The phase reported while the engine process is being started.
 pub const PHASE_STARTING: &str = "starting engine";
+/// The phase reported while the engine loads plugins and connects MCP servers.
+pub const PHASE_LOADING: &str = "loading plugins and MCP servers";
 /// The phase reported while the session is resolved and the handshake runs.
 pub const PHASE_OPENING: &str = "opening session";
+
+/// How many still-starting MCP servers a status names before summarising.
+const NAMED_SERVERS: usize = 3;
+/// The widest a server name may be in a status.
+const SERVER_NAME_WIDTH: usize = 40;
+
+/// What an engine startup progress report means to someone waiting for it.
+fn describe(progress: &StartupProgress) -> Status {
+    match progress.phase {
+        StartupPhase::Credentials => {
+            Status::new(PHASE_STARTING).with_detail("connecting to the model provider")
+        }
+        StartupPhase::Plugins => Status::new(PHASE_LOADING),
+        StartupPhase::Mcp => Status::new(PHASE_LOADING).with_detail(mcp_detail(progress)),
+        StartupPhase::Ready => Status::new(PHASE_OPENING),
+    }
+}
+
+fn mcp_detail(progress: &StartupProgress) -> String {
+    let pending = progress.pending.len();
+    let total = usize::try_from(progress.total).unwrap_or(usize::MAX).max(pending);
+    if pending == 0 {
+        return format!("MCP servers ready ({total} of {total})");
+    }
+    // Server names are user configuration and reach a terminal.
+    let mut names: Vec<String> = progress
+        .pending
+        .iter()
+        .take(NAMED_SERVERS)
+        .map(|name| {
+            coda_render::text::truncate_with_ellipsis(
+                &coda_render::text::sanitize(name),
+                SERVER_NAME_WIDTH,
+            )
+        })
+        .collect();
+    if pending > NAMED_SERVERS {
+        names.push(format!("and {} more", pending - NAMED_SERVERS));
+    }
+    let noun = if pending == 1 { "server" } else { "servers" };
+    format!(
+        "waiting for MCP {noun}: {} ({} of {total} ready)",
+        names.join(", "),
+        total - pending
+    )
+}
 
 impl std::fmt::Display for BootError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -129,9 +178,13 @@ pub async fn boot(
     boot_observed(command, intent, client_info, &mut |_| {}, std::future::pending()).await
 }
 
-/// The one boot path: [`boot`] with its phases reported to `observer`
-/// ([`PHASE_STARTING`], then [`PHASE_OPENING`]) and stopped when `stop`
-/// resolves first.
+/// The one boot path: [`boot`] with its phases reported to `observer` and
+/// stopped when `stop` resolves first.
+///
+/// [`PHASE_STARTING`] is reported before the engine is spawned; after that
+/// the engine's own startup progress (see [`coda_proto::startup`]) drives
+/// the status, ending at [`PHASE_OPENING`]. An engine that reports nothing
+/// stays at [`PHASE_STARTING`].
 ///
 /// A stopped boot shuts the half-started engine down without a grace period
 /// and reaps it before returning, so cancelling or timing out never leaves an
@@ -144,17 +197,34 @@ pub async fn boot_observed(
     stop: impl Future<Output = StopReason>,
 ) -> Result<Booted, BootError> {
     observer(Status::new(PHASE_STARTING));
+    let command = command.env(STARTUP_PROGRESS_ENV, "1");
     let (engine, inbound) = Engine::spawn(command).map_err(BootError::Spawn)?;
     let connection = engine.connection();
-    observer(Status::new(PHASE_OPENING));
+    let mut progress = Some(engine.startup_progress());
 
     let outcome = {
         // Scoped so the in-flight resolve, which borrows the connection, is
         // dropped before a stopped engine is shut down.
         let resolve = resolve_and_initialize(&connection, intent, client_info);
-        tokio::select! {
-            resolved = resolve => Ok(resolved),
-            reason = stop => Err(reason),
+        tokio::pin!(resolve, stop);
+        loop {
+            tokio::select! {
+                resolved = &mut resolve => break Ok(resolved),
+                reason = &mut stop => break Err(reason),
+                changed = progress_changed(&mut progress), if progress.is_some() => {
+                    match changed {
+                        Some(payload) => {
+                            if let Some(report) =
+                                payload.as_deref().and_then(StartupProgress::parse_payload)
+                            {
+                                observer(describe(&report));
+                            }
+                        }
+                        // The engine's stderr closed: nothing more will come.
+                        None => progress = None,
+                    }
+                }
+            }
         }
     };
 
@@ -180,6 +250,17 @@ pub async fn boot_observed(
             Err(BootError::Stopped(reason))
         }
     }
+}
+
+/// The next startup progress payload, or `None` once the engine's stderr has
+/// closed. Only polled while `progress` is `Some`.
+async fn progress_changed(
+    progress: &mut Option<watch::Receiver<Option<String>>>,
+) -> Option<Option<String>> {
+    let receiver = progress.as_mut()?;
+    receiver.changed().await.ok()?;
+    let payload = receiver.borrow_and_update().clone();
+    Some(payload)
 }
 
 /// What the bootstrap RPCs resolved to.
@@ -359,6 +440,52 @@ mod tests {
         assert_eq!(*phases.lock().unwrap(), vec![PHASE_STARTING.to_string()]);
     }
 
+    fn mcp(pending: &[&str], total: u32) -> StartupProgress {
+        StartupProgress {
+            phase: StartupPhase::Mcp,
+            pending: pending.iter().map(|name| name.to_string()).collect(),
+            total,
+        }
+    }
+
+    #[test]
+    fn startup_phases_read_as_boot_statuses() {
+        let credentials = describe(&StartupProgress::phase(StartupPhase::Credentials));
+        assert_eq!(credentials.phase, PHASE_STARTING);
+        assert_eq!(credentials.detail.as_deref(), Some("connecting to the model provider"));
+        let plugins = describe(&StartupProgress::phase(StartupPhase::Plugins));
+        assert_eq!((plugins.phase.as_str(), plugins.detail), (PHASE_LOADING, None));
+        let ready = describe(&StartupProgress::phase(StartupPhase::Ready));
+        assert_eq!((ready.phase.as_str(), ready.detail), (PHASE_OPENING, None));
+    }
+
+    #[test]
+    fn mcp_progress_names_the_servers_still_starting() {
+        let one = describe(&mcp(&["slow"], 2));
+        assert_eq!(one.phase, PHASE_LOADING);
+        assert_eq!(one.detail.as_deref(), Some("waiting for MCP server: slow (1 of 2 ready)"));
+        assert_eq!(
+            describe(&mcp(&["a", "b", "c"], 4)).detail.as_deref(),
+            Some("waiting for MCP servers: a, b, c (1 of 4 ready)")
+        );
+        assert_eq!(
+            describe(&mcp(&["a", "b", "c", "d", "e"], 5)).detail.as_deref(),
+            Some("waiting for MCP servers: a, b, c, and 2 more (0 of 5 ready)")
+        );
+        assert_eq!(
+            describe(&mcp(&[], 4)).detail.as_deref(),
+            Some("MCP servers ready (4 of 4)")
+        );
+    }
+
+    #[test]
+    fn mcp_server_names_are_sanitised_and_bounded() {
+        let long = "x".repeat(100);
+        let detail = describe(&mcp(&["a\u{1b}[31mb", &long], 2)).detail.unwrap();
+        assert!(!detail.contains('\u{1b}'), "{detail:?}");
+        assert!(!detail.contains(&"x".repeat(41)), "{detail:?}");
+    }
+
     #[test]
     fn a_stop_reason_reads_as_what_happened() {
         assert_eq!(
@@ -466,10 +593,7 @@ mod tests {
             let at = cancelled_at.lock().unwrap().expect("the stop fired");
             assert!(ended - at < Duration::from_secs(5), "took {:?}", ended - at);
             assert!(released(&path).await, "the cancelled engine was left running");
-            assert_eq!(
-                *phases.lock().unwrap(),
-                vec![PHASE_STARTING.to_string(), PHASE_OPENING.to_string()]
-            );
+            assert_eq!(*phases.lock().unwrap(), vec![PHASE_STARTING.to_string()]);
         }
 
         #[tokio::test]
@@ -521,6 +645,52 @@ mod tests {
             .await
             .expect("an exited engine must not hang the boot");
             assert!(matches!(result, Err(BootError::Rpc(_))), "{:?}", result.err());
+        }
+
+        #[tokio::test]
+        async fn engine_startup_progress_reaches_the_observer() {
+            let script = "if ($env:CODA_STARTUP_PROGRESS -ne '1') { exit 9 }; \
+                 [Console]::Error.WriteLine('@coda-progress {\"phase\":\"plugins\"}'); \
+                 [Console]::Error.Flush(); Start-Sleep -Milliseconds 400; \
+                 [Console]::Error.WriteLine('@coda-progress {\"phase\":\"mcp\",\"pending\":[\"slow\"],\"total\":1}'); \
+                 [Console]::Error.Flush(); Start-Sleep -Milliseconds 400; exit 3";
+            let command = EngineCommand::new("powershell.exe")
+                .arg("-NoProfile")
+                .arg("-NonInteractive")
+                .arg("-Command")
+                .arg(script);
+            let statuses = std::sync::Mutex::new(Vec::<Status>::new());
+            let mut observer = |status: Status| statuses.lock().unwrap().push(status);
+            let result = tokio::time::timeout(
+                Duration::from_secs(30),
+                boot_observed(
+                    command,
+                    &SessionIntent::New,
+                    "coda-test",
+                    &mut observer,
+                    std::future::pending(),
+                ),
+            )
+            .await
+            .expect("an exited engine must not hang the boot");
+            assert!(matches!(result, Err(BootError::Rpc(_))), "{:?}", result.err());
+            let seen: Vec<(String, Option<String>)> = statuses
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|status| (status.phase.clone(), status.detail.clone()))
+                .collect();
+            assert_eq!(
+                seen,
+                vec![
+                    (PHASE_STARTING.to_string(), None),
+                    (PHASE_LOADING.to_string(), None),
+                    (
+                        PHASE_LOADING.to_string(),
+                        Some("waiting for MCP server: slow (0 of 1 ready)".to_string())
+                    ),
+                ]
+            );
         }
     }
 }
