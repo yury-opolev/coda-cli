@@ -83,6 +83,14 @@ impl App {
         self.dirty = true;
     }
 
+    /// Adds a notice to the transcript before the UI runs — a startup warning
+    /// that, printed to the console just before the alternate screen, would
+    /// be hidden the moment the screen is entered.
+    pub fn push_notice(&mut self, text: impl Into<String>, level: crate::transcript::NoticeLevel) {
+        self.notice(text, level);
+        self.dirty = true;
+    }
+
     /// Builds the exit summary from the session's final state.
     pub fn exit_summary(&self, duration: std::time::Duration) -> crate::branding::ExitSummary {
         let snapshot = self.session_snapshot();

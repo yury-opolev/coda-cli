@@ -6,7 +6,7 @@
 
 use std::sync::Mutex;
 
-use coda_proto::startup::{StartupPhase, StartupProgress, STARTUP_PROGRESS_ENV};
+use coda_proto::startup::{take_startup_progress_request, StartupPhase, StartupProgress};
 
 type Sink = Box<dyn Fn(&str) + Send + Sync>;
 
@@ -23,14 +23,18 @@ struct McpProgress {
 }
 
 impl StartupReporter {
-    /// Enabled when [`STARTUP_PROGRESS_ENV`] is `"1"`, writing to stderr.
+    /// Enabled when [`STARTUP_PROGRESS_ENV`](coda_proto::startup::STARTUP_PROGRESS_ENV) was `"1"` (see
+    /// [`take_startup_progress_request`], which has already removed it from
+    /// the environment when `coda serve` prepared its startup), writing to
+    /// stderr.
     pub(crate) fn from_env() -> Self {
-        if std::env::var(STARTUP_PROGRESS_ENV).as_deref() == Ok("1") {
+        if take_startup_progress_request() {
             Self::with_sink(Box::new(|line| {
                 use std::io::Write;
-                // Best-effort: a closed stderr must never fail startup.
+                // Best-effort: a closed stderr must never fail startup. One
+                // write per line, so it cannot interleave with other output.
                 let mut stderr = std::io::stderr().lock();
-                let _ = writeln!(stderr, "{line}");
+                let _ = stderr.write_all(format!("{line}\n").as_bytes());
                 let _ = stderr.flush();
             }))
         } else {
@@ -94,6 +98,29 @@ mod tests {
             sink_lines.lock().unwrap().push(line.to_owned());
         }));
         (reporter, lines)
+    }
+
+    #[test]
+    fn the_reporter_stays_enabled_after_the_request_left_the_environment() {
+        // Environment mutation runs in a child process, never alongside
+        // sibling tests that may read the process environment.
+        const CHILD: &str = "CODA_SERVE_STARTUP_PROGRESS_TEST_CHILD";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "startup_progress::tests::the_reporter_stays_enabled_after_the_request_left_the_environment",
+                ])
+                .env(CHILD, "1")
+                .env(coda_proto::startup::STARTUP_PROGRESS_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert!(take_startup_progress_request());
+        assert!(std::env::var_os(coda_proto::startup::STARTUP_PROGRESS_ENV).is_none());
+        assert!(StartupReporter::from_env().sink.is_some());
     }
 
     #[test]

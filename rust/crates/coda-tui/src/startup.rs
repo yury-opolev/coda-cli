@@ -90,7 +90,7 @@ pub async fn connect_reporting(
     tokio::sync::mpsc::UnboundedReceiver<Inbound>,
 )> {
     let observer = reporter.clone();
-    crate::app::App::boot_observed(
+    let (app, engine, inbound) = crate::app::App::boot_observed(
         command,
         theme,
         &SessionIntent::New,
@@ -98,7 +98,15 @@ pub async fn connect_reporting(
         &mut move |status| observer.status(status),
         reporter.stopped(),
     )
-    .await
+    .await?;
+    // A Ctrl+C that landed just as the boot finished: the session is open,
+    // but the user asked for none. Stop the engine here, awaited, rather than
+    // leave it to be killed when the startup drops this value.
+    if reporter.is_stopped() {
+        let _ = engine.shutdown(Duration::ZERO).await;
+        return Err(StartupCancelled.into());
+    }
+    Ok((app, engine, inbound))
 }
 
 /// [`engine_command`] then [`connect`], for a caller with no preflight to run.
@@ -145,6 +153,11 @@ impl Reporter {
         self.status.send_replace(status);
     }
 
+    /// Whether the user has cancelled the startup.
+    pub fn is_stopped(&self) -> bool {
+        *self.stop.borrow()
+    }
+
     /// Resolves once the user has cancelled the startup; never otherwise.
     pub fn stopped(&self) -> impl Future<Output = StopReason> + Send + 'static {
         let mut stop = self.stop.clone();
@@ -189,6 +202,10 @@ const STOP_GRACE: Duration = Duration::from_secs(3);
 const HINT: &str = "Ctrl+C: cancel";
 const HINT_CANCELLING: &str = "Cancelling; stopping the engine…";
 
+/// Why an interactive launch with its output redirected starts nothing.
+pub const NO_TERMINAL: &str = "Coda's interactive UI needs a terminal (stdout is redirected). \
+                               Use `coda run` for non-interactive use.";
+
 /// Runs the startup `work` behind an animated progress screen, so a slow
 /// engine (an MCP server that takes its time, a cold disk) never leaves the
 /// user looking at a frozen terminal.
@@ -200,9 +217,11 @@ const HINT_CANCELLING: &str = "Cancelling; stopping the engine…";
 /// restores the terminal *before* the error is returned, so it prints on the
 /// normal screen. Keys typed while waiting are returned for the UI to replay.
 ///
-/// Without a terminal (stdin or stdout redirected) no screen is drawn: the
-/// work runs plainly, its error prints as an ordinary error, and the terminal
-/// is only set up afterwards, exactly as before this screen existed.
+/// Without a terminal on stdin no screen is drawn: the work runs plainly, its
+/// error prints as an ordinary error, and the terminal is only set up
+/// afterwards, exactly as before this screen existed. Without a terminal on
+/// stdout the interactive UI cannot work at all, so nothing is started and an
+/// error says so.
 pub async fn with_progress<T, F, Fut>(
     capture_mouse: bool,
     theme: &Theme,
@@ -214,7 +233,10 @@ where
 {
     use std::io::IsTerminal;
     let started = Instant::now();
-    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+    if !std::io::stdout().is_terminal() {
+        anyhow::bail!(NO_TERMINAL);
+    }
+    if !std::io::stdin().is_terminal() {
         let (reporter, _statuses, _stop) = Reporter::channel();
         let value = work(reporter).await?;
         let guard = TerminalGuard::enter(capture_mouse).context("failed to set up the terminal")?;
@@ -265,11 +287,14 @@ fn log_feedback(feedback_error: Option<anyhow::Error>) {
 fn restored(guard: TerminalGuard, error: anyhow::Error) -> anyhow::Error {
     match guard.restore_for_exit() {
         Ok(()) => error,
-        Err(restoration) => {
-            let message = format!("{error:#}; terminal restoration failed: {restoration:#}");
-            error.context(message)
-        }
+        Err(restoration) => with_restoration_failure(error, &restoration),
     }
+}
+
+/// `error`, kept as the cause, under a context that describes only the
+/// restoration failure.
+fn with_restoration_failure(error: anyhow::Error, restoration: &dyn std::fmt::Display) -> anyhow::Error {
+    error.context(format!("terminal restoration failed: {restoration:#}"))
 }
 
 /// How [`run_startup`] ended. `feedback_error` is the first render or input
@@ -356,7 +381,8 @@ where
     }
 }
 
-/// Ctrl+C cancels; a resize redraws; keys and pastes are kept for the UI.
+/// Ctrl+C cancels; a resize redraws; keys, pastes and focus changes are kept
+/// for the UI.
 fn classify(action: &InputAction, typed_ahead: &mut Vec<InputAction>) -> Control {
     match action {
         InputAction::Key(key) if lifecycle::is_cancel_key(key, false) => Control::Cancel,
@@ -364,13 +390,13 @@ fn classify(action: &InputAction, typed_ahead: &mut Vec<InputAction>) -> Control
         InputAction::Key(_)
         | InputAction::PasteStarted { .. }
         | InputAction::PasteText { .. }
-        | InputAction::PasteAborted { .. } => {
+        | InputAction::PasteAborted { .. }
+        | InputAction::FocusGained
+        | InputAction::FocusLost => {
             typed_ahead.push(action.clone());
             Control::Ignore
         }
-        InputAction::Mouse(_) | InputAction::FocusGained | InputAction::FocusLost => {
-            Control::Ignore
-        }
+        InputAction::Mouse(_) => Control::Ignore,
     }
 }
 
@@ -426,7 +452,23 @@ mod progress_tests {
         };
         assert_eq!(value, 7);
         assert!(feedback_error.is_none());
-        assert_eq!(typed_ahead, vec![key('a'), paste_started, paste, key('b')]);
+        assert_eq!(
+            typed_ahead,
+            vec![key('a'), paste_started, paste, InputAction::FocusGained, key('b')]
+        );
+    }
+
+    #[test]
+    fn a_restoration_failure_names_itself_and_keeps_the_error_as_its_cause() {
+        let error = anyhow::anyhow!("engine exploded").context("failed to start");
+        let restoration = anyhow::anyhow!("console gone");
+        let combined = with_restoration_failure(error, &restoration);
+        assert_eq!(
+            format!("{combined:#}"),
+            "terminal restoration failed: console gone: failed to start: engine exploded"
+        );
+        let cancelled = with_restoration_failure(StartupCancelled.into(), &restoration);
+        assert!(cancelled.downcast_ref::<StartupCancelled>().is_some());
     }
 
     #[tokio::test]

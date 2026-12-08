@@ -108,9 +108,12 @@ appear only when servers are configured: the first lists every server about to c
 line follows as each connection attempt finishes (successfully or not), with `pending` naming the
 servers still starting (omitted when empty) and `total` the number being connected. Server names
 are user configuration and should be sanitised before display; nothing else (paths, errors,
-secrets) is reported. Stdout and the protocol are unaffected. The channel is best-effort: older
-engines, or engines started without the variable, emit nothing, so clients must not wait for it.
-Other `stderr` lines keep their usual meaning.
+secrets) is reported. Stdout and the protocol are unaffected. The channel is best-effort: engines
+without this feature (older or custom engines), or engines started without the variable, report
+nothing, so clients must not wait for it and should show their own coarse phase instead — the TUI
+stays at *Starting engine…* until the session opens. The engine reads the variable once at startup
+and removes it from its environment, so the processes it spawns (MCP servers, shell commands, a
+nested `coda serve`) do not inherit it. Other `stderr` lines keep their usual meaning.
 
 ### Exact startup system prompt
 

@@ -6,9 +6,10 @@
 //! connect timeout is 30 s). The progress box must appear at once, name the
 //! phase and the server it waits for, keep its elapsed time moving, and on
 //! Ctrl+C stop the engine (and its MCP server) and restore the terminal
-//! before printing why nothing started. A failed start prints a readable
-//! error on the restored screen; a launch without a terminal prints plain
-//! errors with no escape sequences.
+//! before printing why nothing started (exit code 130). A failed start — the
+//! engine, or a startup option it rejects — prints a readable error on the
+//! restored screen and leaves no engine behind; a launch whose output is
+//! redirected starts nothing and says why, with no escape sequences.
 #![cfg(windows)]
 
 #[path = "support/conpty.rs"]
@@ -53,15 +54,16 @@ async fn refusing_provider() -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-/// A project `.mcp.json` with one stdio server that records its parent (the
-/// engine) and its own pid, then reads (and ignores) stdin until it closes —
-/// never answering `initialize`.
+/// A project `.mcp.json` with one stdio server that records its own pid (the
+/// test looks its parent, the engine, up while it runs), then reads (and
+/// ignores) stdin until it closes — never answering `initialize`. No WMI
+/// query: a cold `Get-CimInstance` can take seconds of the engine's 30 s MCP
+/// connect timeout.
 fn write_hanging_mcp_config(project: &Path, pid_file: &Path) {
     let staging = pid_file.with_extension("tmp");
     // No double quotes: the script travels as one command-line argument.
     let script = format!(
-        "$p = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID)).ParentProcessId; \
-         Set-Content -LiteralPath '{staging}' -Value ('' + $p + ' ' + $PID); \
+        "Set-Content -LiteralPath '{staging}' -Value ('' + $PID); \
          Move-Item -LiteralPath '{staging}' -Destination '{final}'; \
          while ($null -ne [Console]::In.ReadLine()) {{ }}",
         staging = staging.display(),
@@ -214,9 +216,9 @@ fn startup_shows_animated_progress_and_ctrl_c_cancels_cleanly() {
     let deadline = Instant::now() + Duration::from_secs(20);
     let pids = loop {
         if let Ok(text) = std::fs::read_to_string(&pid_file) {
-            let numbers: Vec<u32> = text.split_whitespace().filter_map(|n| n.parse().ok()).collect();
-            if numbers.len() == 2 {
-                break numbers;
+            if let Ok(mcp_pid) = text.trim().parse::<u32>() {
+                let engine_pid = conpty::parent_pid(mcp_pid).expect("the hanging MCP server is running");
+                break [engine_pid, mcp_pid];
             }
         }
         if Instant::now() >= deadline {
@@ -235,7 +237,7 @@ fn startup_shows_animated_progress_and_ctrl_c_cancels_cleanly() {
         fail(&pty, "coda did not exit on Ctrl+C during startup", &pty.screen());
     };
     eprintln!("coda exited with {code:#x} {:?} after Ctrl+C", pressed.elapsed());
-    assert_ne!(code, 0, "a cancelled startup must exit nonzero");
+    assert_eq!(code, 130, "a cancelled startup exits as interrupted");
     assert!(
         pty.wait_for_output("Startup cancelled", Duration::from_secs(5)),
         "no cancellation message:\n{:?}",
@@ -335,8 +337,75 @@ fn input_typed_during_startup_reaches_the_composer() {
     drop(runtime);
 }
 
+/// A project `.mcp.json` with one stdio server that records its parent (the
+/// engine) and exits at once, so the engine logs it as failed and carries on.
+fn write_reporting_mcp_config(project: &Path, pid_file: &Path) {
+    let staging = pid_file.with_extension("tmp");
+    // No double quotes: the script travels as one command-line argument.
+    let script = format!(
+        "$p = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID)).ParentProcessId; \
+         Set-Content -LiteralPath '{staging}' -Value ('' + $p); \
+         Move-Item -LiteralPath '{staging}' -Destination '{final}'",
+        staging = staging.display(),
+        final = pid_file.display(),
+    );
+    let config = serde_json::json!({
+        "mcpServers": {
+            "reporting-fixture": {
+                "command": "powershell.exe",
+                "args": ["-NoProfile", "-NonInteractive", "-Command", script],
+            }
+        }
+    });
+    std::fs::write(project.join(".mcp.json"), serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+}
+
 #[test]
-fn without_a_terminal_startup_prints_plain_errors() {
+fn a_rejected_startup_option_aborts_cleanly() {
+    if std::env::var(HELPER_ENV).is_ok() {
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let endpoint = runtime.block_on(refusing_provider());
+    let sandbox = support::Sandbox::new();
+    let scratch = tempfile::tempdir().unwrap();
+    let pid_file = scratch.path().join("engine.pid");
+    write_reporting_mcp_config(sandbox.cwd.path(), &pid_file);
+
+    // Accepted by the command line, refused by the engine once the session
+    // is open: the launch fails while applying its startup options.
+    let command_line = format!(
+        "\"{}\" --permission-mode not-a-mode --engine-arg=--api-key --engine-arg=sk-fixture-not-a-real-key --engine-arg=--endpoint --engine-arg={endpoint}",
+        support::coda_exe().display()
+    );
+    let pty = spawn(&command_line, &sandbox);
+    let Some(code) = pty.wait_exit(Duration::from_secs(90)) else {
+        fail(&pty, "coda did not exit after a startup option was rejected", &pty.screen());
+    };
+    assert_ne!(code, 0, "a rejected startup option must exit nonzero");
+    const REJECTED: &str = "--permission-mode not-a-mode was not applied";
+    assert!(pty.wait_for_output(REJECTED, Duration::from_secs(5)), "no readable error:\n{:?}", pty.output());
+    let output = pty.output();
+    let left = output.rfind(LEAVE_ALTERNATE_SCREEN).unwrap_or_else(|| panic!("the alternate screen was never left:\n{output:?}"));
+    let error = output.rfind(REJECTED).unwrap();
+    assert!(left < error, "the error was printed before the terminal was restored:\n{output:?}");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let engine_pid = loop {
+        if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|text| text.trim().parse::<u32>().ok()) {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "the MCP fixture never reported the engine pid");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    eprintln!("engine pid {engine_pid}");
+    assert!(wait_gone(engine_pid, Duration::from_secs(10)), "the engine {engine_pid} outlived the failed launch");
+    drop(runtime);
+}
+
+#[test]
+fn with_redirected_output_nothing_starts() {
     if std::env::var(HELPER_ENV).is_ok() {
         return;
     }
@@ -358,8 +427,10 @@ fn without_a_terminal_startup_prints_plain_errors() {
     let output = command.output().expect("coda starts");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "a failed startup must exit nonzero");
-    assert!(stderr.contains("failed to start the engine"), "stderr: {stderr:?}");
+    assert!(!output.status.success(), "a launch without a terminal must exit nonzero");
+    assert!(stderr.contains("needs a terminal (stdout is redirected)"), "stderr: {stderr:?}");
+    // The (missing) engine was never started.
+    assert!(!stderr.contains("failed to start the engine"), "stderr: {stderr:?}");
     assert!(!output.stdout.contains(&0x1b), "escape sequences on stdout: {stdout:?}");
     assert!(!output.stderr.contains(&0x1b), "escape sequences on stderr: {stderr:?}");
 }

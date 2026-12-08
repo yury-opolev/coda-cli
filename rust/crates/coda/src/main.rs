@@ -25,6 +25,11 @@ use coda_client::EngineCommand;
 use coda_render::theme::ColorDepth;
 use coda_tui::app::App;
 use coda_tui::terminal::install_panic_hook;
+use coda_tui::transcript::NoticeLevel;
+
+/// Exit code of an interactive launch the user cancelled with Ctrl+C before
+/// any session started (128 + SIGINT, as shells report an interrupt).
+const STARTUP_CANCELLED_EXIT: i32 = 130;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -404,6 +409,17 @@ fn main() -> Result<()> {
                 ctx.clone(),
                 run_interactive(cli.interactive, ctx.clone(), forward_dir),
             ));
+            if let Err(error) = &result {
+                if error.downcast_ref::<coda_tui::startup::StartupCancelled>().is_some() {
+                    // Cancelled with Ctrl+C: the conventional exit code for an
+                    // interrupt, and the message without an `Error:` prefix.
+                    eprintln!("{error:#}");
+                    ctx.record(coda_diagnostics::Event::EntrypointCompleted { exit_code: STARTUP_CANCELLED_EXIT });
+                    // Recorded explicitly: `process::exit` skips `Drop`.
+                    ctx.record(coda_diagnostics::Event::ProcessEnd { exit_code: STARTUP_CANCELLED_EXIT });
+                    std::process::exit(STARTUP_CANCELLED_EXIT);
+                }
+            }
             ctx.record(coda_diagnostics::Event::EntrypointCompleted {
                 exit_code: if result.is_ok() { 0 } else { 1 },
             });
@@ -475,8 +491,11 @@ async fn run_interactive(
 
     let paths = coda_tui::config::Paths::new(&working_dir);
     let startup_theme = coda_tui::appearance::startup_theme(&paths, ColorDepth::detect());
-    if let Some(warning) = &startup_theme.warning {
-        eprintln!("{warning}");
+    // Startup warnings go into the transcript once the UI exists: printed to
+    // the console now, they would vanish behind the alternate screen.
+    let mut startup_notices = Vec::new();
+    if let Some(warning) = startup_theme.warning {
+        startup_notices.push((warning, NoticeLevel::Warning));
     }
     let theme = startup_theme.theme;
 
@@ -525,9 +544,7 @@ async fn run_interactive(
     let startup_model = args.model.clone().filter(|_| launch.keeps_model_intent());
     let command = match launch {
         coda_tui::preflight::Launch::Proceed { command, notes, .. } => {
-            for note in notes {
-                eprintln!("{note}");
-            }
+            startup_notices.extend(notes.into_iter().map(|note| (note, NoticeLevel::Info)));
             command
         }
         // Cancelled, or impossible without a terminal: no engine is started,
@@ -572,13 +589,16 @@ async fn run_interactive(
             _ = reporter.stopped() => None,
         };
         match applied {
-            Some(Ok(())) => {}
+            // A Ctrl+C that landed just as the options were applied still
+            // cancels: the startup drops whatever this returns, which would
+            // kill the engine rather than stop it.
+            Some(Ok(())) if !reporter.is_stopped() => {}
             Some(Err(err)) => {
                 let _ = engine_process.shutdown(std::time::Duration::from_secs(5)).await;
                 return Err(err);
             }
             // The user is waiting on Ctrl+C: no grace period.
-            None => {
+            Some(Ok(())) | None => {
                 let _ = engine_process.shutdown(std::time::Duration::ZERO).await;
                 return Err(coda_tui::startup::StartupCancelled.into());
             }
@@ -592,9 +612,26 @@ async fn run_interactive(
         app.push_banner(&working_dir.to_string_lossy());
         Ok((app, engine_process, inbound))
     })
-    .await?;
+    .await;
+    let started = match started {
+        Ok(started) => started,
+        Err(error) => {
+            // The terminal is restored by now; what the transcript would have
+            // shown still matters when the launch failed (not when the user
+            // cancelled it).
+            if error.downcast_ref::<coda_tui::startup::StartupCancelled>().is_none() {
+                for (notice, _) in &startup_notices {
+                    eprintln!("{notice}");
+                }
+            }
+            return Err(error);
+        }
+    };
     let coda_tui::startup::Started { value: (mut app, engine_process, inbound), mut guard, typed_ahead } =
         started;
+    for (notice, level) in startup_notices {
+        app.push_notice(notice, level);
+    }
     app.queue_input(typed_ahead);
 
     let started_at = std::time::Instant::now();

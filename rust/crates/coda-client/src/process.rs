@@ -321,8 +321,20 @@ async fn drain_stderr(
     ring: Arc<Mutex<VecDeque<String>>>,
     progress: watch::Sender<Option<String>>,
 ) {
-    let mut lines = BufReader::new(stderr).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    // Raw bytes, decoded lossily: a line that is not UTF-8 must not end the
+    // drain, or progress stops and a chatty child blocks on a full pipe.
+    let mut reader = BufReader::new(stderr);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        while matches!(buffer.last(), Some(b'\n' | b'\r')) {
+            buffer.pop();
+        }
+        let line = String::from_utf8_lossy(&buffer).into_owned();
         if let Some(payload) = line.strip_prefix(STARTUP_PROGRESS_PREFIX) {
             progress.send_replace(Some(payload.to_owned()));
             continue;
@@ -411,6 +423,34 @@ mod tests {
 
         let stderr = engine.recent_stderr();
         assert_eq!(stderr, vec!["plain warning".to_owned()]);
+        let _ = engine.shutdown(std::time::Duration::from_millis(250)).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_line_that_is_not_utf8_does_not_end_the_stderr_drain() {
+        let command = EngineCommand::new("powershell.exe")
+            .arg("-NoProfile")
+            .arg("-NonInteractive")
+            .arg("-Command")
+            .arg(
+                "$e = [Console]::OpenStandardError(); \
+                 $e.Write([byte[]](0xff,0xfe,0x0a),0,3); $e.Flush(); \
+                 [Console]::Error.WriteLine('@coda-progress {\"phase\":\"mcp\"}'); \
+                 [Console]::Error.Flush(); Start-Sleep -Seconds 30",
+            );
+        let (engine, _inbound) = Engine::spawn(command).expect("the child starts");
+        let mut progress = engine.startup_progress();
+        let payload = tokio::time::timeout(
+            NO_HANG,
+            progress.wait_for(|value| value.is_some()),
+        )
+        .await
+        .expect("no progress line arrived after the invalid bytes")
+        .expect("the progress sender closed early")
+        .clone();
+        assert_eq!(payload.as_deref(), Some(r#"{"phase":"mcp"}"#));
+        assert_eq!(engine.recent_stderr(), vec!["\u{fffd}\u{fffd}".to_owned()]);
         let _ = engine.shutdown(std::time::Duration::from_millis(250)).await;
     }
 

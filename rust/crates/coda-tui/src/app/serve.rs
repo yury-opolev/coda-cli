@@ -1767,7 +1767,7 @@ impl App {
             shell_jobs: Default::default(),
             mcp_auth: Default::default(),
             link_effects: Box::new(super::link::SystemLinkEffects),
-            typed_ahead: Vec::new(),
+            startup_input: Default::default(),
         }
     }
 }

@@ -61,6 +61,24 @@ impl StartupProgress {
     }
 }
 
+/// Whether this engine process was asked for startup progress
+/// ([`STARTUP_PROGRESS_ENV`] is `"1"`).
+///
+/// The variable is read once and then removed from the process environment,
+/// so the engine's own children — MCP servers, shell commands, a nested
+/// `coda serve` an agent runs — do not inherit it and start printing progress
+/// lines of their own. Every later call returns the first answer. Call it
+/// early, before threads that spawn children exist (`coda serve`'s `prepare`
+/// does).
+pub fn take_startup_progress_request() -> bool {
+    static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REQUESTED.get_or_init(|| {
+        let requested = std::env::var(STARTUP_PROGRESS_ENV).as_deref() == Ok("1");
+        std::env::remove_var(STARTUP_PROGRESS_ENV);
+        requested
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -485,6 +485,7 @@ pub const CLEARED_ENV: &[&str] = &[
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "CODA_LOG",
+    "CODA_STARTUP_PROGRESS",
     "CODA_DIAG_DIR",
     "CODA_DIAG_VERBOSITY",
     "CODA_DIAG_RUN_ID",

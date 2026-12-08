@@ -58,6 +58,8 @@ mod settings;
 mod settle;
 #[cfg(test)]
 mod settle_tests;
+#[cfg(test)]
+mod typed_ahead_tests;
 mod shell;
 mod shutdown;
 mod startup_cli;
@@ -388,18 +390,30 @@ pub struct App {
     mcp_auth: mcp_auth::McpAuthRequests,
     /// Where opening and copying a link actually happen; replaced in tests.
     link_effects: Box<dyn link::LinkEffects>,
-    /// Input typed while the startup screen was up, replayed after the first
-    /// frame (see [`Self::queue_input`]).
-    typed_ahead: Vec<crate::input::InputAction>,
+    /// Input typed while the startup screen was up, replayed one action per
+    /// event-loop iteration (see [`Self::queue_input`]).
+    startup_input: std::collections::VecDeque<crate::input::InputAction>,
 }
 
 
 impl App {
     /// Queues input the user typed before the UI was running — behind the
-    /// startup progress screen — to be applied, in order, right after the
-    /// first frame is drawn.
+    /// startup progress screen. The event loop applies it, in order, exactly
+    /// as if it had just been typed: one action per iteration, after the
+    /// models are loaded and the preflight has run, so a replayed quit stops
+    /// the rest and a replayed Enter meets the same checks as a live one.
     pub fn queue_input(&mut self, actions: Vec<crate::input::InputAction>) {
-        self.typed_ahead.extend(actions);
+        self.startup_input.extend(actions);
+    }
+
+    /// The next queued action to replay; none once the app is quitting, in
+    /// which case whatever was left is dropped.
+    fn next_queued_input(&mut self) -> Option<crate::input::InputAction> {
+        if self.state.should_quit {
+            self.startup_input.clear();
+            return None;
+        }
+        self.startup_input.pop_front()
     }
 
     /// Runs the UI loop until the user quits or the engine disconnects,
@@ -487,9 +501,6 @@ impl App {
         // first draw left the terminal blank for as long as they took, with
         // no banner, no composer and nothing to say why.
         self.redraw(guard)?;
-        for action in std::mem::take(&mut self.typed_ahead) {
-            self.on_input(action, guard).await?;
-        }
         self.load_models().await;
         // Says nothing at all when this profile already has a credential, and
         // nothing ever for an engine this client did not start.
@@ -508,95 +519,102 @@ impl App {
             // engine orders waits behind it, as it did when reads were awaited.
             let engine_input = self.accepts_engine_input();
 
-            tokio::select! {
-                // Engine notifications and server-initiated requests.
-                //
-                // Guarded: after a deliberate disconnection the channel is
-                // closed and `recv` answers `None` immediately and forever,
-                // which would spin the loop at full speed while reporting a
-                // disconnection the user asked for. Paused while a turn is
-                // finishing: frames that arrived after its outcome belong
-                // after it.
-                message = inbound.recv(), if self.engine_connected && self.pending_finish.is_none() && engine_input => match message {
-                    Some(message) => self.on_inbound(message),
-                    None => {
-                        self.set_engine_connected(false);
-                        self.notice("The engine disconnected.", NoticeLevel::Error);
-                        self.redraw(guard)?;
-                        break;
+            // Input typed behind the startup screen comes first, one action
+            // per iteration, in place of reading the terminal: it takes the
+            // live path, with every between-event step below after each.
+            if let Some(action) = self.next_queued_input() {
+                self.on_input(action, guard).await?;
+            } else {
+                tokio::select! {
+                    // Engine notifications and server-initiated requests.
+                    //
+                    // Guarded: after a deliberate disconnection the channel is
+                    // closed and `recv` answers `None` immediately and forever,
+                    // which would spin the loop at full speed while reporting a
+                    // disconnection the user asked for. Paused while a turn is
+                    // finishing: frames that arrived after its outcome belong
+                    // after it.
+                    message = inbound.recv(), if self.engine_connected && self.pending_finish.is_none() && engine_input => match message {
+                        Some(message) => self.on_inbound(message),
+                        None => {
+                            self.set_engine_connected(false);
+                            self.notice("The engine disconnected.", NoticeLevel::Error);
+                            self.redraw(guard)?;
+                            break;
+                        }
+                    },
+
+                    // An authentication task has something to report.
+                    Some(event) = auth_events.recv(), if engine_input => self.on_auth_event(event).await,
+
+                    // A `/btw` side question was answered.
+                    Some(reply) = aside_replies.recv(), if engine_input => self.on_aside_reply(reply),
+
+                    // A `/mcp login|logout` finished.
+                    Some(reply) = mcp_auth_replies.recv(), if engine_input => self.on_mcp_auth_reply(reply),
+
+                    // An engine restart moved on to its next phase, or finished.
+                    Some(event) = restart_events.recv(), if engine_input => self.on_restart_event(event),
+
+                    // A `!` command finished. Not engine-ordered, so never held
+                    // behind a read: the slot frees as soon as the command ends.
+                    Some(reply) = shell_replies.recv() => self.on_shell_reply(reply),
+
+                    // The reconciliation read in flight has its answer (or its bound).
+                    Some(reply) = OptionFuture::from(self.settle_op.as_mut().map(|op| op.future.as_mut())) => {
+                        self.on_settle_reply(reply);
                     }
-                },
 
-                // An authentication task has something to report.
-                Some(event) = auth_events.recv(), if engine_input => self.on_auth_event(event).await,
+                    // Terminal input.
+                    action = crate::terminal::read_input() => match action {
+                        Ok(action) => self.on_input(action, guard).await?,
+                        Err(error) => return Err(error).context("terminal input failed"),
+                    },
 
-                // A `/btw` side question was answered.
-                Some(reply) = aside_replies.recv(), if engine_input => self.on_aside_reply(reply),
+                    // A turn finished (delivered via the mpsc relay from the turn branch below).
+                    Some(outcome) = turn_rx.recv(), if self.pending_finish.is_none() && engine_input => {
+                        self.finish_turn(&mut inbound, outcome);
+                    }
 
-                // A `/mcp login|logout` finished.
-                Some(reply) = mcp_auth_replies.recv(), if engine_input => self.on_mcp_auth_reply(reply),
+                    // The next chunk of a finishing turn's backlog; always ready,
+                    // so input and redraws interleave with it rather than wait.
+                    () = std::future::ready(()), if self.pending_finish.is_some() && engine_input => {
+                        self.continue_finish(&mut inbound);
+                    }
 
-                // An engine restart moved on to its next phase, or finished.
-                Some(event) = restart_events.recv(), if engine_input => self.on_restart_event(event),
+                    // The outstanding session/prompt oneshot resolves.
+                    //
+                    // OptionFuture is Pending when self.turn is None, so this branch
+                    // only competes when a turn is actually in flight.  Without this
+                    // branch the oneshot would only be polled via try_recv() AFTER
+                    // another branch woke the loop, which could leave the TUI stuck
+                    // in the "working" state if the engine responded but no other
+                    // event arrived.
+                    Some(result) = OptionFuture::from(self.turn.as_mut()), if engine_input => {
+                        self.turn = None;
+                        // result: Result<Result<Value,ResponseError>, RecvError>.
+                        // Flatten into Result<Value, ClientError>.
+                        let outcome = result
+                            .map_err(|_| ClientError::ConnectionClosed)
+                            .and_then(|r| r.map_err(ClientError::Rpc));
+                        let _ = turn_tx.send(TurnOutcome { result: outcome });
+                    }
 
-                // A `!` command finished. Not engine-ordered, so never held
-                // behind a read: the slot frees as soon as the command ends.
-                Some(reply) = shell_replies.recv() => self.on_shell_reply(reply),
+                    // A deferred streaming frame is due.
+                    _ = tokio::time::sleep_until(frame_deadline), if self.frame_deadline.is_some() => {
+                        self.frame_deadline = None;
+                        // Fall through to the redraw logic below.
+                    }
 
-                // The reconciliation read in flight has its answer (or its bound).
-                Some(reply) = OptionFuture::from(self.settle_op.as_mut().map(|op| op.future.as_mut())) => {
-                    self.on_settle_reply(reply);
-                }
-
-                // Terminal input.
-                action = crate::terminal::read_input() => match action {
-                    Ok(action) => self.on_input(action, guard).await?,
-                    Err(error) => return Err(error).context("terminal input failed"),
-                },
-
-                // A turn finished (delivered via the mpsc relay from the turn branch below).
-                Some(outcome) = turn_rx.recv(), if self.pending_finish.is_none() && engine_input => {
-                    self.finish_turn(&mut inbound, outcome);
-                }
-
-                // The next chunk of a finishing turn's backlog; always ready,
-                // so input and redraws interleave with it rather than wait.
-                () = std::future::ready(()), if self.pending_finish.is_some() && engine_input => {
-                    self.continue_finish(&mut inbound);
-                }
-
-                // The outstanding session/prompt oneshot resolves.
-                //
-                // OptionFuture is Pending when self.turn is None, so this branch
-                // only competes when a turn is actually in flight.  Without this
-                // branch the oneshot would only be polled via try_recv() AFTER
-                // another branch woke the loop, which could leave the TUI stuck
-                // in the "working" state if the engine responded but no other
-                // event arrived.
-                Some(result) = OptionFuture::from(self.turn.as_mut()), if engine_input => {
-                    self.turn = None;
-                    // result: Result<Result<Value,ResponseError>, RecvError>.
-                    // Flatten into Result<Value, ClientError>.
-                    let outcome = result
-                        .map_err(|_| ClientError::ConnectionClosed)
-                        .and_then(|r| r.map_err(ClientError::Rpc));
-                    let _ = turn_tx.send(TurnOutcome { result: outcome });
-                }
-
-                // A deferred streaming frame is due.
-                _ = tokio::time::sleep_until(frame_deadline), if self.frame_deadline.is_some() => {
-                    self.frame_deadline = None;
-                    // Fall through to the redraw logic below.
-                }
-
-                // The engine answered an interrupt request. Polled in the
-                // select for the same reason the turn is: a `try_recv` after
-                // the fact only runs when something *else* wakes the loop, and
-                // an idle session waiting to be told its stop failed would
-                // never produce that something else.
-                Some(result) = OptionFuture::from(self.interrupt_ack.as_mut()), if engine_input => {
-                    self.interrupt_ack = None;
-                    interrupt::settle(&mut *self, result);
+                    // The engine answered an interrupt request. Polled in the
+                    // select for the same reason the turn is: a `try_recv` after
+                    // the fact only runs when something *else* wakes the loop, and
+                    // an idle session waiting to be told its stop failed would
+                    // never produce that something else.
+                    Some(result) = OptionFuture::from(self.interrupt_ack.as_mut()), if engine_input => {
+                        self.interrupt_ack = None;
+                        interrupt::settle(&mut *self, result);
+                    }
                 }
             }
 

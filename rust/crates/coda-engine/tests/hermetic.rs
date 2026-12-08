@@ -38,6 +38,7 @@ const SENSITIVE_ENV_VARS: &[&str] = &[
     "CODA_SERVE_PROVIDER",
     "CODA_ENGINE",
     "CODA_LOG",
+    "CODA_STARTUP_PROGRESS",
 ];
 
 /// A hermetic temp `CODA_HOME` + working directory pair.

@@ -247,6 +247,10 @@ pub fn parse_restore_mode(raw: &str) -> Result<String, String> {
 /// coda_serve::serve_stdio().await
 /// ```
 pub fn prepare(args: &ServeArgs) -> Result<()> {
+    // Read (and remembered by the engine for its startup reporter) before
+    // anything else, and removed from the environment, so no child the engine
+    // spawns later inherits it.
+    coda_proto::startup::take_startup_progress_request();
     if let Some(dir) = &args.cwd {
         std::env::set_current_dir(dir)
             .with_context(|| format!("failed to enter {}", dir.display()))?;
@@ -432,6 +436,30 @@ mod tests {
         assert_eq!(std::env::var("CODA_SERVE_SESSION").as_deref(), Ok("s-1"));
         std::env::remove_var("CODA_SERVE_RESTORE");
         std::env::remove_var("CODA_SERVE_SESSION");
+    }
+
+    #[test]
+    fn prepare_removes_the_startup_progress_request_but_remembers_it() {
+        // Environment mutation runs in a child process (see above).
+        if std::env::var("CODA_BOOT_PREPARE_TEST_CHILD").as_deref() != Ok("1") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "serve::tests::prepare_removes_the_startup_progress_request_but_remembers_it",
+                ])
+                .env("CODA_BOOT_PREPARE_TEST_CHILD", "1")
+                .env(coda_proto::startup::STARTUP_PROGRESS_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        prepare(&ServeArgs::default()).expect("prepare succeeds");
+        assert!(
+            std::env::var_os(coda_proto::startup::STARTUP_PROGRESS_ENV).is_none(),
+            "children of the engine would inherit the request"
+        );
+        assert!(coda_proto::startup::take_startup_progress_request());
     }
 
     #[test]
