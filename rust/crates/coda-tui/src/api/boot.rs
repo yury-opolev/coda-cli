@@ -651,9 +651,9 @@ mod tests {
         async fn engine_startup_progress_reaches_the_observer() {
             let script = "if ($env:CODA_STARTUP_PROGRESS -ne '1') { exit 9 }; \
                  [Console]::Error.WriteLine('@coda-progress {\"phase\":\"plugins\"}'); \
-                 [Console]::Error.Flush(); Start-Sleep -Milliseconds 400; \
+                 [Console]::Error.Flush(); Start-Sleep -Milliseconds 800; \
                  [Console]::Error.WriteLine('@coda-progress {\"phase\":\"mcp\",\"pending\":[\"slow\"],\"total\":1}'); \
-                 [Console]::Error.Flush(); Start-Sleep -Milliseconds 400; exit 3";
+                 [Console]::Error.Flush(); Start-Sleep -Milliseconds 800; exit 3";
             let command = EngineCommand::new("powershell.exe")
                 .arg("-NoProfile")
                 .arg("-NonInteractive")
