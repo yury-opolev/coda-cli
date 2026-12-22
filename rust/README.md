@@ -865,6 +865,18 @@ a credential store — when the front-end was pointed at an engine it did not
 start (`--engine`/`CODA_ENGINE`), naming `coda auth` on the engine host
 instead.
 
+`/whoami` (alias `/account`) is the read-only counterpart: it prints the
+provider, account and model *this session* is running on — the engine's own
+report, so a `--provider` flag or a `/provider` / `/model` switch shows up and
+the saved defaults do not. The account is looked up for exactly that provider:
+a Claude.ai login's stored email, GitHub Copilot's login from a `GET /user`
+against the tenant's own API host (3 s timeout, no redirects, remembered for
+the session once known), or "API key" — no organisation name is shown, because
+none can be read without sending the key somewhere. When the account cannot be
+determined (offline, expired login) it says so and still shows provider and
+model. No token or key is ever printed, and an API-only session never opens
+this machine's credential store. `coda auth status` names the same accounts.
+
 A credential change is a lifecycle operation, not a settings edit. The order is
 fixed: disclose where the *chosen* account will authorize (host only, from the
 service's own resolved configuration), prepare (cancellable, writes nothing,

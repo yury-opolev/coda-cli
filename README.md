@@ -422,6 +422,7 @@ Inside the REPL:
 /tasks [all]              open the live task browser: active work; `all` opens the history view
 /btw <question>           ask a side question about the session and its tasks (alias /ask)
 /provider [id]            show the connected account, or connect a different one
+/whoami                   the provider, account and model this session is using (alias /account)
 /setup                    the first-run wizard: choose an account and sign in
 /model [id]               show or set the chat model
 /effort [low|medium|high|xhigh|max|auto]  choose or set model-specific reasoning effort

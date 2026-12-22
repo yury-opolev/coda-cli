@@ -83,6 +83,7 @@ impl App {
             "permissions" => self.cmd_permissions(&invocation).await,
             "yolo" => self.cmd_yolo().await,
             "provider" => self.cmd_provider(&invocation).await,
+            "whoami" => self.cmd_whoami(),
             "login" => self.cmd_login(invocation.first()).await,
             "logout" => self.cmd_logout(invocation.first()).await,
             "headers" => self.cmd_headers(&invocation).await,

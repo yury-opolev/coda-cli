@@ -54,6 +54,7 @@ use crate::service::copilot_context::{
     copilot_connection, ContextBoundCopilotProvider, CopilotConnection, CopilotContext,
     CopilotContextCell, PendingCopilotContext,
 };
+use crate::service::account::{resolve_account, AccountResolution, LOOKUP_TIMEOUT};
 use crate::service::endpoint::{self, AnthropicEndpoint, EndpointError};
 use crate::service::environment::{AuthEnvironment, ProcessEnvironment};
 use crate::service::identity::ProviderIdentity;
@@ -505,6 +506,26 @@ impl AuthService {
             settings_error,
             provider_context_error: self.provider_context_error,
         })
+    }
+
+    /// Who `identity`'s stored credential belongs to. Read-only; the only
+    /// network call is a bounded GitHub `/user` lookup for Copilot, and its
+    /// failure is an answer ([`AccountResolution::Unknown`]), not an error.
+    pub async fn resolve_account(&self, identity: ProviderIdentity) -> AccountResolution {
+        // The placeholder context of a broken deployment must not name a host.
+        let config = if self.provider_context_error.is_some() {
+            crate::provider::copilot::CopilotConfig { copilot_token_url: None, ..self.copilot_context().config.clone() }
+        } else {
+            self.copilot_context().config.clone()
+        };
+        resolve_account(
+            self.store.as_ref(),
+            identity,
+            self.ambient_api_key(),
+            &config,
+            LOOKUP_TIMEOUT,
+        )
+        .await
     }
 
     /// The provider this profile resolves to, with no explicit override.

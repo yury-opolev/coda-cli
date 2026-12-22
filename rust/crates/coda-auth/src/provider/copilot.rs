@@ -919,6 +919,83 @@ fn is_acceptable_exchange_url(url: &str) -> bool {
     }
 }
 
+/// Why the signed-in GitHub user could not be named. Carries no detail from
+/// the wire: a response body or transport error may echo request material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginLookupError {
+    /// No endpoint this build may send the token to.
+    Unsupported,
+    /// The request failed or timed out.
+    Unreachable,
+    /// GitHub refused the token (expired, revoked or lacking scope).
+    Rejected,
+    /// GitHub answered, but without a usable login.
+    Malformed,
+}
+
+impl CopilotConfig {
+    /// The REST endpoint that names the user a GitHub token belongs to: the
+    /// origin of the token exchange, which is the tenant's API host.
+    ///
+    /// `None` when no exchange endpoint is configured or it is not one the
+    /// durable token may be sent to, so the lookup can never widen where the
+    /// token goes.
+    pub fn user_url(&self) -> Option<String> {
+        let exchange = self.copilot_token_url.as_deref()?;
+        if !is_acceptable_exchange_url(exchange) {
+            return None;
+        }
+        let (scheme, rest) = exchange.split_once("://")?;
+        let authority = rest.split(['/', '?', '#']).next()?;
+        if authority.is_empty() || authority.contains('@') {
+            return None;
+        }
+        Some(format!("{scheme}://{authority}/user"))
+    }
+}
+
+/// Asks GitHub which user `github_token` belongs to.
+///
+/// Read-only, bounded by `timeout`, never follows a redirect (the token must
+/// not be forwarded to a host nobody chose), and returns only the login.
+pub async fn lookup_github_login(
+    config: &CopilotConfig,
+    github_token: &str,
+    timeout: Duration,
+) -> Result<String, LoginLookupError> {
+    let url = config.user_url().ok_or(LoginLookupError::Unsupported)?;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .map_err(|_| LoginLookupError::Unreachable)?;
+    let response = http
+        .get(url)
+        .header("authorization", format!("token {github_token}"))
+        .header("accept", "application/vnd.github+json")
+        .header("user-agent", &config.user_agent)
+        .header("x-github-api-version", GITHUB_API_VERSION)
+        .send()
+        .await
+        .map_err(|_| LoginLookupError::Unreachable)?;
+    let status = response.status().as_u16();
+    if matches!(status, 401 | 403) {
+        return Err(LoginLookupError::Rejected);
+    }
+    if status / 100 != 2 {
+        return Err(LoginLookupError::Unreachable);
+    }
+    #[derive(Deserialize)]
+    struct User {
+        login: Option<String>,
+    }
+    let user: User = response.json().await.map_err(|_| LoginLookupError::Malformed)?;
+    user.login
+        .map(|login| login.trim().to_owned())
+        .filter(|login| !login.is_empty())
+        .ok_or(LoginLookupError::Malformed)
+}
+
 /// Returns `true` for raw GitHub OAuth / device-flow / PAT tokens that carry
 /// no Copilot entitlement and must be exchanged before use.
 ///
