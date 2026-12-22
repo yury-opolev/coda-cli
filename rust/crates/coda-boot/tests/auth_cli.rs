@@ -663,3 +663,62 @@ fn a_refused_endpoint_reads_as_a_configuration_fault_not_a_bad_key() {
     assert!(!text.to_lowercase().contains("sign in again"), "{text}");
     assert_eq!(auth_cli::exit_code_for_prepare(&failure), EXIT_FAILED);
 }
+
+fn present(kind: CredentialKind) -> StoredState {
+    StoredState::Present(CredentialSummary {
+        kind,
+        expires_at: None,
+        scopes: Vec::new(),
+        account: None,
+    })
+}
+
+#[test]
+fn status_names_the_account_each_signed_in_provider_resolves_to() {
+    use coda_auth::service::{AccountResolution, UnknownAccount};
+
+    let mut status = status_fixture();
+    status.providers[0] =
+        ProviderStatus { identity: ProviderIdentity::ClaudeAi, state: present(CredentialKind::OAuth) };
+    status.providers[2] = ProviderStatus {
+        identity: ProviderIdentity::GithubCopilot,
+        state: present(CredentialKind::OAuth),
+    };
+    let accounts = [
+        (ProviderIdentity::ClaudeAi, AccountResolution::Unknown(UnknownAccount::Unreachable)),
+        (ProviderIdentity::AnthropicApiKey, AccountResolution::ApiKey),
+        (ProviderIdentity::GithubCopilot, AccountResolution::Named("yuri-opolev".into())),
+    ];
+
+    let text = auth_cli::render_status_with_accounts(&status, None, &accounts);
+
+    let line = |label: &str| {
+        text.lines().find(|line| line.contains(label)).unwrap_or_else(|| panic!("{label}: {text}"))
+    };
+    assert!(line("GitHub Copilot").contains("signed in as yuri-opolev"), "{text}");
+    assert!(line("Anthropic API key").contains("API key"), "{text}");
+    assert!(!line("Anthropic API key").contains(" as "), "{text}");
+    let claude = line("Claude.ai subscription");
+    assert!(claude.contains("signed in"), "{text}");
+    assert!(claude.contains("account unknown"), "{text}");
+    assert!(claude.contains("could not be reached"), "{text}");
+}
+
+#[test]
+fn a_looked_up_account_name_is_as_untrusted_as_a_stored_one() {
+    use coda_auth::service::AccountResolution;
+
+    let mut status = status_fixture();
+    status.providers[2] = ProviderStatus {
+        identity: ProviderIdentity::GithubCopilot,
+        state: present(CredentialKind::OAuth),
+    };
+    let accounts = [(
+        ProviderIdentity::GithubCopilot,
+        AccountResolution::Named("a\r\n\u{1b}[2Jb".into()),
+    )];
+
+    let text = auth_cli::render_status_with_accounts(&status, None, &accounts);
+
+    assert!(!text.contains('\u{1b}') && !text.contains('\r'), "{text:?}");
+}

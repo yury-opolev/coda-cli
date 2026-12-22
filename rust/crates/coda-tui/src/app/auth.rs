@@ -71,8 +71,8 @@ use std::sync::Arc;
 
 use coda_auth::provider::copilot::CopilotDeploymentChoice;
 use coda_auth::service::{
-    ApiKeySource, AuthService, CommitOutcome, LoginRequest, LogoutFailure, LogoutReport,
-    PreparedLogin, ProviderIdentity, VerificationReport,
+    AccountResolution, ApiKeySource, AuthService, CommitOutcome, LoginRequest, LogoutFailure,
+    LogoutReport, PreparedLogin, ProviderIdentity, VerificationReport,
 };
 use coda_auth::Secret;
 use coda_boot::auth_cli::{
@@ -111,7 +111,10 @@ pub(crate) enum AuthEvent {
     /// everything the next surface needs was read with it.
     Opened { generation: u64, result: Box<Result<Opened, String>> },
     /// A read-only account report finished. It belongs to no flow.
-    Reported { text: String },
+    ///
+    /// `account` is a *determined* answer for `/whoami` to remember for the
+    /// rest of the session; a failed lookup carries `None` so it is retried.
+    Reported { text: String, account: Option<(ProviderIdentity, AccountResolution)> },
     /// A replacement engine either started or did not.
     Booted { generation: u64, result: Box<Result<crate::api::boot::Booted, String>> },
     /// The post-commit connection check finished. `None` means no client could
@@ -195,6 +198,10 @@ pub(crate) struct AuthState {
     /// stops nothing and starts nothing, so it must not refuse a sign-in or a
     /// resume. A second one is refused while it runs.
     reporting: Option<tokio::task::JoinHandle<()>>,
+    /// The account `/whoami` last determined, for the identity it was
+    /// determined for. Dropped by any sign-in or sign-out, which is what can
+    /// change it.
+    pub(super) account_cache: Option<(ProviderIdentity, AccountResolution)>,
     /// Whether this process may launch a browser for an authorization URL.
     ///
     /// Decided once, from `CODA_AUTH_NO_BROWSER`, and held rather than re-read
@@ -231,6 +238,7 @@ impl AuthState {
             booting: None,
             verifying: None,
             reporting: None,
+            account_cache: None,
             browser_allowed: coda_boot::auth_cli::browser_allowed(
                 std::env::var_os(NO_BROWSER_ENV).as_deref(),
             ),
@@ -427,6 +435,7 @@ impl App {
 
     /// The report from a sign-out that has finished.
     fn on_logged_out(&mut self, report: Result<LogoutReport, LogoutFailure>) {
+        self.auth.account_cache = None;
         self.retire_auth_surface();
         match report {
             Ok(report) => {
@@ -483,9 +492,11 @@ impl App {
                     Ok(status) => {
                         let context =
                             status.provider_context_error.is_none().then(|| service.copilot_context());
-                        out.push_str(&coda_boot::auth_cli::render_status(
+                        let accounts = coda_boot::auth_cli::resolve_accounts(&service, &status).await;
+                        out.push_str(&coda_boot::auth_cli::render_status_with_accounts(
                             &status,
                             context.as_deref(),
+                            &accounts,
                         ));
                         out.push_str(
                             "\n\nUse /login <provider> to connect a different account, or \
@@ -499,7 +510,32 @@ impl App {
                 },
                 Err(message) => out.push_str(&message),
             }
-            let _ = tx.send(AuthEvent::Reported { text: out });
+            let _ = tx.send(AuthEvent::Reported { text: out, account: None });
+        }));
+        self.dirty = true;
+    }
+
+    /// Runs a read-only report off the loop and delivers it as command output.
+    ///
+    /// Shares the one-at-a-time slot of [`Self::report_accounts`]. The second
+    /// half of the result is a determined account to remember for the session.
+    pub(in crate::app) fn spawn_report<F>(&mut self, work: F)
+    where
+        F: std::future::Future<Output = (String, Option<(ProviderIdentity, AccountResolution)>)>
+            + Send
+            + 'static,
+    {
+        if self.auth.reporting.is_some() {
+            self.notice(
+                "The saved accounts are already being read; the answer is on its way.",
+                NoticeLevel::Warning,
+            );
+            return;
+        }
+        let tx = self.auth.flow.sender();
+        self.auth.reporting = Some(tokio::spawn(async move {
+            let (text, account) = work.await;
+            let _ = tx.send(AuthEvent::Reported { text, account });
         }));
         self.dirty = true;
     }
@@ -725,8 +761,11 @@ impl App {
     pub(in crate::app) async fn on_auth_event(&mut self, event: AuthEvent) {
         // A report belongs to no flow: it changed nothing, so nothing about a
         // retracted sign-in makes it wrong. Answered before the gate.
-        if let AuthEvent::Reported { text } = event {
+        if let AuthEvent::Reported { text, account } = event {
             self.auth.reporting = None;
+            if account.is_some() {
+                self.auth.account_cache = account;
+            }
             self.output(text);
             self.dirty = true;
             return;
@@ -924,6 +963,7 @@ impl App {
 
     /// What the credential transaction did, once it has finished.
     fn on_committed(&mut self, outcome: CommitOutcome) {
+        self.auth.account_cache = None;
         let target = self.auth.flow.target().cloned();
         let service = self.auth.flow.service();
         self.retire_auth_surface();

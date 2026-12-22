@@ -253,6 +253,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         scope: Scope::Local,
     },
     CommandSpec {
+        name: "whoami",
+        aliases: &["account"],
+        args: "",
+        summary: "Show the provider, account and model this session is using.",
+        scope: Scope::Local,
+    },
+    CommandSpec {
         name: "login",
         aliases: &["connect"],
         args: "[claude|copilot|api-key]",

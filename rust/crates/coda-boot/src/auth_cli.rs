@@ -74,7 +74,8 @@ use coda_auth::failure::AuthFailure;
 use coda_auth::provider::copilot::{CopilotDeployment, CopilotDeploymentChoice};
 use coda_auth::provider::DeviceCodePrompt;
 use coda_auth::service::{
-    ApiKeySource, AnthropicEndpoint, AuthService, AuthSettingsPort, AuthStatus, CommitOutcome,
+    ApiKeySource, AccountResolution, AnthropicEndpoint, AuthService, AuthSettingsPort, AuthStatus,
+    CommitOutcome,
     CopilotContext, CredentialOrigin, EndpointError, LoginRequest, LoginUi, LogoutFailure,
     LogoutReport, PrepareFailure, PreparedLogin, ProviderIdentity, Selection, SelectionError,
     SelectionSource, StoredState, ANTHROPIC_BASE_URL_ENV,
@@ -458,17 +459,45 @@ fn pick_provider(console: &dyn AuthConsole) -> Result<ProviderIdentity, PlanErro
 /// when it could not be resolved: inventing "public github.com" for an
 /// enterprise user is exactly the claim this report must not make.
 pub fn render_status(status: &AuthStatus, copilot: Option<&CopilotContext>) -> String {
+    render_status_with_accounts(status, copilot, &[])
+}
+
+/// [`render_status`] with the account each signed-in provider resolved to.
+///
+/// Resolving may touch the network (Copilot's login is asked of GitHub), so it
+/// is the caller's step: this stays a pure function, and an identity with no
+/// entry falls back to whatever name the stored credential carries.
+pub fn render_status_with_accounts(
+    status: &AuthStatus,
+    copilot: Option<&CopilotContext>,
+    accounts: &[(ProviderIdentity, AccountResolution)],
+) -> String {
     let mut lines = vec!["Stored authentication for this profile:".to_owned(), String::new()];
 
     for provider in &status.providers {
+        let resolved = accounts
+            .iter()
+            .find(|(identity, _)| *identity == provider.identity)
+            .map(|(_, resolution)| resolution);
         let state = match &provider.state {
             StoredState::Absent => "not signed in".to_owned(),
             StoredState::Present(summary) => {
                 let mut text = "signed in".to_owned();
-                if let Some(account) = summary.account_label() {
+                match resolved {
                     // Provider-supplied: sanitized, like everything that is
                     // not this command's own words.
-                    text.push_str(&format!(" as {}", safe(account)));
+                    Some(AccountResolution::Named(name)) => {
+                        text.push_str(&format!(" as {}", safe(name)));
+                    }
+                    Some(AccountResolution::ApiKey) => text.push_str(" with an API key"),
+                    Some(AccountResolution::Unknown(why)) => {
+                        text.push_str(&format!(" (account unknown: {})", why.reason()));
+                    }
+                    Some(AccountResolution::NotSignedIn) | None => {
+                        if let Some(account) = summary.account_label() {
+                            text.push_str(&format!(" as {}", safe(account)));
+                        }
+                    }
                 }
                 if summary.is_expired() == Some(true) {
                     text.push_str(" (the access token has expired; it is refreshed on use)");
@@ -1025,6 +1054,21 @@ async fn execute(
     }
 }
 
+/// The account behind every readable stored credential.
+///
+/// Bounded: the only network call is Copilot's `/user` lookup, which carries
+/// its own short timeout and degrades to "unknown".
+pub async fn resolve_accounts(
+    service: &AuthService,
+    status: &AuthStatus,
+) -> Vec<(ProviderIdentity, AccountResolution)> {
+    let mut accounts = Vec::new();
+    for identity in status.stored() {
+        accounts.push((identity, service.resolve_account(identity).await));
+    }
+    accounts
+}
+
 async fn run_status(
     service: &AuthService,
     console: &dyn AuthConsole,
@@ -1040,7 +1084,8 @@ async fn run_status(
     // A service whose provider context is broken holds a placeholder context;
     // reporting it would name a deployment nobody configured.
     let context = status.provider_context_error.is_none().then(|| service.copilot_context());
-    let mut report = render_status(&status, context.as_deref());
+    let accounts = resolve_accounts(service, &status).await;
+    let mut report = render_status_with_accounts(&status, context.as_deref(), &accounts);
     if let Some(fault) = settings_fault {
         report.push_str(&format!(
             "\n\nThe settings file itself: {}. Edit it to valid JSON, or delete it to start from \

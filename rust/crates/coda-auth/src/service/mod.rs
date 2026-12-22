@@ -23,6 +23,7 @@
 //! * [`status`] — stored-metadata status, with no network and no migration.
 //! * [`verify`] — an uncached connection probe.
 
+pub mod account;
 pub mod copilot_context;
 pub mod endpoint;
 pub mod environment;
@@ -36,6 +37,7 @@ pub mod verify;
 
 mod service;
 
+pub use account::{resolve_account, AccountResolution, UnknownAccount, LOOKUP_TIMEOUT};
 pub use copilot_context::{
     copilot_connection, ContextBoundCopilotProvider, ContextScopedSource, CopilotConnection,
     CopilotContext, CopilotContextCell, PendingCopilotContext,

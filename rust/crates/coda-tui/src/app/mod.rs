@@ -69,6 +69,7 @@ mod turn_finish;
 #[cfg(test)]
 mod drain_tests;
 mod usage;
+mod whoami;
 
 use crate::config::{self, Paths};
 use crate::commands;
