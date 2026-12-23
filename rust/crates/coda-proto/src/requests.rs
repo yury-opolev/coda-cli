@@ -29,6 +29,7 @@ pub const INITIALIZATION_GATED_METHODS: &[&str] = &[
     crate::messages::method::SUSPEND_ALL_TASKS,
     crate::messages::method::RESUME_ALL_TASKS,
     crate::messages::method::MCP_AUTH,
+    crate::messages::method::SET_SYSTEM_CONTEXT,
 ];
 
 /// Which tasks `session/listTasks` (and the model's `task_list`) return.
@@ -134,6 +135,38 @@ pub struct PrepareRestartParams {
 pub struct SetModelParams {
     #[serde(default)]
     pub model: String,
+}
+
+/// One host-provided system-context block. Limits: `key` is 1–64 characters
+/// of `[a-z0-9._-]`; `text` is plain text of at most 2000 characters.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SystemContextEntry {
+    pub key: String,
+    pub text: String,
+}
+
+/// `session/setSystemContext`. `text: null` (or absent) removes the key.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SetSystemContextParams {
+    /// Must be the engine's active session id.
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// The keys now held, in the order they appear in the prompt. Never the text.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SetSystemContextResult {
+    pub ok: bool,
+    pub keys: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]

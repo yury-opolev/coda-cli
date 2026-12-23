@@ -167,6 +167,15 @@
       "availability": "reusable"
     },
     {
+      "method": "session/setSystemContext",
+      "paramsSchema": "schemas/SetSystemContextParams.json",
+      "resultSchema": "schemas/SetSystemContextResult.json",
+      "paramsContract": "sharedParser",
+      "resultContract": "sharedServerDto",
+      "requiresInitialize": true,
+      "availability": "reusable"
+    },
+    {
       "method": "session/scheduleList",
       "paramsSchema": null,
       "resultSchema": "schemas/ScheduleListResult.json",

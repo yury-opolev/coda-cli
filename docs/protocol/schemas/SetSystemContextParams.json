@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "properties": {
+    "sessionId": {
+      "type": "string",
+      "description": "Must be the engine's active session id.",
+      "default": ""
+    },
+    "key": {
+      "type": "string",
+      "default": ""
+    },
+    "text": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "description": "`session/setSystemContext`. `text: null` (or absent) removes the key.",
+  "title": "SetSystemContextParams",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

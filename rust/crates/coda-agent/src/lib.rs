@@ -58,6 +58,7 @@ pub mod scheduling;
 pub mod session;
 pub mod steering;
 pub mod subagents;
+pub mod system_context;
 pub mod tasks;
 pub mod todos;
 pub mod tool;

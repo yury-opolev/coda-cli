@@ -40,6 +40,9 @@ pub fn capability_catalog() -> HashMap<String, CapabilityEntry> {
     // hands them back. Older engines ignore the field, so clients must check
     // this before sending images rather than risk text-only delivery.
     m.insert(coda_proto::messages::STEERING_IMAGES_CAPABILITY.into(), CapabilityEntry::supported());
+    // `session/setSystemContext` and `initialize.systemContext`: keyed,
+    // host-provided blocks appended to the system prompt.
+    m.insert(coda_proto::messages::SYSTEM_CONTEXT_CAPABILITY.into(), CapabilityEntry::supported());
     m.insert("tools.stableIds".into(), CapabilityEntry::supported());
 
     // ── Stage D: wired and tested in this pass ────────────────────────────

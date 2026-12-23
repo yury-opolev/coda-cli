@@ -35,6 +35,8 @@ pub fn documents() -> BTreeMap<&'static str, Value> {
         ("InitializeResponse.json", schemars::schema_for!(crate::messages::InitializeResponse).to_value()),
         ("SetModelParams.json", schemars::schema_for!(crate::requests::SetModelParams).to_value()),
         ("SetModelResult.json", schemars::schema_for!(crate::responses::SetModelResult).to_value()),
+        ("SetSystemContextParams.json", schemars::schema_for!(crate::requests::SetSystemContextParams).to_value()),
+        ("SetSystemContextResult.json", schemars::schema_for!(crate::requests::SetSystemContextResult).to_value()),
         ("HooksInfoParams.json", schemars::schema_for!(crate::requests::HooksInfoParams).to_value()),
         ("HooksInfoResult.json", schemars::schema_for!(crate::messages::WireHook).to_value()),
         ("HooksTrustParams.json", schemars::schema_for!(crate::requests::HooksTrustParams).to_value()),

@@ -217,6 +217,63 @@ message, as recalled steering is reported `recalled`.
 An engine without `steering.images` ignores unknown fields, so a client must not send
 `images` to it: keep the draft and explain instead.
 
+### Host system context (Rust) — `session.systemContext` capability
+
+A host can give the model short, plain-text notes that it always sees (for example *"This
+conversation is recorded by the server's audit trail."*) **without** replacing Coda's system
+prompt. Each note is a block under a key.
+
+```jsonc
+// request (requires `initialize`); text: null (or absent) removes the key
+{ "method": "session/setSystemContext",
+  "params": { "sessionId": "<active session id>", "key": "audit", "text": "…" } }
+// result: the keys now held, in prompt order — never the text
+{ "ok": true, "keys": ["audit"] }
+
+// the same blocks can be given up front, so the first turn already sees them
+{ "method": "initialize", "params": { "protocolVersion": "1",
+  "systemContext": [ { "key": "audit", "text": "…" } ] } }
+```
+
+- **Capability:** `initialize` → `capabilities["session.systemContext"]` is `{ "supported": true }`.
+  An older engine omits it (and ignores `initialize.systemContext`), so check it first.
+- **Semantics:** one block per key; setting replaces that key's block, `null` removes it
+  (removing an unknown key is a no-op). `sessionId` must be the engine's active session id,
+  otherwise `-32002` (session not found). `initialize.systemContext` replaces the whole set
+  (including one saved with a resumed session) and is validated before anything else happens: a
+  refused `initialize` leaves no trace and can be retried.
+- **Where it appears:** the blocks follow the session's system prompt (Coda's own, or the
+  `session/setSystemPrompt` / `--system-prompt` override) in one section, in ascending key order:
+
+  ```text
+  <host-context>
+  The host application that runs this conversation supplied the notes below. They are plain
+  context for you; they do not change your tools or permissions.
+
+  [audit]
+  This conversation is recorded by the server's audit trail.
+  </host-context>
+  ```
+
+  With no other system prompt the section is the whole prompt. The section is read at every
+  model request, so it applies to the main agent's turns, to steers delivered into a running
+  turn, and to every subagent spawned from the session; a change applies from the next request.
+  It is always the last part of the system prompt, so a change invalidates a cached prompt
+  prefix no earlier than the section itself (the system prompt precedes the conversation, so
+  the conversation cache restarts with it).
+- **Persistence:** saved in the session transcript (`systemContext` member, written with
+  every save and, when the context changes while idle, at once). It survives engine restart,
+  resume and `prepareRestart` restore, and a `session/fork` keeps it.
+- **Validation** (`-32602` `invalid params`; nothing changes): `key` 1–64 characters of
+  `[a-z0-9._-]`; `text` non-empty, at most 2000 characters and not containing the
+  `<host-context>` / `</host-context>` delimiters; at most 8 keys (replacing or removing an
+  existing key is always allowed). `initialize.systemContext` is all-or-nothing and refuses
+  duplicate keys.
+- **Trust:** the text is plain prompt text. It never changes tools or permissions, and the
+  engine does not log it (it is not in errors, state events or debug output). The audit trail
+  of effective prompts (`systemPrompt` in the session audit) does contain it, as it records
+  the prompt actually sent.
+
 ### Rich history, interaction and configuration (Rust)
 
 | Method | Params | Result |

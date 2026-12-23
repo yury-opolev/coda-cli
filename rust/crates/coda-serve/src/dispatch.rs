@@ -181,6 +181,10 @@ pub struct InitParams {
     /// defaults to `coda serve --restore`.
     #[serde(default)]
     pub restore: Option<coda_proto::messages::RestoreMode>,
+    /// Host-provided system context (`[{key, text}]`), applied before the
+    /// first turn. Shape-checked by `dispatch`; limits by the host.
+    #[serde(default)]
+    pub system_context: Option<Vec<coda_proto::requests::SystemContextEntry>>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -478,6 +482,14 @@ pub trait ServeBackend: Send + Sync {
     ) -> Result<Value, RpcError>;
     /// Sets a session-only custom system prompt. Never written to disk.
     async fn session_set_system_prompt(&self, p: SetSystemPromptParams) -> Result<Value, RpcError>;
+    /// Sets or removes one keyed host-provided system-context block.
+    /// Defaults to "method not found" so older backends stay valid.
+    async fn session_set_system_context(
+        &self,
+        _p: coda_proto::requests::SetSystemContextParams,
+    ) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("session/setSystemContext"))
+    }
     async fn model_reasoning_capability(&self) -> Result<Value, RpcError>;
     /// The active model's context tiers and its requested/effective tier.
     /// Defaults to "method not found" so backends predating tiers stay valid.
@@ -690,6 +702,15 @@ pub async fn dispatch(
                         .map_err(|e| RpcError::invalid_params(format!("restore: {e}")))?;
                 }
             }
+            // Likewise: a malformed `systemContext` is refused, not dropped.
+            if let Some(context) = params.as_ref().and_then(|p| p.get("systemContext")) {
+                if !context.is_null() {
+                    serde_json::from_value::<Vec<coda_proto::requests::SystemContextEntry>>(
+                        context.clone(),
+                    )
+                    .map_err(|e| RpcError::invalid_params(format!("systemContext: {e}")))?;
+                }
+            }
             backend.initialize(optional(params)).await
         }
         "shutdown" => backend.shutdown().await,
@@ -712,6 +733,7 @@ pub async fn dispatch(
         "session/setSystemPrompt" => {
             backend.session_set_system_prompt(optional(params)).await
         }
+        "session/setSystemContext" => backend.session_set_system_context(required(params)?).await,
         "model/reasoningCapability" => backend.model_reasoning_capability().await,
         "model/contextCapability" => backend.model_context_capability().await,
         "session/setContextTier" => backend.session_set_context_tier(optional(params)).await,
@@ -862,6 +884,12 @@ mod tests {
         async fn session_set_system_prompt(&self, p: SetSystemPromptParams) -> Result<Value, RpcError> {
             let cleared = p.text.as_deref().map(str::trim).unwrap_or("").is_empty();
             Ok(json!({ "ok": true, "cleared": cleared }))
+        }
+        async fn session_set_system_context(
+            &self,
+            _p: coda_proto::requests::SetSystemContextParams,
+        ) -> Result<Value, RpcError> {
+            Ok(json!({ "ok": true, "keys": [] }))
         }
 
         async fn session_set_effort(&self, p: SetEffortParams) -> Result<Value, RpcError> {
@@ -1105,6 +1133,12 @@ mod tests {
             p: SetSystemPromptParams,
         ) -> Result<Value, RpcError> {
             self.0.session_set_system_prompt(p).await
+        }
+        async fn session_set_system_context(
+            &self,
+            p: coda_proto::requests::SetSystemContextParams,
+        ) -> Result<Value, RpcError> {
+            self.0.session_set_system_context(p).await
         }
         async fn model_reasoning_capability(&self) -> Result<Value, RpcError> {
             self.0.model_reasoning_capability().await

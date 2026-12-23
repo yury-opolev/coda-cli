@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::ids;
+use crate::system_context::SystemContext;
 use super::message_json;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -42,6 +43,9 @@ pub struct StoredSession {
     /// notifications), exactly as stored: the engine owns its format and
     /// decides whether it is readable. `None` when the transcript has none.
     pub presentation: Option<Value>,
+    /// Host-provided system context saved with the session. None when the
+    /// transcript has none (or an unreadable one).
+    pub system_context: Option<SystemContext>,
 }
 
 /// Usage accounting persisted with a session (the transcript's `usage` key),
@@ -221,6 +225,21 @@ impl SessionTranscriptStore {
         usage: Option<&StoredUsage>,
         presentation: Option<&Value>,
     ) -> std::io::Result<()> {
+        self.save_full(session_id, messages, system_prompt_override, usage, presentation, None).await
+    }
+
+    /// [Self::save_with_presentation], also recording the host system
+    /// context in the same atomic write. Some replaces the stored context
+    /// (an empty one removes it); None keeps whatever the file holds.
+    pub async fn save_full(
+        &self,
+        session_id: &str,
+        messages: &[Message],
+        system_prompt_override: Option<&str>,
+        usage: Option<&StoredUsage>,
+        presentation: Option<&Value>,
+        system_context: Option<&SystemContext>,
+    ) -> std::io::Result<()> {
         if messages.is_empty() || !ids::is_valid(session_id) {
             return Ok(());
         }
@@ -259,6 +278,14 @@ impl SessionTranscriptStore {
         };
         if let Some(presentation) = presentation {
             root["presentation"] = presentation;
+        }
+
+        let system_context = match system_context {
+            Some(context) => context_to_json(context),
+            None => existing.as_ref().and_then(|v| v.get("systemContext")).cloned(),
+        };
+        if let Some(system_context) = system_context {
+            root["systemContext"] = system_context;
         }
 
         let text = serde_json::to_string(&root)
@@ -305,6 +332,43 @@ impl SessionTranscriptStore {
             return Ok(false);
         }
         root["presentation"] = presentation.clone();
+        let text = serde_json::to_string(&root)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        write_atomic(&path, &text).await?;
+        Ok(true)
+    }
+
+    /// Records the host system context on an **existing** transcript,
+    /// leaving everything else as it is (an empty context removes the
+    /// member). Returns whether anything was written: a session without a
+    /// (readable) transcript is left alone, and its first save carries the
+    /// context instead.
+    pub async fn save_system_context(
+        &self,
+        session_id: &str,
+        context: &SystemContext,
+    ) -> std::io::Result<bool> {
+        if !ids::is_valid(session_id) {
+            return Ok(false);
+        }
+        let path = self.file_path(session_id);
+        let Some(mut root) = read_root(&path).await else {
+            return Ok(false);
+        };
+        let Some(object) = root.as_object_mut() else {
+            return Ok(false);
+        };
+        if !object.contains_key("messages") {
+            return Ok(false);
+        }
+        match context_to_json(context) {
+            Some(value) => {
+                object.insert("systemContext".into(), value);
+            }
+            None => {
+                object.remove("systemContext");
+            }
+        }
         let text = serde_json::to_string(&root)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         write_atomic(&path, &text).await?;
@@ -423,7 +487,28 @@ pub(super) async fn load_session_from_path(path: &Path) -> Option<StoredSession>
         .get("usage")
         .and_then(|v| serde_json::from_value::<StoredUsage>(v.clone()).ok());
     let presentation = root.get("presentation").cloned();
-    Some(StoredSession { messages, system_prompt_override, usage, presentation })
+    let system_context = root.get("systemContext").and_then(context_from_json);
+    Some(StoredSession { messages, system_prompt_override, usage, presentation, system_context })
+}
+
+/// [{key, text}, ...], or None for an empty context.
+fn context_to_json(context: &SystemContext) -> Option<Value> {
+    if context.is_empty() {
+        return None;
+    }
+    Some(Value::Array(
+        context.entries().map(|(key, text)| json!({ "key": key, "text": text })).collect(),
+    ))
+}
+
+/// An unreadable or invalid member is dropped rather than half-applied.
+fn context_from_json(value: &Value) -> Option<SystemContext> {
+    let entries: Vec<(&str, &str)> = value
+        .as_array()?
+        .iter()
+        .map(|e| Some((e.get("key")?.as_str()?, e.get("text")?.as_str()?)))
+        .collect::<Option<_>>()?;
+    SystemContext::from_entries(&entries).ok().filter(|c| !c.is_empty())
 }
 
 fn read_summary_from_path(path: &Path) -> Option<SessionSummary> {
@@ -766,6 +851,36 @@ mod tests {
         assert_eq!(stored.presentation, Some(newer));
         assert_eq!(stored.messages.len(), 2, "only the member is rewritten");
         assert_eq!(stored.usage, Some(accounting()));
+    }
+
+    #[tokio::test]
+    async fn the_system_context_round_trips_and_survives_saves_that_omit_it() {
+        use crate::system_context::SystemContext;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = make_store(&dir);
+        let id = "abc123456789";
+        let context = SystemContext::from_entries(&[("audit", "recorded"), ("a", "b")]).unwrap();
+        assert!(!store.save_system_context(id, &context).await.unwrap(), "no transcript is invented");
+
+        store
+            .save_full(id, &[Message::user("hi")], None, None, None, Some(&context))
+            .await
+            .unwrap();
+        assert_eq!(store.load_session(id).await.unwrap().system_context, Some(context.clone()));
+
+        store.save_with_usage(id, &[Message::user("hi"), Message::assistant("yo")], None, None).await.unwrap();
+        assert_eq!(store.load_session(id).await.unwrap().system_context, Some(context.clone()));
+
+        let changed = SystemContext::from_entries(&[("audit", "changed")]).unwrap();
+        assert!(store.save_system_context(id, &changed).await.unwrap());
+        assert_eq!(store.load_session(id).await.unwrap().system_context, Some(changed));
+
+        assert!(store.save_system_context(id, &SystemContext::default()).await.unwrap());
+        assert_eq!(store.load_session(id).await.unwrap().system_context, None);
+        store.save_full(id, &[Message::user("x")], None, None, None, Some(&context)).await.unwrap();
+        store.save_full(id, &[Message::user("x")], None, None, None, Some(&SystemContext::default())).await.unwrap();
+        assert_eq!(store.load_session(id).await.unwrap().system_context, None);
     }
 
     #[tokio::test]
