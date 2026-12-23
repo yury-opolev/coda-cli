@@ -13,6 +13,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
 
+use coda_agent::system_context::SystemContextHandle;
 use coda_agent::{SessionTranscriptStore, StoredUsage};
 use coda_llm::Message;
 use tokio::sync::{Mutex, Notify};
@@ -22,6 +23,7 @@ use crate::state::EngineState;
 pub struct PresentationPersister {
     working_dir: PathBuf,
     state: Weak<EngineState>,
+    system_context: SystemContextHandle,
     writer: Mutex<()>,
     wake: Arc<Notify>,
     started: OnceLock<()>,
@@ -30,10 +32,15 @@ pub struct PresentationPersister {
 
 impl PresentationPersister {
     /// Builds the persister and installs it as `state`'s presentation hook.
-    pub fn install(working_dir: impl Into<PathBuf>, state: &Arc<EngineState>) -> Arc<Self> {
+    pub fn install(
+        working_dir: impl Into<PathBuf>,
+        state: &Arc<EngineState>,
+        system_context: SystemContextHandle,
+    ) -> Arc<Self> {
         let persister = Arc::new(Self {
             working_dir: working_dir.into(),
             state: Arc::downgrade(state),
+            system_context,
             writer: Mutex::new(()),
             wake: Arc::new(Notify::new()),
             started: OnceLock::new(),
@@ -115,12 +122,13 @@ impl PresentationPersister {
             .map(|s| s.presentation_checkpoint())
             .filter(|c| c.session_id == session_id);
         let result = store
-            .save_with_presentation(
+            .save_full(
                 session_id,
                 messages,
                 None,
                 usage,
                 checkpoint.as_ref().map(|c| &c.value),
+                Some(&self.system_context.snapshot()),
             )
             .await;
         if let (Some(state), Some(checkpoint)) = (state, checkpoint) {
@@ -131,6 +139,18 @@ impl PresentationPersister {
             }
         }
         result
+    }
+
+    /// Writes the current system context into the existing transcript of
+    /// session_id. A session with no transcript yet is left alone: its
+    /// first save carries the context.
+    pub async fn persist_system_context(&self, session_id: &str) -> std::io::Result<()> {
+        let _writer = self.writer.lock().await;
+        let context = self.system_context.snapshot();
+        SessionTranscriptStore::new(&self.working_dir)
+            .save_system_context(session_id, &context)
+            .await
+            .map(|_| ())
     }
 
     /// Holds the single writer lock for a save that does not go through

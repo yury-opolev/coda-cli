@@ -60,6 +60,7 @@ might infer from its name. Unsupported operations are listed separately.
 | `session/setContextTier` | Reusable | Validate and set the session's context tier for the active model (`default`, `long_context`, or `auto` to clear). Unsupported or unconfirmable tiers return `ok: false` with a reason and change nothing. Session-only; clients persist `contextTierByModel` themselves. |
 | `session/setPermissionMode` | Reusable | Update the mode read by subsequent permission checks; not a persistent preference. |
 | `session/setSystemPrompt` | Reusable | Set/clear the session prompt override for subsequent turns. |
+| `session/setSystemContext` | Reusable | Set (`text` string) or remove (`text` null/absent) one keyed host-provided block appended after the system prompt, for the main agent, its steers and its subagents. Params `{ sessionId, key, text }`; result `{ ok, keys }`. Requires initialize; advertised as capability `session.systemContext`; saved with the session. See [serve-protocol](../serve-protocol.md#host-system-context-rust--sessionsystemcontext-capability). |
 | `session/setGoal` | Reusable | Configure the session goal and budgets; not fleet scheduling. |
 | `config/describe` | Reusable | Describe ownership, mutability, applicability and safe effective values. Available before initialize. |
 | `config/set` | Reusable | Delegate supported session settings to their validated setters. Refuse startup-only, file-owned and client-local settings. |

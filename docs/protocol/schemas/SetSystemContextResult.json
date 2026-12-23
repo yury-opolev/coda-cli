@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "properties": {
+    "ok": {
+      "type": "boolean"
+    },
+    "keys": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "ok",
+    "keys"
+  ],
+  "description": "The keys now held, in the order they appear in the prompt. Never the text.",
+  "title": "SetSystemContextResult",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

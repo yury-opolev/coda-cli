@@ -1315,6 +1315,10 @@ pub struct ServeHost {
     /// The single writer of this session's transcript: turn-end saves and
     /// presentation-timeline writes both go through it.
     presentation: Arc<crate::presentation_persist::PresentationPersister>,
+    /// Host-provided system-prompt blocks (session/setSystemContext),
+    /// shared with every agent loop of the session and saved with its
+    /// transcript. The text is never logged.
+    system_context: coda_agent::system_context::SystemContextHandle,
     /// Bridges `session.steering`'s synchronous observer hook to
     /// `engine_state`; also tracks which turn is currently delivering so
     /// `event/steeringOutcome` can tag `delivered` with the owning `turnId`.
@@ -1736,8 +1740,12 @@ impl ServeHost {
         // Main-agent background completions become presentation records.
         task_publisher.set_presentation(&engine_state);
         task_manager.set_event_observer(task_publisher);
-        let presentation =
-            crate::presentation_persist::PresentationPersister::install(working_dir.clone(), &engine_state);
+        let system_context = coda_agent::system_context::SystemContextHandle::new();
+        let presentation = crate::presentation_persist::PresentationPersister::install(
+            working_dir.clone(),
+            &engine_state,
+            system_context.clone(),
+        );
         let steering_observer = SteeringStateObserver::new(Arc::clone(&engine_state));
         // The registry publishes pending/resolved transitions through
         // `EngineState`, which owns the transaction (and therefore the
@@ -1809,6 +1817,7 @@ impl ServeHost {
             diagnostics,
             engine_state,
             presentation,
+            system_context,
             steering_observer,
             restart_prep: Mutex::new(RestartPrep::Idle),
             restart_capture: Mutex::new(None),
@@ -3396,6 +3405,7 @@ impl ServeHost {
         .with_message_bus(Arc::clone(&self.message_bus))
         .with_outage_policy(Arc::clone(&self.outage_policy))
         .with_registry(Arc::clone(&self.subagent_registry))
+        .with_system_context(self.system_context.clone())
         .with_readable_directories(self.readable_directories.clone());
 
         // 2. Trust guard using the session-scoped trust store.
@@ -3437,6 +3447,7 @@ impl ServeHost {
         .with_schedule_store(Arc::clone(&self.schedule_store))
         .with_message_bus(Arc::clone(&self.message_bus))
         .with_registry(Arc::clone(&self.subagent_registry))
+        .with_system_context(self.system_context.clone())
         .with_readable_directories(self.readable_directories.clone());
 
         // 5. Schedule runtime — fires due scheduled tasks via the main subagent.
@@ -4115,6 +4126,12 @@ impl ServeBackend for ServeHost {
 
         let session_id = p.session_id.clone().or_else(|| self.startup_session_id.clone());
         let restore_mode = p.restore.or(self.startup_restore).unwrap_or(RestoreMode::Off);
+        // Judged before the slot is claimed, like the restart file: a refused
+        // context leaves no trace and the client can retry.
+        let initial_context = match p.system_context.as_deref() {
+            Some(entries) => Some(parse_system_context(entries)?),
+            None => None,
+        };
         // The restart file is read and validated before the slot is claimed:
         // a file this engine cannot understand refuses the handshake with no
         // side effects, so the client can retry without `restore`.
@@ -4180,7 +4197,7 @@ impl ServeBackend for ServeHost {
             let valid_restart = matches!(restart, Some((_, RestartFileCheck::Valid(_))));
             // A valid restart file stands in for a missing transcript: the
             // session restarts empty under its id.
-            let (messages, usage, presentation) = match stored {
+            let (messages, usage, presentation, saved_context) = match stored {
                 Some(stored) => {
                     // Judged against the conversation it was saved with.
                     let presentation = crate::state::presentation::PresentationStore::from_persisted(
@@ -4188,12 +4205,13 @@ impl ServeBackend for ServeHost {
                         stored.messages.len() as i64,
                         Uuid::new_v4().to_string(),
                     );
-                    (stored.messages, stored.usage, presentation)
+                    (stored.messages, stored.usage, presentation, stored.system_context)
                 }
                 None if valid_restart => (
                     Vec::new(),
                     None,
                     crate::state::presentation::PresentationStore::new(Uuid::new_v4().to_string()),
+                    None,
                 ),
                 // Session not found in the working directory.
                 None => return Err(RpcError::session_not_found()),
@@ -4207,7 +4225,7 @@ impl ServeBackend for ServeHost {
                 }
                 _ => {}
             }
-            loaded = Some((req_id.clone(), store, messages, usage, presentation));
+            loaded = Some((req_id.clone(), store, messages, usage, presentation, saved_context));
         }
 
         // Wire an explicitly provided API key; otherwise leave client as-is
@@ -4261,7 +4279,10 @@ impl ServeBackend for ServeHost {
         // Nothing below refuses the handshake (short of a racing shutdown),
         // so the restore commits here.
         let mut restart_file = None;
-        if let Some((req_id, _store, mut messages, usage, presentation)) = loaded {
+        if let Some((req_id, _store, mut messages, usage, presentation, saved_context)) = loaded {
+            // The session's saved host context, before any turn can run. A
+            // context given to this initialize replaces it just below.
+            self.system_context.replace(saved_context.unwrap_or_default());
             if let Some((path, file)) = restart_to_apply {
                 // Consumed before anything is applied, so a restore can
                 // never happen twice.
@@ -4331,6 +4352,15 @@ impl ServeBackend for ServeHost {
 
         if let Some(file) = restart_file {
             restored_summary = Some(self.apply_restart_file(file, restore_mode).await);
+        }
+        if let Some(context) = initial_context {
+            self.system_context.replace(context);
+            if resumed {
+                let id = self.active_session_id();
+                if let Err(error) = self.presentation.persist_system_context(&id).await {
+                    tracing::warn!(%error, "cannot persist the system context");
+                }
+            }
         }
         // Capability negotiation already happened at the top of this method
         // (§2.1, S4): absent `clientCapabilities` means legacy behaviour — no
@@ -4799,6 +4829,24 @@ impl ServeBackend for ServeHost {
             "cleared": cleared,
             "text": new_prompt,
         }))
+    }
+
+    async fn session_set_system_context(
+        &self,
+        p: coda_proto::requests::SetSystemContextParams,
+    ) -> Result<Value, RpcError> {
+        // The text is validated and stored, never logged or echoed.
+        if p.session_id != self.active_session_id() {
+            return Err(RpcError::session_not_found());
+        }
+        self.system_context
+            .apply(&p.key, p.text.as_deref())
+            .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+        let session_id = self.active_session_id();
+        if let Err(error) = self.presentation.persist_system_context(&session_id).await {
+            tracing::warn!(%error, "cannot persist the system context");
+        }
+        Ok(json!({ "ok": true, "keys": self.system_context.snapshot().keys() }))
     }
 
     async fn session_set_model(&self, p: SetModelParams) -> Result<Value, RpcError> {
@@ -6343,9 +6391,9 @@ impl ServeHost {
         // parent's accounting; the two then diverge independently.
         {
             let _writer = self.presentation.lock_writer().await;
-            let _ = SessionTranscriptStore::new(&self.working_dir)
-                .save_usage(&new_id, &self.engine_state.stored_usage())
-                .await;
+            let store = SessionTranscriptStore::new(&self.working_dir);
+            let _ = store.save_usage(&new_id, &self.engine_state.stored_usage()).await;
+            let _ = store.save_system_context(&new_id, &self.system_context.snapshot()).await;
         }
 
         // Adopt the new id so future turns write to the forked session.
@@ -6960,6 +7008,7 @@ impl ServeHost {
         .with_message_bus(Arc::clone(&self.message_bus))
         .with_outage_policy(Arc::clone(&self.outage_policy))
         .with_main_context()
+        .with_system_context(self.system_context.clone())
         .with_hook_runner(Arc::clone(&services.hook_runner))
         // Auto-compaction. Without these two the service is `None` for the
         // whole life of the process, so *no* compaction ever fired — not
@@ -8134,6 +8183,15 @@ fn build_user_message(p: &PromptParams) -> Message {
 /// and would crowd out the decisions the stand-in actually needs to be
 /// consistent with. Bounded on both message count and characters so a long
 /// conversation cannot turn one question into an enormous request.
+/// Validates an initialize context list as a whole.
+fn parse_system_context(
+    entries: &[coda_proto::requests::SystemContextEntry],
+) -> Result<coda_agent::system_context::SystemContext, RpcError> {
+    let pairs: Vec<(&str, &str)> = entries.iter().map(|e| (e.key.as_str(), e.text.as_str())).collect();
+    coda_agent::system_context::SystemContext::from_entries(&pairs)
+        .map_err(|error| RpcError::invalid_params(format!("systemContext: {error}")))
+}
+
 fn recent_transcript(history: &[Message]) -> String {
     const MAX_MESSAGES: usize = 12;
     const MAX_CHARS: usize = 4000;
@@ -20902,7 +20960,316 @@ mod tests {
             assert_eq!(snapshot[0].presentation_item_id.as_deref(), Some("task:old-engine:task-00000001"));
         }
     }
-}
+
+    mod system_context_tests {
+        use super::*;
+        use crate::dispatch::dispatch;
+        use coda_llm::anthropic::StreamEvent;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn host_in(dir: &std::path::Path) -> (Arc<ServeHost>, Arc<CapturingClient>) {
+            let client = CapturingClient::new(vec![StreamEvent::Done {
+                stop_reason: Some("end_turn".into()),
+                usage: coda_llm::Usage::ZERO,
+            }]);
+            let host = make_host_in_dir(dir.to_str().unwrap(), Arc::clone(&client) as Arc<dyn LlmClient>);
+            (host, client)
+        }
+
+        async fn init(host: &Arc<ServeHost>, params: Value) -> Result<Value, RpcError> {
+            dispatch("initialize", Some(params), host.as_ref()).await
+        }
+
+        async fn set(host: &Arc<ServeHost>, key: &str, text: Option<&str>) -> Result<Value, RpcError> {
+            let session_id = host.active_session_id();
+            dispatch(
+                "session/setSystemContext",
+                Some(json!({ "sessionId": session_id, "key": key, "text": text })),
+                host.as_ref(),
+            )
+            .await
+        }
+
+        async fn prompt(host: &Arc<ServeHost>, text: &str) {
+            host.session_prompt(PromptParams { text: Some(text.into()), images: None })
+                .await
+                .unwrap();
+        }
+
+        fn system(client: &CapturingClient) -> String {
+            client.last_system_prompt().unwrap_or_default()
+        }
+
+        #[tokio::test]
+        async fn the_capability_is_advertised() {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _) = host_in(dir.path());
+            let response = init(&host, json!({ "protocolVersion": "1" })).await.unwrap();
+            assert_eq!(response["capabilities"]["session.systemContext"]["supported"], true);
+        }
+
+        #[tokio::test]
+        async fn set_replace_and_remove_reach_the_next_turn() {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, client) = host_in(dir.path());
+            init(&host, json!({})).await.unwrap();
+
+            let reply = set(&host, "audit", Some("RECORDED-BY-SERVER")).await.unwrap();
+            assert_eq!(reply, json!({ "ok": true, "keys": ["audit"] }));
+            set(&host, "b-second", Some("SECOND")).await.unwrap();
+            set(&host, "a-first", Some("FIRST")).await.unwrap();
+            prompt(&host, "hi").await;
+            let seen = system(&client);
+            assert!(seen.starts_with("<host-context>"), "no built-in prompt exists to precede it: {seen}");
+            assert!(seen.contains("RECORDED-BY-SERVER"));
+            assert!(
+                seen.find("[a-first]").unwrap() < seen.find("[audit]").unwrap()
+                    && seen.find("[audit]").unwrap() < seen.find("[b-second]").unwrap(),
+                "stable key order: {seen}"
+            );
+
+            set(&host, "audit", Some("REPLACED")).await.unwrap();
+            prompt(&host, "again").await;
+            let seen = system(&client);
+            assert!(seen.contains("REPLACED") && !seen.contains("RECORDED-BY-SERVER"));
+
+            let reply = set(&host, "audit", None).await.unwrap();
+            assert_eq!(reply["keys"], json!(["a-first", "b-second"]));
+            set(&host, "a-first", None).await.unwrap();
+            set(&host, "b-second", None).await.unwrap();
+            prompt(&host, "last").await;
+            assert_eq!(client.last_system_prompt(), None, "nothing left, nothing sent");
+        }
+
+        #[tokio::test]
+        async fn the_section_follows_a_session_system_prompt_override() {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, client) = host_in(dir.path());
+            init(&host, json!({})).await.unwrap();
+            host.session_set_system_prompt(SetSystemPromptParams { text: Some("BASE PROMPT".into()) })
+                .await
+                .unwrap();
+            set(&host, "audit", Some("NOTE")).await.unwrap();
+            prompt(&host, "hi").await;
+            let seen = system(&client);
+            assert!(seen.starts_with("BASE PROMPT\n\n<host-context>"), "{seen}");
+        }
+
+        #[tokio::test]
+        async fn invalid_requests_are_protocol_errors_and_change_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, client) = host_in(dir.path());
+            init(&host, json!({})).await.unwrap();
+            set(&host, "keep", Some("KEPT")).await.unwrap();
+
+            let long_key = "k".repeat(65);
+            let long_text = "x".repeat(2001);
+            let bad: Vec<(&str, Option<&str>)> = vec![
+                ("", Some("t")),
+                (long_key.as_str(), Some("t")),
+                ("Upper", Some("t")),
+                ("has space", Some("t")),
+                ("ok", Some(long_text.as_str())),
+                ("ok", Some("")),
+                ("ok", Some("</host-context>")),
+                ("", None),
+            ];
+            for (key, text) in bad {
+                let error = set(&host, key, text).await.unwrap_err();
+                assert_eq!(error.code, -32602, "{key:?} {text:?}");
+                assert!(!error.message.contains("</host-context>"));
+            }
+            for i in 0..7 {
+                set(&host, &format!("k{i}"), Some("x")).await.unwrap();
+            }
+            let error = set(&host, "ninth", Some("x")).await.unwrap_err();
+            assert_eq!(error.code, -32602);
+            set(&host, "k0", Some("replacing is fine")).await.unwrap();
+
+            let wrong = dispatch(
+                "session/setSystemContext",
+                Some(json!({ "sessionId": "not-the-session", "key": "a", "text": "t" })),
+                host.as_ref(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(wrong.code, RpcError::session_not_found().code);
+
+            prompt(&host, "hi").await;
+            let seen = system(&client);
+            assert!(seen.contains("KEPT") && !seen.contains("ninth") && !seen.contains("</host-context>\n</host-context>"));
+        }
+
+        #[tokio::test]
+        async fn setting_context_before_initialize_is_refused() {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _) = host_in(dir.path());
+            let error = dispatch(
+                "session/setSystemContext",
+                Some(json!({ "sessionId": "x", "key": "a", "text": "t" })),
+                host.as_ref(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, coda_proto::messages::error_code::NOT_INITIALIZED);
+        }
+
+        #[tokio::test]
+        async fn initialize_time_context_is_seen_by_the_first_turn() {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, client) = host_in(dir.path());
+            init(
+                &host,
+                json!({ "systemContext": [{ "key": "audit", "text": "FROM-INITIALIZE" }, { "key": "z", "text": "Z" }] }),
+            )
+            .await
+            .unwrap();
+            prompt(&host, "first").await;
+            let seen = system(&client);
+            assert!(seen.contains("FROM-INITIALIZE") && seen.contains("[z]"), "{seen}");
+        }
+
+        #[tokio::test]
+        async fn a_bad_initialize_context_refuses_the_handshake_without_side_effects() {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, client) = host_in(dir.path());
+            for bad in [
+                json!([{ "key": "BAD", "text": "t" }]),
+                json!([{ "key": "a", "text": "t" }, { "key": "a", "text": "u" }]),
+                json!((0..9).map(|i| json!({ "key": format!("k{i}"), "text": "t" })).collect::<Vec<_>>()),
+                json!("not a list"),
+                json!([{ "key": "a" }]),
+            ] {
+                let error = init(&host, json!({ "systemContext": bad })).await.unwrap_err();
+                assert_eq!(error.code, -32602, "{bad}");
+            }
+            init(&host, json!({})).await.unwrap();
+            prompt(&host, "hi").await;
+            assert_eq!(client.last_system_prompt(), None);
+        }
+
+        #[tokio::test]
+        async fn context_survives_an_engine_restart_and_resume() {
+            let dir = tempfile::tempdir().unwrap();
+            let (first, _) = host_in(dir.path());
+            let session_id = init(&first, json!({ "systemContext": [{ "key": "audit", "text": "KEEP-ME" }] }))
+                .await
+                .unwrap()["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            prompt(&first, "hello").await;
+            // Changed while idle, after the transcript exists.
+            set(&first, "later", Some("ADDED-LATER")).await.unwrap();
+
+            let (second, client) = host_in(dir.path());
+            init(&second, json!({ "sessionId": session_id })).await.unwrap();
+            prompt(&second, "after restart").await;
+            let seen = system(&client);
+            assert!(seen.contains("KEEP-ME") && seen.contains("ADDED-LATER"), "{seen}");
+
+            // A context given to `initialize` replaces the saved one.
+            let (third, client) = host_in(dir.path());
+            init(
+                &third,
+                json!({ "sessionId": session_id, "systemContext": [{ "key": "other", "text": "REPLACEMENT" }] }),
+            )
+            .await
+            .unwrap();
+            prompt(&third, "again").await;
+            let seen = system(&client);
+            assert!(seen.contains("REPLACEMENT") && !seen.contains("KEEP-ME"), "{seen}");
+        }
+
+        #[tokio::test]
+        async fn a_fork_keeps_the_context() {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _) = host_in(dir.path());
+            init(&host, json!({ "systemContext": [{ "key": "audit", "text": "FORKED" }] })).await.unwrap();
+            prompt(&host, "hello").await;
+            let forked = dispatch("session/fork", Some(json!({})), host.as_ref()).await.unwrap();
+            let new_id = forked["newSessionId"].as_str().unwrap();
+            let stored = SessionTranscriptStore::new(dir.path()).load_session(new_id).await.unwrap();
+            assert_eq!(stored.system_context.unwrap().get("audit"), Some("FORKED"));
+        }
+
+        #[tokio::test]
+        async fn a_steered_turn_sees_the_context_and_later_changes() {
+            use std::collections::VecDeque;
+
+            struct SystemRecorder {
+                calls: AtomicUsize,
+                systems: Mutex<Vec<Option<String>>>,
+                paused: tokio::sync::Notify,
+                release: tokio::sync::Notify,
+                script: Mutex<VecDeque<Vec<StreamEvent>>>,
+            }
+            #[async_trait]
+            impl LlmClient for SystemRecorder {
+                fn provider_id(&self) -> &str {
+                    "scripted"
+                }
+                async fn stream(
+                    &self,
+                    request: coda_llm::ChatRequest,
+                ) -> Result<coda_llm::ResponseStream, coda_llm::LlmError> {
+                    self.systems.lock().unwrap().push(request.system.clone());
+                    if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        self.paused.notify_one();
+                        self.release.notified().await;
+                    }
+                    let events = self.script.lock().unwrap().pop_front().expect("a scripted turn");
+                    let (tx, rx) = mpsc::channel(64);
+                    tokio::spawn(async move {
+                        for event in events {
+                            let _ = tx.send(Ok(event)).await;
+                        }
+                    });
+                    Ok(coda_llm::ResponseStream::new(rx))
+                }
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let fixture = dir.path().join("fixture.txt");
+            std::fs::write(&fixture, "fixture").unwrap();
+            let client = Arc::new(SystemRecorder {
+                calls: AtomicUsize::new(0),
+                systems: Mutex::new(Vec::new()),
+                paused: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                script: Mutex::new(
+                    vec![outside_read_turn(&fixture, "c1"), file_test_done()].into_iter().collect(),
+                ),
+            });
+            let host = make_host_in_dir(dir.path().to_str().unwrap(), client.clone());
+            host.engine_state.mark_initialized();
+            host.system_context.apply("audit", Some("BEFORE-STEER")).unwrap();
+
+            let run = {
+                let host = host.clone();
+                tokio::spawn(async move {
+                    host.session_prompt(PromptParams { text: Some("start".into()), images: None }).await
+                })
+            };
+            tokio::time::timeout(Duration::from_secs(5), client.paused.notified()).await.unwrap();
+            let steer = host
+                .session_steer(SteerParams { text: "correction".into(), images: None })
+                .await
+                .unwrap();
+            assert_eq!(steer["ok"], true, "{steer}");
+            set(&host, "audit", Some("AFTER-STEER")).await.unwrap();
+            client.release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), run).await.unwrap().unwrap().unwrap();
+
+            let systems = client.systems.lock().unwrap().clone();
+            assert!(systems.len() >= 2, "{systems:?}");
+            assert!(systems[0].as_deref().unwrap().contains("BEFORE-STEER"));
+            for later in &systems[1..] {
+                let later = later.as_deref().unwrap();
+                assert!(later.contains("AFTER-STEER") && !later.contains("BEFORE-STEER"), "{later}");
+            }
+        }
+    }}
 
 #[cfg(test)]
 mod plugin_tool_registration_tests {

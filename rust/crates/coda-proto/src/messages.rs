@@ -37,6 +37,9 @@ pub mod method {
     pub const SET_MODEL: &str = "session/setModel";
     pub const SET_PERMISSION_MODE: &str = "session/setPermissionMode";
     pub const SET_SYSTEM_PROMPT: &str = "session/setSystemPrompt";
+    /// Sets or removes one keyed, host-provided block appended to the
+    /// system prompt (advertised as [`super::SYSTEM_CONTEXT_CAPABILITY`]).
+    pub const SET_SYSTEM_CONTEXT: &str = "session/setSystemContext";
     pub const REASONING_CAPABILITY: &str = "model/reasoningCapability";
     /// The active model's context tiers and the requested/effective tier.
     pub const CONTEXT_CAPABILITY: &str = "model/contextCapability";
@@ -268,6 +271,11 @@ pub struct InitializeParams {
     /// Absent or `false` restores nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore: Option<RestoreMode>,
+    /// Host-provided system context applied before the first turn; replaces
+    /// any context saved with a resumed session. Needs the
+    /// [`SYSTEM_CONTEXT_CAPABILITY`] capability (older engines ignore it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_context: Option<Vec<crate::requests::SystemContextEntry>>,
 }
 
 impl InitializeParams {
@@ -279,6 +287,7 @@ impl InitializeParams {
             session_id: None,
             client_capabilities: None,
             restore: None,
+            system_context: None,
         }
     }
 
@@ -558,6 +567,10 @@ pub struct SteerParams {
 
 /// Capability an engine advertises when `session/steer` accepts `images`.
 pub const STEERING_IMAGES_CAPABILITY: &str = "steering.images";
+
+/// Capability key (in `initialize`'s `capabilities`) for
+/// `session/setSystemContext` and `initialize.systemContext`.
+pub const SYSTEM_CONTEXT_CAPABILITY: &str = "session.systemContext";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

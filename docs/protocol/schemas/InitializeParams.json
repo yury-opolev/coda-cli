@@ -44,6 +44,16 @@
         }
       ],
       "description": "Restore the state saved by `session/prepareRestart` for `sessionId`.\nAbsent or `false` restores nothing."
+    },
+    "systemContext": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "$ref": "#/$defs/SystemContextEntry"
+      },
+      "description": "Host-provided system context applied before the first turn; replaces\nany context saved with a resumed session. Needs the\n[`SYSTEM_CONTEXT_CAPABILITY`] capability (older engines ignore it)."
     }
   },
   "required": [
@@ -90,6 +100,22 @@
           "const": "suspended"
         }
       ]
+    },
+    "SystemContextEntry": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "text"
+      ],
+      "description": "One host-provided system-context block. Limits: `key` is 1–64 characters\nof `[a-z0-9._-]`; `text` is plain text of at most 2000 characters."
     }
   }
 }

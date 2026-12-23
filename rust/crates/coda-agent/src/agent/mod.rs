@@ -189,6 +189,8 @@ pub struct AgentLoop {
     // Configuration.
     model: String,
     system_prompt: Option<String>,
+    /// Host-provided notes appended to the system prompt, read per request.
+    system_context: Option<crate::system_context::SystemContextHandle>,
     max_tokens: u32,
     /// The model's context window, used to shrink `max_tokens` when the prompt
     /// is close enough to the window that the full budget would not fit.
@@ -257,14 +259,23 @@ impl AgentLoop {
     /// model's context window.
     fn request_max_tokens(&self, history: &[Message], tools: &[coda_llm::ToolDefinition]) -> u32 {
         let estimate = TokenEstimator::estimate(history)
-            + request_overhead_tokens(self.system_prompt.as_deref(), tools);
+            + request_overhead_tokens(self.effective_system().as_deref(), tools);
         output_budget::clamp_to_context_window(self.max_tokens, self.context_window, estimate)
     }
 
     /// Fingerprint and overhead of a request this loop sends with `tools`.
     fn request_shape(&self, tools: &[coda_llm::ToolDefinition]) -> (u64, usize) {
-        let system = self.system_prompt.as_deref();
+        let system = self.effective_system();
+        let system = system.as_deref();
         (request_fingerprint(&self.model, system, tools), request_overhead_tokens(system, tools))
+    }
+
+    /// The built-in/override prompt followed by the host context section.
+    fn effective_system(&self) -> Option<String> {
+        match &self.system_context {
+            Some(context) => context.compose(self.system_prompt.as_deref()),
+            None => self.system_prompt.clone(),
+        }
     }
 
     /// The limits a compaction in this loop works within.
@@ -584,8 +595,8 @@ impl AgentLoop {
                 .with_max_tokens(self.request_max_tokens(history, &tool_defs))
                 .with_effort(self.effort)
                 .with_tools(tool_defs.clone());
-            if let Some(sys) = &self.system_prompt {
-                request = request.with_system(sys.clone());
+            if let Some(sys) = self.effective_system() {
+                request = request.with_system(sys);
             }
 
             // 7. Stream with retry arms.
@@ -647,8 +658,8 @@ impl AgentLoop {
                                         )
                                         .with_effort(self.effort)
                                         .with_tools(tool_defs.clone());
-                                    if let Some(sys) = &self.system_prompt {
-                                        request = request.with_system(sys.clone());
+                                    if let Some(sys) = self.effective_system() {
+                                        request = request.with_system(sys);
                                     }
                                     continue; // retry with compacted history
                                 }
@@ -1227,6 +1238,7 @@ pub struct AgentLoopBuilder {
     start_parked: bool,
     model: String,
     system_prompt: Option<String>,
+    system_context: Option<crate::system_context::SystemContextHandle>,
     max_tokens: u32,
     context_window: Option<usize>,
     max_iterations: usize,
@@ -1277,6 +1289,7 @@ impl AgentLoopBuilder {
             start_parked: false,
             model: "claude-opus-4-5".into(),
             system_prompt: None,
+            system_context: None,
             max_tokens: DEFAULT_MAX_TOKENS,
             context_window: None,
             max_iterations: 500,
@@ -1317,6 +1330,13 @@ impl AgentLoopBuilder {
 
     pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.system_prompt = Some(prompt.into());
+        self
+    }
+
+    /// Appends the session's host-provided context to every request's system
+    /// prompt. The handle is read per request, so changes apply live.
+    pub fn with_system_context(mut self, context: crate::system_context::SystemContextHandle) -> Self {
+        self.system_context = Some(context);
         self
     }
 
@@ -1540,6 +1560,7 @@ impl AgentLoopBuilder {
             start_parked: self.start_parked,
             model: self.model,
             system_prompt: self.system_prompt,
+            system_context: self.system_context,
             max_tokens: self.max_tokens,
             context_window: self.context_window,
             max_iterations: self.max_iterations,
@@ -5872,6 +5893,58 @@ mod tests {
         cancel.cancel();
         let _ = run.await;
     }
+
+    #[tokio::test]
+    async fn host_system_context_is_appended_to_every_request() {
+        use crate::system_context::SystemContextHandle;
+
+        let handle = SystemContextHandle::new();
+        handle.apply("audit", Some("This conversation is audited.")).unwrap();
+        let client = MockLlmClient::new(vec![
+            vec![Ok(tool_use_event("t1", "tool_a")), Ok(done())],
+            vec![Ok(StreamEvent::TextDelta("fin".into())), Ok(done())],
+        ]);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let tools = Arc::new(ToolRegistry::new([
+            MockTool::new("tool_a", true, log) as Arc<dyn crate::tool::Tool>
+        ]));
+        let agent = AgentLoopBuilder::new(client.clone(), Arc::new(AllowAll), tools)
+            .with_system_prompt("BASE")
+            .with_system_context(handle.clone())
+            .build();
+        let mut history = vec![Message::user("go")];
+        agent.run(&mut history, &NullSink, None, CancellationToken::new()).await.unwrap();
+
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            let system = request.system.as_deref().unwrap();
+            assert!(system.starts_with("BASE\n\n<host-context>"), "{system}");
+            assert!(system.contains("This conversation is audited."));
+        }
+    }
+
+    #[tokio::test]
+    async fn host_system_context_alone_is_the_prompt_when_there_is_no_base() {
+        use crate::system_context::SystemContextHandle;
+
+        let handle = SystemContextHandle::new();
+        let client = MockLlmClient::new(vec![
+            vec![Ok(StreamEvent::TextDelta("a".into())), Ok(done())],
+            vec![Ok(StreamEvent::TextDelta("b".into())), Ok(done())],
+        ]);
+        let tools = Arc::new(ToolRegistry::new([] as [Arc<dyn crate::tool::Tool>; 0]));
+        let agent = AgentLoopBuilder::new(client.clone(), Arc::new(AllowAll), tools)
+            .with_system_context(handle.clone())
+            .build();
+        let mut history = vec![Message::user("one")];
+        agent.run(&mut history, &NullSink, None, CancellationToken::new()).await.unwrap();
+        handle.apply("n", Some("note")).unwrap();
+        history.push(Message::user("two"));
+        agent.run(&mut history, &NullSink, None, CancellationToken::new()).await.unwrap();
+
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests[0].system, None);
+        assert!(requests[1].system.as_deref().unwrap().starts_with("<host-context>"));
+    }
 }
-
-

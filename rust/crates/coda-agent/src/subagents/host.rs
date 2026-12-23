@@ -98,6 +98,8 @@ pub struct SubagentHost {
     /// Extra roots the read-only file tools may read (plugin directories),
     /// handed to every child.
     readable_directories: Option<std::collections::HashSet<String>>,
+    /// The session's host-provided system context, shared with every child.
+    system_context: Option<crate::system_context::SystemContextHandle>,
 }
 
 impl SubagentHost {
@@ -136,6 +138,7 @@ impl SubagentHost {
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
             registry: Arc::new(SubagentRegistry::empty()),
             readable_directories: None,
+            system_context: None,
         })
     }
 
@@ -200,6 +203,17 @@ impl SubagentHost {
     pub fn with_registry(self: Arc<Self>, registry: Arc<SubagentRegistry>) -> Arc<Self> {
         let mut host = self.clone_for_background();
         host.registry = registry;
+        Arc::new(host)
+    }
+
+    /// Appends the session's host-provided context to every child's system
+    /// prompt (read live, per request).
+    pub fn with_system_context(
+        self: Arc<Self>,
+        context: crate::system_context::SystemContextHandle,
+    ) -> Arc<Self> {
+        let mut host = self.clone_for_background();
+        host.system_context = Some(context);
         Arc::new(host)
     }
 
@@ -457,6 +471,9 @@ impl SubagentHost {
 
         if let Some(dirs) = &self.readable_directories {
             builder = builder.with_readable_directories(dirs.clone());
+        }
+        if let Some(context) = &self.system_context {
+            builder = builder.with_system_context(context.clone());
         }
 
         if let Some(store) = &self.schedule_store {
@@ -820,6 +837,7 @@ impl SubagentHost {
             semaphore: self.semaphore.clone(),
             registry: self.registry.clone(),
             readable_directories: self.readable_directories.clone(),
+            system_context: self.system_context.clone(),
         }
     }
 }
@@ -1270,6 +1288,70 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("a:advocate") && err.contains("b:advocate"), "{err}");
         assert_eq!(client.0.lock().unwrap().len(), 1, "no model call for an ambiguous type");
+    }
+
+    /// A subagent sees the session's host context after its own role prompt.
+    #[tokio::test]
+    async fn subagent_prompt_carries_the_host_system_context() {
+        use coda_llm::anthropic::StreamEvent;
+        use coda_llm::{LlmError, Usage};
+        use async_trait::async_trait as at;
+        use crate::permission::PermissionPrompt;
+
+        struct Capture(std::sync::Mutex<Vec<String>>);
+        #[at]
+        impl coda_llm::LlmClient for Capture {
+            fn provider_id(&self) -> &str { "mock" }
+            async fn stream(&self, r: coda_llm::ChatRequest) -> Result<coda_llm::ResponseStream, LlmError> {
+                self.0.lock().unwrap().push(r.system.clone().unwrap_or_default());
+                let events = vec![
+                    Ok(StreamEvent::TextDelta("done".into())),
+                    Ok(StreamEvent::Done { stop_reason: Some("end_turn".into()), usage: Usage::ZERO }),
+                ];
+                let (tx, rx) = tokio::sync::mpsc::channel(8);
+                tokio::spawn(async move { for e in events { let _ = tx.send(e).await; } });
+                Ok(coda_llm::ResponseStream::new(rx))
+            }
+        }
+        struct AllowAll;
+        #[at]
+        impl PermissionPrompt for AllowAll {
+            async fn request(&self, _: &dyn crate::tool::Tool, _: &str, _: CancellationToken) -> bool { true }
+        }
+
+        let client = Arc::new(Capture(std::sync::Mutex::new(Vec::new())));
+        let mgr = crate::tasks::TaskManager::new(
+            "sysctx-session",
+            Some(std::env::temp_dir().join("coda-host-sysctx-tests")),
+            4096,
+            10,
+        );
+        let context = crate::system_context::SystemContextHandle::new();
+        context.apply("audit", Some("AUDIT-NOTE")).unwrap();
+        let host = SubagentHost::new(
+            Arc::clone(&client) as Arc<dyn coda_llm::LlmClient>,
+            Arc::new(AllowAll),
+            Arc::new(PermissionModeState::new(crate::permission::PermissionMode::Default)),
+            Arc::new(crate::tool::ToolRegistry::new([] as [Arc<dyn crate::tool::Tool>; 0])),
+            Arc::new(crate::tool::ToolQuarantine::new()),
+            mgr,
+            "model",
+            4096,
+            5,
+            ".",
+            None,
+            2,
+        )
+        .with_system_context(context.clone());
+
+        let request = SubagentRequest::foreground("general-purpose", "go", "t1", 1);
+        host.run_foreground(request, Arc::new(crate::events::NullSink), CancellationToken::new())
+            .await
+            .expect("run completes");
+        let seen = client.0.lock().unwrap().clone();
+        let role_end = seen[0].find("# Environment").expect("role prompt");
+        let section = seen[0].find("<host-context>").expect("host section");
+        assert!(role_end < section && seen[0].contains("AUDIT-NOTE"), "{seen:?}");
     }
 
     /// A subagent requests the budget resolved for the model it runs on, not
