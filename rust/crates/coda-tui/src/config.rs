@@ -109,7 +109,7 @@ pub enum ConfigError {
 }
 
 /// Reads a JSON document, treating a missing file as an empty object.
-fn read_json(path: &Path) -> Result<Value, ConfigError> {
+pub(crate) fn read_json(path: &Path) -> Result<Value, ConfigError> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -328,6 +328,11 @@ impl Settings {
             .as_object_mut()
             .expect("object")
             .insert("showHistoryPagingNotice".into(), Value::Bool(show));
+    }
+
+    /// Sets one value of the `remote` section (see [`crate::remote::RemoteSettings`]).
+    pub fn set_remote(&mut self, key: &str, value: Value) {
+        self.object_mut("remote").insert(key.to_owned(), value);
     }
 
     pub fn tool_display_mode(&self) -> Option<&str> {

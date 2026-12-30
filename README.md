@@ -526,6 +526,48 @@ its in-memory state: `session/prepareRestart` drains it into a restart file that
 engine applies on `initialize { sessionId, restore: true }` (or `coda serve --restore
 --session <id>`) — see [Planned restart](docs/serve-protocol.md#planned-restart-rust).
 
+### Remote control: go on from your phone
+
+A session in the terminal can also be a chat in
+[push-messenger](https://github.com/yury-opolev/push-messenger). You read along, send prompts and
+answer approvals from your phone, and go on at the desk at any moment. Both show the same session.
+
+You need a push-messenger server that has computers turned on, and its program `push-agent-bridge`
+(Windows only for now) in `%LOCALAPPDATA%\Programs\push-messenger`. When it is somewhere else, set
+`remote.bridgePath`. Coda never takes it from the current folder or from `PATH`.
+
+```
+/remote-setup https://chat.example.com   connect this computer, once: click Connect in the browser
+/remote-setup --code <code>              the same with a code that you made in push-messenger
+/remote-control                          connect this session; again: show the state
+/remote-control tools                    let the session see your other sessions and write to them
+/remote-control off                      disconnect this session; it goes on in the terminal
+/remote-clean                            disconnect this computer and delete its key
+```
+
+- **The first answer counts.** An approval, a question or a plan is open in both places. When the
+  connection is lost, it stays open in the terminal.
+- **Text from the phone is text for the model.** A `/` or a `!` at its start does nothing here, and
+  the phone cannot change the permission mode.
+- **With approvals off** (`bypassPermissions` or a goal), whoever controls your push-messenger account
+  can run commands on this computer. `/remote-control` then connects only after
+  `/remote-control yes`. A goal counts until you clear it with `/goal`, also when it was reached.
+- **Messages of your other sessions** come as information. While the engine works on one, each command
+  and each change is asked for, except what your own allow rules permit. With approvals off they are
+  refused.
+- **`/remote-control tools`** restarts the engine and keeps the conversation. A running engine cannot
+  get new tools. The engine then reads a copy of your `~/.coda/.mcp.json`, in `~/.coda/remote`.
+- After `coda --resume <id>`, `/remote-control` gives the same chat again, with what it missed. A fork
+  is a new session with a new chat.
+
+Coda keeps the server's address and a random value in `~/.coda/settings.json`. The key is in Windows key
+storage. A project file can set none of this:
+
+```json
+{ "remote": { "server": "https://chat.example.com", "bridgePath": "C:\\tools\\push-agent-bridge.exe", "autoConnect": false } }
+```
+
+`autoConnect` connects each new session by itself, except while approvals are off.
 ### Model, effort & context
 
 - **`/model [id]`** shows or sets the chat model. With no argument it lists the

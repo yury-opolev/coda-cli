@@ -371,6 +371,27 @@ pub const COMMANDS: &[CommandSpec] = &[
         summary: "Import a *.coda-session.json bundle into this workspace.",
         scope: Scope::Local,
     },
+    CommandSpec {
+        name: "remote-setup",
+        aliases: &[],
+        args: "[<server>] [--code <code>]",
+        summary: "Connect this computer to push-messenger, once.",
+        scope: Scope::Local,
+    },
+    CommandSpec {
+        name: "remote-control",
+        aliases: &[],
+        args: "[off | tools]",
+        summary: "Go on with this session from your phone, in push-messenger.",
+        scope: Scope::Local,
+    },
+    CommandSpec {
+        name: "remote-clean",
+        aliases: &[],
+        args: "",
+        summary: "Disconnect this computer from push-messenger and delete its key.",
+        scope: Scope::Local,
+    },
 ];
 
 impl CommandSpec {

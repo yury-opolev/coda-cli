@@ -87,6 +87,7 @@ impl App {
         if !ok {
             anyhow::bail!("goal parameters were not applied");
         }
+        self.remote_goal(goal.is_some());
         Ok(())
     }
 

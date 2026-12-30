@@ -1,0 +1,829 @@
+//! Remote control: this session is also a chat in push-messenger (`crate::remote`).
+//!
+//! The terminal decides the order. The chat is told what happens here from two places: the
+//! reducer ([`App::remote_saw`]) and the engine's events ([`App::remote_passes`]). What the chat
+//! wants waits in one list and runs between two loop iterations ([`App::remote_step`]). Open
+//! requests and the state of the approvals are compared there too, so no way to change them can
+//! be forgotten.
+
+mod commands;
+
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use coda_client::Responder;
+use coda_proto::events::event_method;
+use coda_proto::jsonrpc::error_codes;
+use coda_proto::state::StateSnapshot;
+use coda_proto::messages::{method, server_method, PromptParams, SetPermissionModeParams, SteerResult};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+
+use super::{image, App};
+use crate::api::view::{parse_state_frame, Frame};
+use crate::remote::history::{missed, newest, text_key, FromChat, Missed};
+use crate::remote::link::{Link, LinkEvent, Origin, RemotePrompt, State};
+use crate::remote::bridge::{self, Computer, Refusal};
+use crate::state::{PendingPrompt, UiEvent};
+use crate::transcript::NoticeLevel;
+
+const HISTORY_WAIT: Duration = Duration::from_secs(20);
+/// The mode in which each command and each change is asked for.
+const ASKS: &str = "default";
+/// The mode in which nothing is changed at all.
+const PLANS: &str = "plan";
+const BYPASS: &str = "bypassPermissions";
+/// A steer that came too early or too late is tried again after this.
+const STEER_AGAIN: Duration = Duration::from_millis(500);
+/// The engine reads the report of a task at once. Without a turn after this, there is none.
+const REPORT_WAIT: Duration = Duration::from_secs(3);
+
+/// Something for the event loop, from the connection `run`.
+pub(in crate::app) struct RemoteEvent {
+    run: u64,
+    what: Happened,
+}
+
+enum Happened {
+    Link(LinkEvent),
+    /// The history was read for the bridge.
+    Read { read: u64, missed: Option<Missed>, responder: Responder },
+    /// The newest complete entry after a turn.
+    Newest(String),
+    /// A time is up: the step after this looks again.
+    Look,
+    Computer { job: commands::Job, server: String, result: Result<Computer, Refusal> },
+}
+
+/// A message for the chat while the history is read.
+enum Held {
+    Event(Frame),
+    Prompt(Origin, String),
+    Note(String),
+}
+
+/// How far the chat is.
+enum Phase {
+    /// The bridge did not ask for the history yet, so what happens now will be in it.
+    Before,
+    Reading(Vec<Held>),
+    /// The history had every event up to `cursor`.
+    Live { cursor: i64 },
+}
+
+struct Active {
+    run: u64,
+    session: String,
+    link: Link,
+    state: State,
+    phase: Phase,
+    /// Counts the reads of the history: only the last one is used.
+    read: u64,
+    /// The request that is open in the chat.
+    asked: Option<String>,
+    /// The mode and the goal that the chat knows.
+    told: (String, bool),
+    prompts: VecDeque<RemotePrompt>,
+    /// Apart from the prompts: a turn can wait for an answer while a prompt waits for the turn.
+    answers: VecDeque<(String, Value)>,
+    /// The first prompt is not steered before this.
+    not_before: Option<Instant>,
+    /// The engine whose events the chat gets, and the number of the last one.
+    engine: Option<String>,
+    last_seen: i64,
+    /// Messages of the chat that the model did not get, and the chat knows it.
+    unsent: HashSet<String>,
+    /// Prompts of the chat whose turn runs.
+    waiting: Vec<Responder>,
+    /// What the bridge offers for the engine.
+    tools: Option<Value>,
+}
+
+/// The user's mode, while everything is asked for.
+struct Lent {
+    mode: String,
+    /// Tasks that ran before and have nothing to do with it.
+    before: BTreeSet<String>,
+    /// A task began meanwhile.
+    had_tasks: bool,
+    quiet_since: Option<Instant>,
+}
+
+pub(in crate::app) struct Remote {
+    tx: mpsc::UnboundedSender<RemoteEvent>,
+    rx: Option<mpsc::UnboundedReceiver<RemoteEvent>>,
+    runs: u64,
+    active: Option<Active>,
+    /// The engine's permission mode, from its last snapshot.
+    mode: Option<String>,
+    /// The engine keeps a goal until it is cleared, also when it was reached.
+    has_goal: bool,
+    /// The goal was cleared, and the turn that runs still has it.
+    goal_is_ending: bool,
+    /// The outcome of a turn is on its way to the reducer.
+    pub(in crate::app) outcome_is_due: bool,
+    /// A turn ran at the last look, also one that the engine started by itself.
+    was_busy: bool,
+    model: Option<String>,
+    /// Who wrote the prompt that is given to the reducer next.
+    writer: Option<Origin>,
+    from_chat: FromChat,
+    /// The user's mode, while the engine works on the text of another agent and asks for
+    /// everything.
+    lent: Option<Lent>,
+    /// The running tasks, from each event of the engine. The terminal's own list can miss one that
+    /// a snapshot covers.
+    tasks: BTreeSet<String>,
+    /// A command about the computer runs.
+    job: Option<commands::Job>,
+    /// The address of a new connection, to be kept.
+    new_server: Option<String>,
+    /// The user agreed to a restart for the tools. Each later restart has them too.
+    wants_tools: bool,
+    /// The tools that the engine has.
+    engine_tools: Option<Value>,
+    /// How often a bridge that died may be started again.
+    restarts: u32,
+    /// The session whose bridge is started again next.
+    again: Option<String>,
+}
+
+impl Default for Remote {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            tx,
+            rx: Some(rx),
+            runs: 0,
+            active: None,
+            mode: None,
+            has_goal: false,
+            goal_is_ending: false,
+            outcome_is_due: false,
+            was_busy: false,
+            model: None,
+            writer: None,
+            from_chat: FromChat::new(),
+            lent: None,
+            tasks: BTreeSet::new(),
+            job: None,
+            new_server: None,
+            wants_tools: false,
+            engine_tools: None,
+            restarts: 0,
+            again: None,
+        }
+    }
+}
+
+impl Remote {
+    /// The receiving end, for the event loop to select on. Taken once.
+    pub(in crate::app) fn take_events(&mut self) -> mpsc::UnboundedReceiver<RemoteEvent> {
+        self.rx.take().unwrap_or_else(|| mpsc::unbounded_channel().1)
+    }
+
+    /// The mode that the user chose. One that is not known counts as one without approvals.
+    fn users_mode(&self) -> &str {
+        self.lent.as_ref().map(|lent| lent.mode.as_str()).or(self.mode.as_deref()).unwrap_or(BYPASS)
+    }
+
+    fn approvals_are_off(&self) -> bool {
+        self.has_goal || !["default", "acceptEdits", "plan"].contains(&self.users_mode())
+    }
+
+    /// Wakes the event loop after `time`.
+    fn look_after(&self, time: Duration) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(time).await;
+            let _ = tx.send(RemoteEvent { run: 0, what: Happened::Look });
+        });
+    }
+
+    /// Passes a message on, or keeps it until the chat has what came before.
+    fn tell(&mut self, message: Held) {
+        let Some(active) = &mut self.active else { return };
+        match &mut active.phase {
+            Phase::Before => {}
+            Phase::Reading(held) => held.push(message),
+            Phase::Live { cursor } => send(&active.link, *cursor, message),
+        }
+    }
+}
+
+fn send(link: &Link, cursor: i64, message: Held) {
+    match message {
+        // An engine without numbers gives -1.
+        Held::Event(frame) if frame.seq < 0 || frame.seq > cursor => {
+            link.event(&frame.method, Some(frame.params));
+        }
+        Held::Event(_) => {}
+        Held::Prompt(origin, text) => link.prompt(origin, &text),
+        Held::Note(text) => link.note(&text),
+    }
+}
+
+/// Whether the answer has the prompt already. Each new entry of it stands for one prompt.
+fn holds_prompt(recent: &mut Vec<String>, text: &str) -> bool {
+    let place = recent.iter().position(|recent| recent == text.trim());
+    place.map(|place| recent.remove(place)).is_some()
+}
+
+/// The engine's name of a mode that the user chose here.
+fn wire_mode(chosen: &str) -> &'static str {
+    match chosen {
+        "default" => ASKS,
+        "acceptEdits" => "acceptEdits",
+        "plan" => PLANS,
+        _ => BYPASS,
+    }
+}
+
+fn request_of(prompt: &PendingPrompt) -> (&'static str, Value) {
+    match prompt {
+        PendingPrompt::Permission { tool, preview } => {
+            (server_method::PERMISSION, json!({ "toolName": tool, "inputPreview": preview }))
+        }
+        PendingPrompt::Question { question, options, multi_select, allow_free_text, .. } => (
+            server_method::QUESTION,
+            json!({
+                "question": question, "options": options, "multiSelect": multi_select,
+                "allowFreeText": allow_free_text,
+            }),
+        ),
+        PendingPrompt::PlanApproval { plan } => (server_method::PLAN_APPROVAL, json!({ "plan": plan })),
+    }
+}
+
+/// The decision in `answer`; `None` when it does not fit the request.
+fn decision(prompt: &PendingPrompt, answer: &Value) -> Option<(bool, Option<String>)> {
+    match prompt {
+        PendingPrompt::Permission { .. } => Some((answer.get("allow")?.as_bool()?, None)),
+        PendingPrompt::PlanApproval { .. } => Some((answer.get("approve")?.as_bool()?, None)),
+        PendingPrompt::Question { .. } => Some((true, Some(answer.get("answer")?.as_str()?.to_owned()))),
+    }
+}
+
+impl App {
+    /// This session is a chat from now on.
+    fn remote_begins(&mut self, link: Link, mut events: mpsc::UnboundedReceiver<LinkEvent>) {
+        self.remote.runs += 1;
+        let (run, tx) = (self.remote.runs, self.remote.tx.clone());
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                let _ = tx.send(RemoteEvent { run, what: Happened::Link(event) });
+            }
+        });
+        self.remote.active = Some(Active {
+            run,
+            session: self.state.session_id.clone().unwrap_or_default(),
+            link,
+            state: State::Connecting,
+            phase: Phase::Before,
+            read: 0,
+            asked: None,
+            told: (self.remote.users_mode().to_owned(), self.remote.has_goal),
+            prompts: VecDeque::new(),
+            answers: VecDeque::new(),
+            not_before: None,
+            engine: self.view.engine_instance_id().map(str::to_owned),
+            last_seen: -1,
+            unsent: HashSet::new(),
+            waiting: Vec::new(),
+            tools: None,
+        });
+        self.remote_shows();
+    }
+
+    /// The session goes on in the terminal only.
+    fn remote_ends(&mut self) {
+        self.remote.active = None;
+        self.remote.again = None;
+        self.remote_shows();
+    }
+
+    fn remote_shows(&mut self) {
+        self.state.remote = self.remote_status();
+        self.dirty = true;
+    }
+
+    /// For the status line; `None`: remote control is off.
+    fn remote_status(&self) -> Option<&'static str> {
+        Some(match self.remote.active.as_ref()?.state {
+            State::Connecting => "remote: connecting",
+            State::Online => "remote: online",
+            State::Offline => "remote: offline (retrying)",
+        })
+    }
+
+    /// An event of the engine as it came, before the terminal's own fence: that one drops what a
+    /// snapshot covers, and the chat gets no snapshot. Reasoning stays here.
+    pub(in crate::app) fn remote_passes(&mut self, method: &str, params: Option<&Value>) {
+        self.remote_counts_tasks(method, params);
+        let Some(active) = &mut self.remote.active else { return };
+        let frame = Frame::new(method, params.cloned());
+        let engine = frame.params.get("engineInstanceId").and_then(Value::as_str);
+        if engine.is_some() && engine != active.engine.as_deref() {
+            active.engine = engine.map(str::to_owned);
+            self.remote_has_another_engine();
+        }
+        let Some(active) = &mut self.remote.active else { return };
+        if frame.seq >= 0 {
+            let has_hole = active.last_seen >= 0 && frame.seq > active.last_seen + 1;
+            active.last_seen = active.last_seen.max(frame.seq);
+            if has_hole {
+                self.remote_note("Something got lost here. The terminal shows all of it.");
+            }
+        }
+        let is_for_the_chat =
+            !frame.method.starts_with("event/thinking") && parse_state_frame(&frame.method, &frame.params).is_none();
+        if is_for_the_chat {
+            self.remote.tell(Held::Event(frame));
+        }
+    }
+
+    fn remote_counts_tasks(&mut self, method: &str, params: Option<&Value>) {
+        let has_begun = method == event_method::TASK_STARTED;
+        if !has_begun && method != event_method::TASK_COMPLETED {
+            return;
+        }
+        let Some(task) = params.and_then(|params| params.get("taskId")).and_then(Value::as_str) else { return };
+        if has_begun {
+            self.remote.tasks.insert(task.to_owned());
+            if let Some(lent) = &mut self.remote.lent {
+                lent.before.remove(task);
+                lent.had_tasks = true;
+            }
+        } else {
+            self.remote.tasks.remove(task);
+        }
+    }
+
+    /// The user chose a mode in the terminal: it holds now, whatever was lent.
+    pub(in crate::app) fn remote_mode_chosen(&mut self, chosen: &str) {
+        self.remote.mode = Some(wire_mode(chosen).to_owned());
+        self.remote.lent = None;
+    }
+
+    /// A goal was set or cleared. A running turn keeps the one that it began with.
+    pub(in crate::app) fn remote_goal(&mut self, is_set: bool) {
+        self.remote.goal_is_ending = !is_set && self.remote.has_goal && !self.session_rests();
+        self.remote.has_goal = is_set || self.remote.goal_is_ending;
+    }
+
+    /// No turn runs, and none is about to be ended here. The engine says that it is ready before
+    /// it answers the prompt.
+    fn session_rests(&self) -> bool {
+        !self.state.is_busy() && self.turn.is_none() && !self.remote.outcome_is_due
+    }
+
+    /// What the reducer is about to apply.
+    pub(in crate::app) fn remote_saw(&mut self, event: &UiEvent) {
+        match event {
+            UiEvent::Submitted { text } | UiEvent::Queued { text, .. } => {
+                self.remote.was_busy = true;
+                let origin = self.remote.writer.take().unwrap_or(Origin::Terminal);
+                self.remote.tell(Held::Prompt(origin, text.clone()));
+            }
+            UiEvent::TurnFinished { interrupted, error } => {
+                self.remote.outcome_is_due = false;
+                let Some(active) = &mut self.remote.active else { return };
+                for responder in active.waiting.drain(..) {
+                    responder.respond(json!({ "ok": error.is_none(), "interrupted": interrupted, "error": error }));
+                }
+            }
+            UiEvent::ModelChanged { id, .. } => self.remote_model(id.clone()),
+            UiEvent::Snapshot(snapshot) => {
+                self.remote.mode = Some(snapshot.config.next.permission_mode.clone());
+                self.remote_model(snapshot.config.next.model.clone());
+            }
+            UiEvent::EngineAdopted => {
+                if let Some(active) = &mut self.remote.active {
+                    active.engine = self.view.engine_instance_id().map(str::to_owned);
+                }
+                self.remote_has_another_engine();
+            }
+            _ => {}
+        }
+    }
+
+    /// Another process: it reads the user's mode again, and counts its events from the start.
+    pub(in crate::app) fn remote_has_another_engine(&mut self) {
+        self.remote.lent = None;
+        self.remote.tasks.clear();
+        self.remote.engine_tools = None;
+        let Some(active) = &mut self.remote.active else { return };
+        active.last_seen = -1;
+        match &mut active.phase {
+            Phase::Before => {}
+            Phase::Live { cursor } => *cursor = -1,
+            Phase::Reading(held) => {
+                // What the old engine answers is refused, and the bridge asks once more.
+                held.clear();
+                active.read += 1;
+            }
+        }
+        for responder in active.waiting.drain(..) {
+            responder.fail(error_codes::INTERNAL_ERROR, "the engine was replaced");
+        }
+    }
+
+    pub(in crate::app) fn remote_note(&mut self, text: &str) {
+        self.remote.tell(Held::Note(text.to_owned()));
+    }
+
+    fn remote_model(&mut self, model: String) {
+        let before = self.remote.model.replace(model.clone());
+        if before.is_some_and(|before| before != model) {
+            self.remote.tell(Held::Note(format!("Model: {model}.")));
+        }
+    }
+
+    pub(in crate::app) fn on_remote_event(&mut self, event: RemoteEvent) {
+        if let Happened::Computer { job, server, result } = event.what {
+            return self.on_remote_computer(job, server, result);
+        }
+        let Some(active) = self.remote.active.as_mut().filter(|active| active.run == event.run) else {
+            return;
+        };
+        match event.what {
+            Happened::Newest(id) => active.link.entry(&id),
+            Happened::Read { read, missed, responder } => self.remote_catches_up(read, missed, responder),
+            Happened::Link(event) => self.on_link_event(event),
+            Happened::Look | Happened::Computer { .. } => {}
+        }
+    }
+
+    fn on_link_event(&mut self, event: LinkEvent) {
+        let Some(active) = &mut self.remote.active else { return };
+        match event {
+            LinkEvent::State { state, .. } => {
+                active.state = state;
+                self.remote_shows();
+            }
+            LinkEvent::Prompt(prompt) => active.prompts.push_back(prompt),
+            LinkEvent::Answer { key, answer } => active.answers.push_back((key, answer)),
+            LinkEvent::Interrupt(responder) => {
+                // It also stops what was written before it and has not begun.
+                for prompt in active.prompts.drain(..) {
+                    prompt.responder.respond(json!({ "ok": true, "interrupted": true }));
+                }
+                responder.respond(json!({ "ok": true }));
+                // Without a turn the engine would stop the next one.
+                if self.state.is_busy() {
+                    self.notice("Stopped in push-messenger.", NoticeLevel::Info);
+                    self.request_interrupt();
+                }
+            }
+            LinkEvent::GetState(responder) => responder.respond(json!({ "model": self.state.model })),
+            LinkEvent::History { after, limit, responder } => self.remote_reads(after, limit, responder),
+            LinkEvent::Tools(tools) => {
+                active.tools = Some(tools);
+                self.offer_tools();
+            }
+            LinkEvent::Ended { code } => {
+                let session = std::mem::take(&mut active.session);
+                self.remote_ends();
+                if code.is_none() && self.remote.restarts > 0 {
+                    self.remote.restarts -= 1;
+                    self.remote.again = Some(session);
+                    return;
+                }
+                let why = code.map_or_else(
+                    || "push-agent-bridge stopped, so remote control is off. This session goes on.".to_owned(),
+                    |code| bridge::explain(&code),
+                );
+                self.notice(why, NoticeLevel::Warning);
+            }
+        }
+    }
+
+    fn remote_reads(&mut self, after: Option<String>, limit: usize, responder: Responder) {
+        let Some(active) = &mut self.remote.active else { return };
+        if !matches!(active.phase, Phase::Reading(_)) {
+            active.phase = Phase::Reading(Vec::new());
+        }
+        active.read += 1;
+        let (run, read, tx) = (active.run, active.read, self.remote.tx.clone());
+        let (engine, from_chat) = (self.connection.clone(), self.remote.from_chat.clone());
+        tokio::spawn(async move {
+            let reading = missed(&engine, after.as_deref(), limit, &from_chat);
+            let missed = tokio::time::timeout(HISTORY_WAIT, reading).await.ok().and_then(Result::ok);
+            let _ = tx.send(RemoteEvent { run, what: Happened::Read { read, missed, responder } });
+        });
+    }
+
+    fn remote_catches_up(&mut self, read: u64, missed: Option<Missed>, responder: Responder) {
+        let Some(active) = &mut self.remote.active else { return };
+        if active.read != read {
+            return responder.fail(error_codes::INTERNAL_ERROR, "asked again");
+        }
+        let Phase::Reading(held) = std::mem::replace(&mut active.phase, Phase::Before) else { return };
+        // Without an answer the chat says that something is only in the terminal, and goes on.
+        let (answer, cursor, mut recent) = missed.map_or((Value::Null, -1, Vec::new()), |missed| {
+            (missed.answer, missed.cursor.unwrap_or(-1), missed.recent)
+        });
+        if answer.is_null() {
+            responder.fail(error_codes::INTERNAL_ERROR, "the history cannot be read");
+        } else {
+            responder.respond(answer.clone());
+        }
+        for message in held {
+            if !matches!(&message, Held::Prompt(_, text) if holds_prompt(&mut recent, text)) {
+                send(&active.link, cursor, message);
+            }
+        }
+        active.phase = Phase::Live { cursor };
+        // A bridge that lost its connection lost its cards.
+        active.asked = None;
+        if self.session_rests() {
+            self.remote_marks_progress();
+        }
+    }
+
+    /// After a turn the chat has all that the engine's history has.
+    fn remote_marks_progress(&self) {
+        let Some(active) = &self.remote.active else { return };
+        if !matches!(active.phase, Phase::Live { .. }) {
+            return;
+        }
+        let (run, tx, engine) = (active.run, self.remote.tx.clone(), self.connection.clone());
+        tokio::spawn(async move {
+            if let Ok(Ok(Some(id))) = tokio::time::timeout(HISTORY_WAIT, newest(&engine)).await {
+                let _ = tx.send(RemoteEvent { run, what: Happened::Newest(id) });
+            }
+        });
+    }
+
+    /// Between two loop iterations: does what the chat asked for, and tells it what changed.
+    pub(in crate::app) async fn remote_step(&mut self) {
+        if self.session_rests() {
+            self.remote_rests().await;
+        } else {
+            self.remote.was_busy = true;
+            if let Some(lent) = &mut self.remote.lent {
+                lent.quiet_since = None;
+            }
+        }
+        self.keep_remote_server().await;
+        if let Some(session) = self.remote.again.take() {
+            self.link_session(session).await;
+        }
+        let Some(active) = &self.remote.active else { return };
+        if self.state.session_id.as_deref() != Some(active.session.as_str()) {
+            self.remote_ends();
+            let text = "This is another session now, so remote control is off. Run /remote-control to connect it.";
+            self.notice(text, NoticeLevel::Info);
+            return self.remote_connects_by_itself().await;
+        }
+        while self.remote_may_act() {
+            let Some((key, answer)) = self.remote.active.as_mut().and_then(|active| active.answers.pop_front()) else {
+                break;
+            };
+            self.take_remote_answer(&key, &answer).await;
+        }
+        while self.remote_may_act() && (self.session_rests() || self.state.is_busy()) {
+            let rests = self.session_rests();
+            let Some(active) = &mut self.remote.active else { break };
+            if !rests && active.not_before.is_some_and(|time| Instant::now() < time) {
+                break;
+            }
+            let Some(prompt) = active.prompts.pop_front() else { break };
+            active.not_before = None;
+            self.run_remote_prompt(prompt).await;
+        }
+        self.remote_compares();
+    }
+
+    /// No turn runs: closes what belonged to the last one, also when the engine had started it.
+    async fn remote_rests(&mut self) {
+        if std::mem::take(&mut self.remote.goal_is_ending) {
+            self.remote.has_goal = false;
+        }
+        self.give_the_mode_back().await;
+        if !std::mem::take(&mut self.remote.was_busy) {
+            return;
+        }
+        let Some(active) = &mut self.remote.active else { return };
+        for responder in active.waiting.drain(..) {
+            responder.respond(json!({ "ok": true }));
+        }
+        let from_chat = &self.remote.from_chat;
+        let unsent: Vec<_> = self
+            .state
+            .unsent
+            .iter()
+            .filter(|message| from_chat.contains(&text_key(&message.text)))
+            .filter(|message| active.unsent.insert(message.id.clone().unwrap_or_default()))
+            .map(|message| format!("The turn ended before the model read this. Send it again if you still want it:\n{}", message.text))
+            .collect();
+        for note in unsent {
+            self.remote_note(&note);
+        }
+        self.remote_marks_progress();
+    }
+
+    /// As for the user's own actions: not while the engine is read, replaced or gone.
+    fn remote_may_act(&self) -> bool {
+        self.engine_connected && !self.must_hold() && self.restart.is_none() && self.restarted.is_none()
+    }
+
+    /// Opens and closes cards, and tells a change of the approvals.
+    fn remote_compares(&mut self) {
+        let mode = self.remote.users_mode().to_owned();
+        let has_goal = self.remote.has_goal;
+        let Some(active) = &mut self.remote.active else { return };
+        if !matches!(active.phase, Phase::Live { .. }) {
+            return;
+        }
+        let current = self.pending.current();
+        let key = current.map(|request| request.key());
+        if active.asked != key {
+            if let Some(gone) = &active.asked {
+                active.link.resolved(gone);
+            }
+            if let (Some(key), Some(request)) = (&key, current) {
+                let (method, params) = request_of(&request.prompt);
+                active.link.ask(key, method, params);
+            }
+            active.asked = key;
+        }
+        if active.told != (mode.clone(), has_goal) {
+            active.link.approvals(&mode, has_goal);
+            active.told = (mode, has_goal);
+        }
+    }
+
+    async fn take_remote_answer(&mut self, key: &str, answer: &Value) {
+        let Some(request) = self.pending.current().filter(|request| request.key() == key) else { return };
+        let Some((allowed, answer)) = decision(&request.prompt, answer) else { return };
+        // The card is closed already: nothing is left to tell about it.
+        if let Some(active) = &mut self.remote.active {
+            active.asked = None;
+        }
+        self.retire_prompt_surface();
+        self.notice("Answered in push-messenger:", NoticeLevel::Info);
+        self.answer_prompt(allowed, answer, Vec::new()).await;
+    }
+
+    /// A text from the chat. It is always text for the engine: a `/` or a `!` at its start means
+    /// nothing, and the draft in the composer stays as it is.
+    async fn run_remote_prompt(&mut self, prompt: RemotePrompt) {
+        if prompt.origin == Origin::Agent && !self.ask_for_everything().await {
+            let why = "approvals are off in this session";
+            return prompt.responder.fail(error_codes::INVALID_REQUEST, why);
+        }
+        if self.state.is_busy() {
+            self.steer_remote_prompt(prompt).await;
+        } else {
+            self.start_remote_prompt(prompt);
+        }
+    }
+
+    fn start_remote_prompt(&mut self, prompt: RemotePrompt) {
+        let RemotePrompt { text, images, origin, is_steer, responder, .. } = prompt;
+        let shown = shown_text(&text, images.len());
+        let key = text_key(&text);
+        let params = serde_json::to_value(PromptParams { text: Some(text), images }).unwrap_or_default();
+        match self.connection.send_request(method::PROMPT, Some(params)) {
+            Ok(turn) => {
+                self.remote_writes(origin, key, &shown);
+                self.apply(UiEvent::Submitted { text: shown });
+                self.turn = Some(turn);
+                match &mut self.remote.active {
+                    Some(active) if !is_steer => active.waiting.push(responder),
+                    _ => responder.respond(json!({ "ok": true })),
+                }
+            }
+            Err(error) => responder.fail(error_codes::INTERNAL_ERROR, error.to_string()),
+        }
+    }
+
+    async fn steer_remote_prompt(&mut self, prompt: RemotePrompt) {
+        let mut params = json!({ "text": prompt.text });
+        if !prompt.images.is_empty() {
+            params["images"] = json!(prompt.images);
+        }
+        let answer = self.ask::<Value>(method::STEER, Some(params)).await.ok();
+        let read = answer.and_then(|answer| Some((serde_json::from_value::<SteerResult>(answer.clone()).ok()?, answer)));
+        let Some((result, answer)) = read else {
+            // It may be on its way: it is not sent again.
+            return prompt.responder.fail(error_codes::INTERNAL_ERROR, "the engine did not confirm it");
+        };
+        if !result.ok && matches!(result.rejected_reason.as_deref(), Some("noActiveTurn" | "turnEnding")) {
+            use coda_proto::state::EngineLifecycle::Ready;
+            let has_no_turn = self.turn.is_none() && !self.remote.outcome_is_due;
+            if has_no_turn && self.state.core_lifecycle == Some(Ready) {
+                // Only the request of a background task made it look busy.
+                return self.start_remote_prompt(prompt);
+            }
+            // The turn begins or ends right now: it goes into this one a little later, or it is the
+            // first of the next one.
+            if let Some(active) = &mut self.remote.active {
+                active.prompts.push_front(prompt);
+                active.not_before = Some(Instant::now() + STEER_AGAIN);
+                self.remote.look_after(STEER_AGAIN);
+            }
+            return;
+        }
+        if result.ok {
+            let shown = shown_text(&prompt.text, prompt.images.len());
+            self.remote_writes(prompt.origin, text_key(&prompt.text), &shown);
+            self.apply(UiEvent::Queued { text: shown, id: result.message_id, images: prompt.images });
+        }
+        match &mut self.remote.active {
+            // The bridge saw no turn: it waits for the end of the one that has its text.
+            Some(active) if result.ok && !prompt.is_steer => active.waiting.push(prompt.responder),
+            _ => prompt.responder.respond(answer),
+        }
+    }
+
+    fn remote_writes(&mut self, origin: Origin, key: String, shown: &str) {
+        // The history has the text without the count of the pictures, the list of unsent
+        // messages has it with the count.
+        self.remote.from_chat.extend([key, text_key(shown)]);
+        let from = if origin == Origin::Agent {
+            "From another agent, through push-messenger. Each command and each change is asked for:"
+        } else {
+            "From push-messenger:"
+        };
+        self.notice(from, NoticeLevel::Info);
+        self.remote.writer = Some(origin);
+    }
+
+    /// Before the engine reads the text of another agent: each command and each change is asked
+    /// for until the work on it ends. `false`: the approvals are off, or the engine did not agree.
+    async fn ask_for_everything(&mut self) -> bool {
+        // What holds now, not what the last snapshot said.
+        let state = self.ask::<StateSnapshot>(method::GET_STATE, Some(json!({}))).await;
+        let Ok(state) = state else { return false };
+        let mode = state.config.next.permission_mode;
+        if self.remote.lent.is_some() && mode != ASKS {
+            self.remote.lent = None;
+        }
+        self.remote.mode = Some(mode.clone());
+        if self.remote.approvals_are_off() {
+            return false;
+        }
+        if mode == ASKS || mode == PLANS {
+            return true;
+        }
+        let agreed = self.set_engine_mode(ASKS).await;
+        if agreed {
+            let before = self.remote.tasks.clone();
+            self.remote.lent = Some(Lent { mode, before, had_tasks: false, quiet_since: None });
+        }
+        agreed
+    }
+
+    /// The work on another agent's text ended, with its tasks and what the engine makes of their
+    /// reports.
+    async fn give_the_mode_back(&mut self) {
+        let may_act = self.remote_may_act();
+        let Some(lent) = &mut self.remote.lent else { return };
+        if self.remote.tasks.iter().any(|task| !lent.before.contains(task)) {
+            lent.quiet_since = None;
+            return;
+        }
+        if lent.had_tasks {
+            let since = *lent.quiet_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < REPORT_WAIT {
+                if since.elapsed() < Duration::from_millis(100) {
+                    self.remote.look_after(REPORT_WAIT);
+                }
+                return;
+            }
+        }
+        let mode = lent.mode.clone();
+        if self.remote.mode.as_deref() != Some(ASKS) {
+            self.remote.lent = None;
+        } else if may_act {
+            if !self.set_engine_mode(&mode).await {
+                self.notice("The engine still asks for everything. Set your mode with /permissions.", NoticeLevel::Warning);
+            }
+            self.remote.lent = None;
+        }
+    }
+
+    async fn set_engine_mode(&mut self, mode: &str) -> bool {
+        let params = serde_json::to_value(SetPermissionModeParams { mode: mode.to_owned() }).ok();
+        let answer = self.ask::<Value>(method::SET_PERMISSION_MODE, params).await;
+        let agreed = answer.is_ok_and(|answer| answer["ok"] == true);
+        if agreed {
+            self.remote.mode = Some(mode.to_owned());
+        }
+        agreed
+    }
+}
+
+/// The transcript names pictures; the engine gets them.
+fn shown_text(text: &str, images: usize) -> String {
+    match (text.trim().is_empty(), images) {
+        (_, 0) => text.to_owned(),
+        (true, count) => format!("[{}]", image::image_count_label(count)),
+        (false, count) => format!("{text}\n[{}]", image::image_count_label(count)),
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -35,6 +35,7 @@ impl App {
             "clear" => {
                 self.staged_images.clear();
                 self.apply(UiEvent::Cleared);
+                self.remote_note("The terminal's view was cleared.");
             }
             "exit" => self.state.should_quit = true,
             "interrupt" => self.interrupt(),
@@ -100,6 +101,9 @@ impl App {
             "fork" => self.cmd_fork().await,
             "rewind" => self.cmd_rewind(&invocation).await,
             "import" => self.cmd_import(&invocation).await,
+            "remote-setup" => self.cmd_remote_setup(&invocation.args).await,
+            "remote-control" => self.cmd_remote_control(&invocation.args).await,
+            "remote-clean" => self.cmd_remote_clean(&invocation.args).await,
             _ if spec.scope == Scope::Engine => self.run_engine_command(spec, invocation).await,
             _ => self.notice(
                 format!("/{} is not implemented yet.", spec.name),
@@ -119,6 +123,7 @@ impl App {
         if !self.require_engine(&format!("/{}", spec.name)) {
             return;
         }
+        let has_goal = !invocation.args.is_empty();
         let (rpc_method, params) = match spec.name {
             "models" => (
                 method::MODELS,
@@ -168,6 +173,9 @@ impl App {
                     if let Ok(result) = serde_json::from_value::<messages::ModelsResult>(value.clone()) {
                         self.ingest_models_result(&result);
                     }
+                }
+                if rpc_method == method::SET_GOAL {
+                    self.remote_goal(has_goal);
                 }
                 self.output(format_result(spec.name, &value));
             }

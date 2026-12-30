@@ -865,6 +865,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "async-trait",
+ "base64",
  "chrono",
  "clap",
  "coda-agent",
@@ -887,6 +888,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.20",
  "time",
@@ -894,6 +896,7 @@ dependencies = [
  "tracing",
  "unicode-segmentation",
  "unicode-width",
+ "url",
  "uuid",
  "windows-sys 0.61.2",
 ]

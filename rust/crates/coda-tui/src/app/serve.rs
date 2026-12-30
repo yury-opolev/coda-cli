@@ -287,6 +287,12 @@ impl App {
     /// in the new one, and over a proxy that kept the connection it would
     /// address whatever now happens to hold that id.
     fn on_engine_replaced(&mut self) {
+        self.remote_has_another_engine();
+        // Nobody answers the prompt of the previous process any more.
+        if self.turn.take().is_some() {
+            let error = Some("The engine was replaced during this turn.".to_owned());
+            self.apply(UiEvent::TurnFinished { interrupted: false, error });
+        }
         let instance = self.view.engine_instance_id().map(str::to_string);
         let on_screen = self.pending.current().map(|entry| entry.key());
         let retired = self.pending.retire_other_instances(instance.as_deref());
@@ -1513,6 +1519,7 @@ impl App {
     pub(in crate::app) fn on_inbound(&mut self, message: Inbound) {
         match message {
             Inbound::Notification { method, params } => {
+                self.remote_passes(&method, params.as_ref());
                 for frame in self.accept(method, params) {
                     self.dispatch_frame(frame);
                 }
@@ -1764,6 +1771,7 @@ impl App {
             auth: super::auth::AuthState::new(),
             auth_port: crate::local::auth::AuthPort::profile(),
             asides: Default::default(),
+            remote: Default::default(),
             shell_jobs: Default::default(),
             mcp_auth: Default::default(),
             link_effects: Box::new(super::link::SystemLinkEffects),

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use coda_client::{ClientError, Connection, Engine, EngineCommand, Inbound};
-use coda_proto::messages::{self, method};
+use coda_proto::messages;
 use coda_render::{RenderLine, Theme};
 use crossterm::event::{KeyCode, KeyEvent};
 use futures::future::OptionFuture;
@@ -53,6 +53,7 @@ mod restart_tests;
 #[cfg(test)]
 mod timeline_tests;
 mod queue;
+mod remote;
 mod serve;
 mod settings;
 mod settle;
@@ -385,6 +386,8 @@ pub struct App {
     auth_port: crate::local::auth::AuthPort,
     /// Side questions (`/btw`) in flight and the channel their answers return on.
     asides: aside::Asides,
+    /// This session as a chat in push-messenger.
+    remote: remote::Remote,
     /// The running `!` command and the channel its output returns on.
     shell_jobs: shell::ShellJobs,
     /// `/mcp login|logout` requests in flight and the channel their outcomes return on.
@@ -495,6 +498,7 @@ impl App {
         let mut mcp_auth_replies = self.mcp_auth.take_replies();
         let mut shell_replies = self.shell_jobs.take_replies();
         let mut restart_events = self.restarts.take_events();
+        let mut remote_events = self.remote.take_events();
 
         // The screen first, before anything off this machine is awaited. The
         // model list is a round-trip and the preflight opens a credential
@@ -507,6 +511,7 @@ impl App {
         // nothing ever for an engine this client did not start.
         self.preflight().await;
         self.warn_if_paste_is_unframed(crate::terminal::input_status());
+        self.remote_connects_by_itself().await;
         self.redraw(guard)?;
 
         loop {
@@ -557,6 +562,9 @@ impl App {
                     // An engine restart moved on to its next phase, or finished.
                     Some(event) = restart_events.recv(), if engine_input => self.on_restart_event(event),
 
+                    // The chat in push-messenger, or its connection.
+                    Some(event) = remote_events.recv(), if engine_input => self.on_remote_event(event),
+
                     // A `!` command finished. Not engine-ordered, so never held
                     // behind a read: the slot frees as soon as the command ends.
                     Some(reply) = shell_replies.recv() => self.on_shell_reply(reply),
@@ -598,6 +606,7 @@ impl App {
                         let outcome = result
                             .map_err(|_| ClientError::ConnectionClosed)
                             .and_then(|r| r.map_err(ClientError::Rpc));
+                        self.remote.outcome_is_due = true;
                         let _ = turn_tx.send(TurnOutcome { result: outcome });
                     }
 
@@ -633,6 +642,7 @@ impl App {
             // being applied. Never awaited: the read stays in flight and the
             // select above completes it, so a silent engine costs no input.
             if self.pending_finish.is_none() {
+                self.remote_step().await;
                 self.settle_step(std::time::Instant::now()).await;
                 // A held `/model` or `/resume` may have staged a restart.
                 self.swap_in_restarted(&mut inbound).await;
@@ -1037,6 +1047,7 @@ impl App {
             self.dirty = true;
         }
         self.sync_timeline();
+        self.remote_saw(&event);
         self.state.apply(event);
         self.sync_timeline();
         self.reanchor_pending = true;
@@ -1596,33 +1607,6 @@ impl App {
                 self.adjust_model_effort(model, direction).await;
             }
             SurfaceAction::LinkAction { url, action } => self.perform_link_action(url, action),
-        }
-    }
-
-    /// Submits a programmatic prompt to the engine on behalf of a command.
-    ///
-    /// Used by `/init` and `/skill` to inject model-directed work into the
-    /// running session without touching the composer.
-    async fn submit_programmatic(&mut self, text: String) {
-        if !self.engine_connected {
-            self.notice(
-                "Not connected to an engine; nothing was sent. Run /provider to connect.",
-                NoticeLevel::Warning,
-            );
-            return;
-        }
-        if self.state.is_busy() {
-            self.notice("A turn is already running; try again when ready.", NoticeLevel::Warning);
-            return;
-        }
-        self.apply(UiEvent::Submitted { text: text.clone() });
-        let params = serde_json::to_value(messages::PromptParams::text(text)).unwrap_or_default();
-        match self.connection.send_request(method::PROMPT, Some(params)) {
-            Ok(receiver) => self.turn = Some(receiver),
-            Err(error) => self.apply(UiEvent::TurnFinished {
-                interrupted: false,
-                error: Some(error.to_string()),
-            }),
         }
     }
 }

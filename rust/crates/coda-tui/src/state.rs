@@ -577,6 +577,8 @@ pub struct UiState {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub display_mode: ToolDisplayMode,
+    /// The connection to push-messenger, for the status row; `None`: remote control is off.
+    pub remote: Option<&'static str>,
     /// Tasks the engine reported started and not yet finished
     /// (`event/taskStarted` / `event/taskCompleted`), for the status row.
     pub running_tasks: std::collections::BTreeSet<String>,
@@ -743,6 +745,7 @@ impl UiState {
             model: None,
             effort: None,
             display_mode: ToolDisplayMode::default(),
+            remote: None,
             running_tasks: Default::default(),
             queued: Vec::new(),
             unsent: Vec::new(),
@@ -1323,7 +1326,7 @@ impl UiState {
             }
             UiEvent::PromptAnswered { allowed, answer } => {
                 let prompt = self.prompt.take();
-                self.activity = Activity::Working;
+                self.activity = self.activity_after_prompt();
                 if let Some(progress) = self.turn_progress.as_mut() {
                     progress.on_resumed();
                 }
@@ -1363,7 +1366,7 @@ impl UiState {
                 // client did not decide anything and its transcript would be
                 // claiming that the operator here did.
                 let prompt = self.prompt.take();
-                self.activity = Activity::Working;
+                self.activity = self.activity_after_prompt();
                 if let Some(progress) = self.turn_progress.as_mut() {
                     progress.on_resumed();
                 }
@@ -2204,6 +2207,17 @@ impl UiState {
                 self.activity = Activity::Working;
             }
             _ => self.activity = Activity::Ready,
+        }
+    }
+
+    /// A background task can ask while no turn runs. The engine then says nothing after the answer,
+    /// so the session would look busy.
+    fn activity_after_prompt(&self) -> Activity {
+        let is_idle = self.core_lifecycle == Some(coda_proto::state::EngineLifecycle::Ready);
+        if is_idle && !self.optimistic_submit {
+            Activity::Ready
+        } else {
+            Activity::Working
         }
     }
 
