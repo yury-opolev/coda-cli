@@ -147,6 +147,11 @@ impl Chat {
         self.harness.app.remote_step().await;
     }
 
+    fn task(&mut self, event: &str, id: &str) {
+        let params = json!({ "taskId": id, "engineInstanceId": "e1" });
+        self.harness.app.remote_passes(event, Some(&params));
+    }
+
     fn is_asked(&mut self, handle: &str) {
         let params = json!({ "toolName": "run_command", "inputPreview": "ls", "requestId": handle });
         let frame = json!({ "jsonrpc": "2.0", "id": 900, "method": "request/permission", "params": params });
@@ -374,13 +379,13 @@ async fn nothing_starts_between_the_engines_ready_and_the_turns_outcome() {
 async fn everything_is_asked_for_until_the_tasks_of_the_other_agent_ended() {
     let mut chat = live("acceptEdits").await;
     let modes = |chat: &Chat| chat.engine_was_asked("session/setPermissionMode").len();
-    chat.harness.app.state.running_tasks.insert("mine".into());
+    chat.task("event/taskStarted", "mine");
     let _answer = chat.writes("p1", "agent", "look");
     chat.turn_the_loop(1).await;
-    chat.harness.app.state.running_tasks.insert("theirs".into());
+    chat.task("event/taskStarted", "theirs");
     chat.ends_the_turn().await;
     assert_eq!(modes(&chat), 1);
-    chat.harness.app.state.running_tasks.remove("theirs");
+    chat.task("event/taskCompleted", "theirs");
     chat.harness.app.remote_step().await;
     assert_eq!(modes(&chat), 1, "the engine may still read the report");
     let quiet = &mut chat.harness.app.remote.lent.as_mut().unwrap().quiet_since;
@@ -464,13 +469,11 @@ async fn the_chat_gets_what_a_snapshot_makes_the_terminal_skip_and_hears_of_a_ho
 }
 
 #[test]
-fn a_prompt_is_in_the_history_only_when_it_began_before_it() {
-    let answer = json!({ "entries": [{ "role": "user", "text": "continue" }] });
-    let event = |seq| Held::Event(Frame::new("event/x", Some(json!({ "seq": seq }))));
-    assert!(holds_prompt(&answer, 10, "continue", &[Held::Seen(9), event(12)]));
-    assert!(!holds_prompt(&answer, 10, "continue", &[Held::Seen(11)]));
-    assert!(!holds_prompt(&answer, 10, "continue", &[]));
-    assert!(!holds_prompt(&answer, 10, "other", &[event(9)]));
+fn each_new_entry_of_the_history_stands_for_one_prompt() {
+    let mut recent = vec!["continue".to_owned()];
+    assert!(!holds_prompt(&mut recent, "other"));
+    assert!(holds_prompt(&mut recent, "continue\n"));
+    assert!(!holds_prompt(&mut recent, "continue"));
 }
 
 #[tokio::test]
@@ -489,4 +492,45 @@ async fn the_chat_hears_once_when_the_model_did_not_read_its_text() {
     chat.harness.app.remote_step().await;
     chat.turn_the_loop(1).await;
     chat.expect("attach/entry").await;
+}
+
+#[tokio::test]
+async fn a_task_that_ended_within_the_turn_also_waits_for_its_report() {
+    let mut chat = live("acceptEdits").await;
+    let _answer = chat.writes("p1", "agent", "look");
+    chat.turn_the_loop(1).await;
+    chat.task("event/taskStarted", "theirs");
+    chat.task("event/taskCompleted", "theirs");
+    chat.ends_the_turn().await;
+    assert_eq!(chat.engine_was_asked("session/setPermissionMode").len(), 1);
+}
+
+#[tokio::test]
+async fn an_approval_of_a_background_task_does_not_hold_the_next_prompt() {
+    use coda_proto::state::EngineLifecycle::Ready;
+    for is_answered in [true, false] {
+        let mut chat = live_with("default", json!({ "ok": false, "rejectedReason": "noActiveTurn" })).await;
+        chat.harness.app.apply(UiEvent::CoreLifecycle(Ready));
+        chat.is_asked("r1");
+        let request = chat.harness.next_inbound().await;
+        chat.harness.app.on_inbound(request);
+        if is_answered {
+            chat.harness.app.answer_open_prompt(true, None).await;
+            assert!(!chat.harness.app.state.is_busy());
+        }
+        let _answer = chat.writes("p1", "remote", "next");
+        chat.turn_the_loop(1).await;
+        chat.harness.settle_wire().await;
+        assert_eq!(chat.engine_was_asked("session/prompt").len(), 1, "{is_answered}");
+    }
+}
+
+#[tokio::test]
+async fn an_engine_replaced_on_the_same_connection_ends_the_turn() {
+    let mut chat = live("default").await;
+    chat.harness.app.submit_text("one".into(), 0).await;
+    let params = json!({ "seq": 1, "engineInstanceId": "e2", "delta": "x" });
+    let event = Inbound::Notification { method: "event/assistantText".into(), params: Some(params) };
+    chat.harness.app.on_inbound(event);
+    assert!(chat.harness.app.session_rests());
 }

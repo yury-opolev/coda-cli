@@ -26,6 +26,8 @@ pub struct Missed {
     /// The answer has every event up to here, also of the turn that runs. `None`: the engine
     /// does not say.
     pub cursor: Option<i64>,
+    /// The user's texts that are newer than the start of the read.
+    pub recent: Vec<String>,
 }
 
 /// The texts that came from the chat in this run. The chat has them already.
@@ -43,7 +45,8 @@ pub async fn missed(
     limit: usize,
     from_chat: &FromChat,
 ) -> Result<Missed, ClientError> {
-    let start = (length(engine).await? - LOOK_BACK).max(0);
+    let known = length(engine).await?;
+    let start = (known - LOOK_BACK).max(0);
     let mut entries = Vec::new();
     let mut since = start;
     let last = loop {
@@ -56,7 +59,9 @@ pub async fn missed(
     };
     let live = last.live_entries.unwrap_or_default();
     let answer = select(&entries, &live, start, after, limit, from_chat);
-    Ok(Missed { answer, cursor: last.cursor })
+    let new = entries.iter().filter(|entry| entry.index >= known).chain(&live);
+    let recent = new.filter(|entry| entry.role == "user").filter_map(words).collect();
+    Ok(Missed { answer, cursor: last.cursor, recent })
 }
 
 /// The id of the newest complete entry.
@@ -120,8 +125,8 @@ fn short_hash(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// One entry for the chat; `None` when it has no words, such as the result of a tool.
-fn line(entry: &HistoryEntry, id: &str, from_chat: &FromChat) -> Option<Value> {
+/// The text of an entry; `None` when it has no words, such as the result of a tool.
+fn words(entry: &HistoryEntry) -> Option<String> {
     let words: Vec<_> = entry
         .blocks
         .iter()
@@ -130,10 +135,12 @@ fn line(entry: &HistoryEntry, id: &str, from_chat: &FromChat) -> Option<Value> {
             _ => None,
         })
         .collect();
-    let text = words.join("\n\n");
-    if text.is_empty() {
-        return None;
-    }
+    (!words.is_empty()).then(|| words.join("\n\n"))
+}
+
+/// One entry for the chat.
+fn line(entry: &HistoryEntry, id: &str, from_chat: &FromChat) -> Option<Value> {
+    let text = words(entry)?;
     if entry.runtime_origin.is_some() {
         return Some(json!({ "id": id, "role": "note", "text": "A background task ended." }));
     }

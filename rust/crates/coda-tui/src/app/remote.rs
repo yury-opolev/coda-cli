@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use coda_client::Responder;
+use coda_proto::events::event_method;
 use coda_proto::jsonrpc::error_codes;
 use coda_proto::state::StateSnapshot;
 use coda_proto::messages::{method, server_method, PromptParams, SetPermissionModeParams, SteerResult};
@@ -57,8 +58,6 @@ enum Happened {
 /// A message for the chat while the history is read.
 enum Held {
     Event(Frame),
-    /// An event that says nothing to the chat, with its number.
-    Seen(i64),
     Prompt(Origin, String),
     Note(String),
 }
@@ -105,7 +104,7 @@ struct Lent {
     mode: String,
     /// Tasks that ran before and have nothing to do with it.
     before: BTreeSet<String>,
-    /// A task of the other agent's turn went on after it.
+    /// A task began meanwhile.
     had_tasks: bool,
     quiet_since: Option<Instant>,
 }
@@ -132,6 +131,9 @@ pub(in crate::app) struct Remote {
     /// The user's mode, while the engine works on the text of another agent and asks for
     /// everything.
     lent: Option<Lent>,
+    /// The running tasks, from each event of the engine. The terminal's own list can miss one that
+    /// a snapshot covers.
+    tasks: BTreeSet<String>,
     /// A command about the computer runs.
     job: Option<commands::Job>,
     /// The address of a new connection, to be kept.
@@ -163,6 +165,7 @@ impl Default for Remote {
             writer: None,
             from_chat: FromChat::new(),
             lent: None,
+            tasks: BTreeSet::new(),
             job: None,
             new_server: None,
             wants_tools: false,
@@ -214,23 +217,16 @@ fn send(link: &Link, cursor: i64, message: Held) {
         Held::Event(frame) if frame.seq < 0 || frame.seq > cursor => {
             link.event(&frame.method, Some(frame.params));
         }
-        Held::Event(_) | Held::Seen(_) => {}
+        Held::Event(_) => {}
         Held::Prompt(origin, text) => link.prompt(origin, &text),
         Held::Note(text) => link.note(&text),
     }
 }
 
-/// Whether the answer has the prompt already. The events after it say when it began, because an
-/// older one can have the same text.
-fn holds_prompt(answer: &Value, cursor: i64, text: &str, after: &[Held]) -> bool {
-    let next = after.iter().find_map(|message| match message {
-        Held::Event(frame) if frame.seq >= 0 => Some(frame.seq),
-        Held::Seen(seq) if *seq >= 0 => Some(*seq),
-        _ => None,
-    });
-    let entries = answer["entries"].as_array().map(Vec::as_slice).unwrap_or_default();
-    next.is_some_and(|next| next <= cursor)
-        && entries.iter().any(|entry| entry["role"] == "user" && entry["text"].as_str() == Some(text.trim()))
+/// Whether the answer has the prompt already. Each new entry of it stands for one prompt.
+fn holds_prompt(recent: &mut Vec<String>, text: &str) -> bool {
+    let place = recent.iter().position(|recent| recent == text.trim());
+    place.map(|place| recent.remove(place)).is_some()
 }
 
 /// The engine's name of a mode that the user chose here.
@@ -323,6 +319,7 @@ impl App {
     /// An event of the engine as it came, before the terminal's own fence: that one drops what a
     /// snapshot covers, and the chat gets no snapshot. Reasoning stays here.
     pub(in crate::app) fn remote_passes(&mut self, method: &str, params: Option<&Value>) {
+        self.remote_counts_tasks(method, params);
         let Some(active) = &mut self.remote.active else { return };
         let frame = Frame::new(method, params.cloned());
         let engine = frame.params.get("engineInstanceId").and_then(Value::as_str);
@@ -340,7 +337,26 @@ impl App {
         }
         let is_for_the_chat =
             !frame.method.starts_with("event/thinking") && parse_state_frame(&frame.method, &frame.params).is_none();
-        self.remote.tell(if is_for_the_chat { Held::Event(frame) } else { Held::Seen(frame.seq) });
+        if is_for_the_chat {
+            self.remote.tell(Held::Event(frame));
+        }
+    }
+
+    fn remote_counts_tasks(&mut self, method: &str, params: Option<&Value>) {
+        let has_begun = method == event_method::TASK_STARTED;
+        if !has_begun && method != event_method::TASK_COMPLETED {
+            return;
+        }
+        let Some(task) = params.and_then(|params| params.get("taskId")).and_then(Value::as_str) else { return };
+        if has_begun {
+            self.remote.tasks.insert(task.to_owned());
+            if let Some(lent) = &mut self.remote.lent {
+                lent.before.remove(task);
+                lent.had_tasks = true;
+            }
+        } else {
+            self.remote.tasks.remove(task);
+        }
     }
 
     /// The user chose a mode in the terminal: it holds now, whatever was lent.
@@ -392,8 +408,9 @@ impl App {
     }
 
     /// Another process: it reads the user's mode again, and counts its events from the start.
-    fn remote_has_another_engine(&mut self) {
+    pub(in crate::app) fn remote_has_another_engine(&mut self) {
         self.remote.lent = None;
+        self.remote.tasks.clear();
         self.remote.engine_tools = None;
         let Some(active) = &mut self.remote.active else { return };
         active.last_seen = -1;
@@ -452,7 +469,8 @@ impl App {
                     prompt.responder.respond(json!({ "ok": true, "interrupted": true }));
                 }
                 responder.respond(json!({ "ok": true }));
-                if !self.session_rests() {
+                // Without a turn the engine would stop the next one.
+                if self.state.is_busy() {
                     self.notice("Stopped in push-messenger.", NoticeLevel::Info);
                     self.request_interrupt();
                 }
@@ -502,16 +520,16 @@ impl App {
         }
         let Phase::Reading(held) = std::mem::replace(&mut active.phase, Phase::Before) else { return };
         // Without an answer the chat says that something is only in the terminal, and goes on.
-        let (answer, cursor) = missed.map_or((Value::Null, -1), |missed| (missed.answer, missed.cursor.unwrap_or(-1)));
+        let (answer, cursor, mut recent) = missed.map_or((Value::Null, -1, Vec::new()), |missed| {
+            (missed.answer, missed.cursor.unwrap_or(-1), missed.recent)
+        });
         if answer.is_null() {
             responder.fail(error_codes::INTERNAL_ERROR, "the history cannot be read");
         } else {
             responder.respond(answer.clone());
         }
-        let mut held = VecDeque::from(held);
-        while let Some(message) = held.pop_front() {
-            let later = held.make_contiguous();
-            if !matches!(&message, Held::Prompt(_, text) if holds_prompt(&answer, cursor, text, later)) {
+        for message in held {
+            if !matches!(&message, Held::Prompt(_, text) if holds_prompt(&mut recent, text)) {
                 send(&active.link, cursor, message);
             }
         }
@@ -693,6 +711,12 @@ impl App {
             return prompt.responder.fail(error_codes::INTERNAL_ERROR, "the engine did not confirm it");
         };
         if !result.ok && matches!(result.rejected_reason.as_deref(), Some("noActiveTurn" | "turnEnding")) {
+            use coda_proto::state::EngineLifecycle::Ready;
+            let has_no_turn = self.turn.is_none() && !self.remote.outcome_is_due;
+            if has_no_turn && self.state.core_lifecycle == Some(Ready) {
+                // Only the request of a background task made it look busy.
+                return self.start_remote_prompt(prompt);
+            }
             // The turn begins or ends right now: it goes into this one a little later, or it is the
             // first of the next one.
             if let Some(active) = &mut self.remote.active {
@@ -746,7 +770,7 @@ impl App {
         }
         let agreed = self.set_engine_mode(ASKS).await;
         if agreed {
-            let before = self.state.running_tasks.clone();
+            let before = self.remote.tasks.clone();
             self.remote.lent = Some(Lent { mode, before, had_tasks: false, quiet_since: None });
         }
         agreed
@@ -757,8 +781,7 @@ impl App {
     async fn give_the_mode_back(&mut self) {
         let may_act = self.remote_may_act();
         let Some(lent) = &mut self.remote.lent else { return };
-        if self.state.running_tasks.iter().any(|task| !lent.before.contains(task)) {
-            lent.had_tasks = true;
+        if self.remote.tasks.iter().any(|task| !lent.before.contains(task)) {
             lent.quiet_since = None;
             return;
         }

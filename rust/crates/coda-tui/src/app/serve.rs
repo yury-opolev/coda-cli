@@ -287,6 +287,12 @@ impl App {
     /// in the new one, and over a proxy that kept the connection it would
     /// address whatever now happens to hold that id.
     fn on_engine_replaced(&mut self) {
+        self.remote_has_another_engine();
+        // Nobody answers the prompt of the previous process any more.
+        if self.turn.take().is_some() {
+            let error = Some("The engine was replaced during this turn.".to_owned());
+            self.apply(UiEvent::TurnFinished { interrupted: false, error });
+        }
         let instance = self.view.engine_instance_id().map(str::to_string);
         let on_screen = self.pending.current().map(|entry| entry.key());
         let retired = self.pending.retire_other_instances(instance.as_deref());
