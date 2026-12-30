@@ -577,6 +577,8 @@ pub struct UiState {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub display_mode: ToolDisplayMode,
+    /// The connection to push-messenger, for the status row; `None`: remote control is off.
+    pub remote: Option<&'static str>,
     /// Tasks the engine reported started and not yet finished
     /// (`event/taskStarted` / `event/taskCompleted`), for the status row.
     pub running_tasks: std::collections::BTreeSet<String>,
@@ -743,6 +745,7 @@ impl UiState {
             model: None,
             effort: None,
             display_mode: ToolDisplayMode::default(),
+            remote: None,
             running_tasks: Default::default(),
             queued: Vec::new(),
             unsent: Vec::new(),

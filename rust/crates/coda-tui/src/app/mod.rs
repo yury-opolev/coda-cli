@@ -511,6 +511,7 @@ impl App {
         // nothing ever for an engine this client did not start.
         self.preflight().await;
         self.warn_if_paste_is_unframed(crate::terminal::input_status());
+        self.remote_connects_by_itself().await;
         self.redraw(guard)?;
 
         loop {

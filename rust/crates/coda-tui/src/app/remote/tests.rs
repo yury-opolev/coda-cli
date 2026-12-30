@@ -4,7 +4,7 @@ use coda_client::{connect, Connection, Inbound};
 use tokio::io::duplex;
 
 use super::*;
-use crate::app::serve::tests::{app_with, notices, Harness};
+use crate::app::serve::tests::{app_with, notices, snapshot_value, Harness};
 use crate::local::AccessMode;
 use crate::remote::link::Hello;
 
@@ -19,6 +19,13 @@ struct Chat {
 }
 
 type Waiting = tokio::sync::oneshot::Receiver<Result<Value, coda_proto::ResponseError>>;
+
+/// What the engine answers to `session/getState`.
+pub(super) fn snapshot(mode: &str) -> Value {
+    let mut state = snapshot_value(0, 0, 100);
+    state["config"]["next"]["permissionMode"] = json!(mode);
+    state
+}
 
 const WAIT: Duration = Duration::from_secs(5);
 

@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::Command;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use super::bridge::without_window;
 
@@ -126,6 +127,8 @@ pub struct Link {
     connection: Connection,
     events: mpsc::UnboundedSender<LinkEvent>,
     open: Open,
+    /// Ends when the program has ended.
+    gone: Option<JoinHandle<()>>,
 }
 
 impl Drop for Link {
@@ -153,8 +156,12 @@ impl Link {
         let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(std::io::ErrorKind::BrokenPipe.into());
         };
-        tokio::spawn(async move { child.wait().await });
-        Ok(Self::over(output, input, hello))
+        let gone = tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        let (mut link, events) = Self::over(output, input, hello);
+        link.gone = Some(gone);
+        Ok((link, events))
     }
 
     pub(crate) fn over<R, W>(output: R, input: W, hello: &Hello) -> (Self, mpsc::UnboundedReceiver<LinkEvent>)
@@ -174,7 +181,12 @@ impl Link {
             "images": hello.images,
         });
         tokio::spawn(read(connection.clone(), params, inbound, events.clone()));
-        (Self { connection, events, open: Open::default() }, received)
+        (Self { connection, events, open: Open::default(), gone: None }, received)
+    }
+
+    /// Ends the bridge. The answer ends when the program has signed out and is gone.
+    pub fn end(mut self) -> Option<JoinHandle<()>> {
+        self.gone.take()
     }
 
     fn tell(&self, method: &str, params: Value) {

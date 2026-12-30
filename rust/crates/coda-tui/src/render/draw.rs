@@ -1120,6 +1120,10 @@ pub fn status_spans(
         ));
     }
 
+    if let Some(remote) = state.remote {
+        spans.push(Span::styled(format!("{} {remote} ", glyphs::RULE_VERTICAL), theme.style(Role::Notification)));
+    }
+
     if let Some(text) = running_tasks_label(state.running_tasks.len()) {
         spans.push(Span::styled(
             format!("{} {text} ", glyphs::RULE_VERTICAL),
@@ -1816,6 +1820,14 @@ mod tests {
         state.turn_progress.as_mut().unwrap().on_tool_call_started(at(60_000));
         assert!(!tip_shown(&state, at(62_000)));
         assert!(tip_shown(&state, at(65_000)));
+    }
+
+    #[test]
+    fn the_status_row_says_how_remote_control_is() {
+        let mut state = UiState::new();
+        assert!(!status_text(&state).contains("remote"));
+        state.remote = Some("remote: online");
+        assert!(status_text(&state).contains("remote: online"));
     }
 
     #[test]

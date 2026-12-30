@@ -6,6 +6,8 @@
 //! requests and the state of the approvals are compared there too, so no way to change them can
 //! be forgotten.
 
+mod commands;
+
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -19,7 +21,7 @@ use super::{image, App};
 use crate::api::view::Frame;
 use crate::remote::history::{missed, newest, text_key, FromChat, Missed};
 use crate::remote::link::{Link, LinkEvent, Origin, RemotePrompt, State};
-use crate::remote::bridge;
+use crate::remote::bridge::{self, Computer, Refusal};
 use crate::state::{PendingPrompt, UiEvent};
 use crate::transcript::NoticeLevel;
 
@@ -42,6 +44,7 @@ enum Happened {
     Read { read: u64, missed: Option<Missed>, responder: Responder },
     /// The newest complete entry after a turn.
     Newest(String),
+    Computer { job: commands::Job, server: String, result: Result<Computer, Refusal> },
 }
 
 /// What the chat asked for and the session has not done yet.
@@ -101,6 +104,14 @@ pub(in crate::app) struct Remote {
     /// The user's mode, while the engine works on the text of another agent and asks for
     /// everything.
     lent: Option<String>,
+    /// A command about the computer runs.
+    job: Option<commands::Job>,
+    /// The address of a new connection, to be kept.
+    new_server: Option<String>,
+    /// How often a bridge that died may be started again.
+    restarts: u32,
+    /// The session whose bridge is started again next.
+    again: Option<String>,
 }
 
 impl Default for Remote {
@@ -117,6 +128,10 @@ impl Default for Remote {
             writer: None,
             from_chat: FromChat::new(),
             lent: None,
+            job: None,
+            new_server: None,
+            restarts: 0,
+            again: None,
         }
     }
 }
@@ -212,17 +227,23 @@ impl App {
             is_too_late: false,
             waiting: Vec::new(),
         });
-        self.dirty = true;
+        self.remote_shows();
     }
 
     /// The session goes on in the terminal only.
     fn remote_ends(&mut self) {
         self.remote.active = None;
+        self.remote.again = None;
+        self.remote_shows();
+    }
+
+    fn remote_shows(&mut self) {
+        self.state.remote = self.remote_status();
         self.dirty = true;
     }
 
     /// For the status line; `None`: remote control is off.
-    pub(in crate::app) fn remote_status(&self) -> Option<&'static str> {
+    fn remote_status(&self) -> Option<&'static str> {
         Some(match self.remote.active.as_ref()?.state {
             State::Connecting => "remote: connecting",
             State::Online => "remote: online",
@@ -271,6 +292,9 @@ impl App {
     }
 
     pub(in crate::app) fn on_remote_event(&mut self, event: RemoteEvent) {
+        if let Happened::Computer { job, server, result } = event.what {
+            return self.on_remote_computer(job, server, result);
+        }
         let Some(active) = self.remote.active.as_mut().filter(|active| active.run == event.run) else {
             return;
         };
@@ -278,6 +302,7 @@ impl App {
             Happened::Newest(id) => active.link.entry(&id),
             Happened::Read { read, missed, responder } => self.remote_catches_up(read, missed, responder),
             Happened::Link(event) => self.on_link_event(event),
+            Happened::Computer { .. } => {}
         }
     }
 
@@ -286,7 +311,7 @@ impl App {
         match event {
             LinkEvent::State { state, .. } => {
                 active.state = state;
-                self.dirty = true;
+                self.remote_shows();
             }
             LinkEvent::Prompt(prompt) => active.todo.push_back(Todo::Prompt(prompt)),
             LinkEvent::Answer { key, answer } => active.todo.push_back(Todo::Answer { key, answer }),
@@ -301,7 +326,13 @@ impl App {
             LinkEvent::History { after, limit, responder } => self.remote_reads(after, limit, responder),
             LinkEvent::Tools(_) => {}
             LinkEvent::Ended { code } => {
+                let session = std::mem::take(&mut active.session);
                 self.remote_ends();
+                if code.is_none() && self.remote.restarts > 0 {
+                    self.remote.restarts -= 1;
+                    self.remote.again = Some(session);
+                    return;
+                }
                 let why = code.map_or_else(
                     || "push-agent-bridge stopped, so remote control is off. This session goes on.".to_owned(),
                     |code| bridge::explain(&code),
@@ -371,11 +402,16 @@ impl App {
         if !self.state.is_busy() {
             self.give_the_mode_back().await;
         }
+        self.keep_remote_server().await;
+        if let Some(session) = self.remote.again.take() {
+            self.link_session(session).await;
+        }
         let Some(active) = &self.remote.active else { return };
         if self.state.session_id.as_deref() != Some(active.session.as_str()) {
             self.remote_ends();
             let text = "This is another session now, so remote control is off. Run /remote-control to connect it.";
-            return self.notice(text, NoticeLevel::Info);
+            self.notice(text, NoticeLevel::Info);
+            return self.remote_connects_by_itself().await;
         }
         while self.remote_may_act() {
             let next = self.remote.active.as_mut().and_then(|active| active.todo.pop_front());
