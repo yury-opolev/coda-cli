@@ -186,9 +186,9 @@ impl Link {
         let _ = self.connection.notify(method, params);
     }
 
-    /// A prompt began. It is also an entry of the transcript.
-    pub fn prompt(&self, id: &str, origin: Origin, text: &str) {
-        self.tell("attach/prompt", json!({ "id": id, "origin": origin.wire(), "text": text }));
+    /// A prompt began. It has no id: it is not in the engine's history yet, so it is no progress.
+    pub fn prompt(&self, origin: Origin, text: &str) {
+        self.tell("attach/prompt", json!({ "origin": origin.wire(), "text": text }));
     }
 
     /// The chat has all of the transcript up to the entry `id`.

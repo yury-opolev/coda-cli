@@ -5,6 +5,7 @@
 //! does not know about any of this.
 
 pub mod bridge;
+pub mod history;
 pub mod link;
 pub mod settings;
 

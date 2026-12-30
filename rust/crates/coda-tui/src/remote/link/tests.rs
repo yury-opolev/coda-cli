@@ -152,7 +152,7 @@ async fn a_lost_bridge_answers_nothing_and_its_end_is_told() {
     assert_eq!(code, None);
     nothing(&mut events).await;
     // The terminal goes on: nothing here panics or blocks.
-    link.prompt("p", Origin::Terminal, "x");
+    link.prompt(Origin::Terminal, "x");
     link.ask("k-2", PERMISSION, json!({}));
     nothing(&mut events).await;
 }
