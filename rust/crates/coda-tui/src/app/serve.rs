@@ -347,6 +347,7 @@ impl App {
             self.apply_state_frame(state);
             return;
         }
+        self.remote_passes(&frame);
         let event = Event::parse(&frame.method, Some(&frame.params));
         if let Event::AgentMessageDelivered { .. } = &event {
             // Reflected by HISTORY (Stage 3 chunk B), unlike
@@ -1764,6 +1765,7 @@ impl App {
             auth: super::auth::AuthState::new(),
             auth_port: crate::local::auth::AuthPort::profile(),
             asides: Default::default(),
+            remote: Default::default(),
             shell_jobs: Default::default(),
             mcp_auth: Default::default(),
             link_effects: Box::new(super::link::SystemLinkEffects),

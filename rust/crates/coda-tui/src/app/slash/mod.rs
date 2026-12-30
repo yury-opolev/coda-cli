@@ -119,6 +119,7 @@ impl App {
         if !self.require_engine(&format!("/{}", spec.name)) {
             return;
         }
+        let has_goal = !invocation.args.is_empty();
         let (rpc_method, params) = match spec.name {
             "models" => (
                 method::MODELS,
@@ -168,6 +169,9 @@ impl App {
                     if let Ok(result) = serde_json::from_value::<messages::ModelsResult>(value.clone()) {
                         self.ingest_models_result(&result);
                     }
+                }
+                if rpc_method == method::SET_GOAL {
+                    self.remote.has_goal = has_goal;
                 }
                 self.output(format_result(spec.name, &value));
             }

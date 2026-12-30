@@ -144,4 +144,31 @@ impl App {
             }
         }
     }
+
+    /// Submits a programmatic prompt to the engine on behalf of a command.
+    ///
+    /// Used by `/init` and `/skill` to inject model-directed work into the
+    /// running session without touching the composer.
+    pub(super) async fn submit_programmatic(&mut self, text: String) {
+        if !self.engine_connected {
+            self.notice(
+                "Not connected to an engine; nothing was sent. Run /provider to connect.",
+                NoticeLevel::Warning,
+            );
+            return;
+        }
+        if self.state.is_busy() {
+            self.notice("A turn is already running; try again when ready.", NoticeLevel::Warning);
+            return;
+        }
+        self.apply(UiEvent::Submitted { text: text.clone() });
+        let params = serde_json::to_value(messages::PromptParams::text(text)).unwrap_or_default();
+        match self.connection.send_request(method::PROMPT, Some(params)) {
+            Ok(receiver) => self.turn = Some(receiver),
+            Err(error) => self.apply(UiEvent::TurnFinished {
+                interrupted: false,
+                error: Some(error.to_string()),
+            }),
+        }
+    }
 }

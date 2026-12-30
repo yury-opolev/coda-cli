@@ -157,7 +157,7 @@ impl Link {
         Ok(Self::over(output, input, hello))
     }
 
-    fn over<R, W>(output: R, input: W, hello: &Hello) -> (Self, mpsc::UnboundedReceiver<LinkEvent>)
+    pub(crate) fn over<R, W>(output: R, input: W, hello: &Hello) -> (Self, mpsc::UnboundedReceiver<LinkEvent>)
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
