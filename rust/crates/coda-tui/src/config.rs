@@ -330,6 +330,11 @@ impl Settings {
             .insert("showHistoryPagingNotice".into(), Value::Bool(show));
     }
 
+    /// Sets one value of the `remote` section (see [`crate::remote::RemoteSettings`]).
+    pub fn set_remote(&mut self, key: &str, value: Value) {
+        self.object_mut("remote").insert(key.to_owned(), value);
+    }
+
     pub fn tool_display_mode(&self) -> Option<&str> {
         self.root.get("toolDisplayMode")?.as_str()
     }

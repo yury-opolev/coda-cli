@@ -24,6 +24,7 @@ pub mod overlay;
 pub mod pin;
 pub mod preflight;
 pub mod progress;
+pub mod remote;
 pub mod selection;
 pub mod setup;
 pub mod startup;

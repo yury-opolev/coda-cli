@@ -45,6 +45,9 @@ png.workspace = true
 chrono.workspace = true
 time.workspace = true
 uuid.workspace = true
+sha2 = "0.10"
+base64 = "0.22"
+url = "2"
 
 # Console input on Windows: Coda reads console records itself so it can see
 # bracketed-paste framing (see src/input/windows.rs). Threading: the `!` shell
