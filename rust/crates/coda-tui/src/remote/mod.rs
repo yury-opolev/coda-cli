@@ -5,6 +5,7 @@
 //! does not know about any of this.
 
 pub mod bridge;
+pub mod link;
 pub mod settings;
 
 pub use settings::RemoteSettings;

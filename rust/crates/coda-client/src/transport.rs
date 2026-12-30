@@ -332,7 +332,9 @@ impl Connection {
         self.send_request_with_id(method, params).map(|(_, rx)| rx)
     }
 
-    fn send_request_with_id(
+    /// [`Self::send_request`], with the id that names the request on this connection. A peer
+    /// that has to be told later which request is meant needs it.
+    pub fn send_request_with_id(
         &self,
         method: impl Into<String>,
         params: Option<Value>,
