@@ -86,6 +86,8 @@ struct Active {
     is_too_late: bool,
     /// Prompts of the chat whose turn runs.
     waiting: Vec<Responder>,
+    /// What the bridge offers for the engine.
+    tools: Option<Value>,
 }
 
 pub(in crate::app) struct Remote {
@@ -108,6 +110,10 @@ pub(in crate::app) struct Remote {
     job: Option<commands::Job>,
     /// The address of a new connection, to be kept.
     new_server: Option<String>,
+    /// The user agreed to a restart for the tools. Each later restart has them too.
+    wants_tools: bool,
+    /// The tools that the engine has.
+    engine_tools: Option<Value>,
     /// How often a bridge that died may be started again.
     restarts: u32,
     /// The session whose bridge is started again next.
@@ -130,6 +136,8 @@ impl Default for Remote {
             lent: None,
             job: None,
             new_server: None,
+            wants_tools: false,
+            engine_tools: None,
             restarts: 0,
             again: None,
         }
@@ -226,6 +234,7 @@ impl App {
             todo: VecDeque::new(),
             is_too_late: false,
             waiting: Vec::new(),
+            tools: None,
         });
         self.remote_shows();
     }
@@ -272,16 +281,37 @@ impl App {
                 }
                 self.remote_marks_progress();
             }
-            UiEvent::Cleared => self.remote.tell(Held::Note("The terminal's view was cleared.".to_owned())),
             UiEvent::ModelChanged { id, .. } => self.remote_model(id.clone()),
             UiEvent::Snapshot(snapshot) => {
                 self.remote.mode = Some(snapshot.config.next.permission_mode.clone());
                 self.remote_model(snapshot.config.next.model.clone());
             }
-            // Another process: it reads the user's mode again.
-            UiEvent::EngineAdopted => self.remote.lent = None,
+            UiEvent::EngineAdopted => self.remote_has_another_engine(),
             _ => {}
         }
+    }
+
+    /// Another process: it reads the user's mode again, and counts its events from the start.
+    fn remote_has_another_engine(&mut self) {
+        self.remote.lent = None;
+        self.remote.engine_tools = None;
+        let Some(active) = &mut self.remote.active else { return };
+        match &mut active.phase {
+            Phase::Before => {}
+            Phase::Live { cursor } => *cursor = -1,
+            Phase::Reading(held) => {
+                // What the old engine answers is refused, and the bridge asks once more.
+                held.clear();
+                active.read += 1;
+            }
+        }
+        for responder in active.waiting.drain(..) {
+            responder.fail(error_codes::INTERNAL_ERROR, "the engine was replaced");
+        }
+    }
+
+    pub(in crate::app) fn remote_note(&mut self, text: &str) {
+        self.remote.tell(Held::Note(text.to_owned()));
     }
 
     fn remote_model(&mut self, model: String) {
@@ -324,7 +354,10 @@ impl App {
             }
             LinkEvent::GetState(responder) => responder.respond(json!({ "model": self.state.model })),
             LinkEvent::History { after, limit, responder } => self.remote_reads(after, limit, responder),
-            LinkEvent::Tools(_) => {}
+            LinkEvent::Tools(tools) => {
+                active.tools = Some(tools);
+                self.offer_tools();
+            }
             LinkEvent::Ended { code } => {
                 let session = std::mem::take(&mut active.session);
                 self.remote_ends();

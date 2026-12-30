@@ -8,5 +8,6 @@ pub mod bridge;
 pub mod history;
 pub mod link;
 pub mod settings;
+pub mod tools;
 
 pub use settings::RemoteSettings;

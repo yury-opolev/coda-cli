@@ -109,7 +109,7 @@ pub enum ConfigError {
 }
 
 /// Reads a JSON document, treating a missing file as an empty object.
-fn read_json(path: &Path) -> Result<Value, ConfigError> {
+pub(crate) fn read_json(path: &Path) -> Result<Value, ConfigError> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text);

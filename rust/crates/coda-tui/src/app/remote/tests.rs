@@ -304,3 +304,13 @@ async fn a_change_of_the_goal_is_told_and_another_session_ends_it() {
     chat.harness.app.remote_step().await;
     assert!(chat.harness.app.remote_status().is_none());
 }
+
+#[tokio::test]
+async fn after_a_restart_the_events_of_the_new_engine_are_passed_on() {
+    let mut chat = live("default").await;
+    chat.harness.app.apply(UiEvent::Cleared);
+    chat.harness.app.apply(UiEvent::EngineAdopted);
+    // It counts from the start: 3 is older than what the chat has of the old engine.
+    chat.event(3, "hello from the new one");
+    assert_eq!(chat.expect("event/assistantText").await["delta"], "hello from the new one");
+}

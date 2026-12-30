@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use coda_client::EngineCommand;
 use coda_proto::state::StateSnapshot;
 use tokio::task::JoinHandle;
 
@@ -10,6 +11,8 @@ use crate::config::{ConfigError, Paths, Settings};
 use crate::remote::bridge::{computer, find, Computer, ComputerCommand, Refusal};
 use crate::remote::link::Hello;
 use crate::remote::settings::server_address;
+use crate::app::restart::RestartKind;
+use crate::remote::tools::engine_with_tools;
 use crate::remote::RemoteSettings;
 use crate::transcript::Block;
 
@@ -23,6 +26,9 @@ const TRUST: &str = "Approvals are off in this session. Whoever controls your pu
 const CLEAN: &str = "This disconnects the computer from push-messenger, ends remote control of all its sessions and \
                      deletes its key. The next connection starts with new chats. To do it, run /remote-clean yes.";
 const CODE: &str = "Make a code in push-messenger, then run /remote-setup --code <code>.";
+
+const TOOLS: &str = "This session cannot see your other sessions or write to them yet. That needs a restart of the \
+                     engine, which keeps the conversation: /remote-control tools";
 
 /// A command about the computer that runs beside the event loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,9 +190,59 @@ impl App {
                 let text = format!("{state}. Run /remote-control off to end it.");
                 self.notice(text, NoticeLevel::Info);
             }
+            ("tools", _) => self.restart_with_tools(),
             ("", None) => self.start_remote(false).await,
             ("yes", None) => self.start_remote(true).await,
-            _ => self.notice("Usage: /remote-control [off]", NoticeLevel::Warning),
+            _ => self.notice("Usage: /remote-control [off | tools]", NoticeLevel::Warning),
+        }
+    }
+
+    fn offered_tools(&self) -> Option<&Value> {
+        self.remote.active.as_ref()?.tools.as_ref()
+    }
+
+    /// Says once for each start of the bridge that the engine has no working tools.
+    pub(super) fn offer_tools(&mut self) {
+        if self.offered_tools() != self.remote.engine_tools.as_ref() {
+            self.notice(TOOLS, NoticeLevel::Info);
+        }
+    }
+
+    fn restart_with_tools(&mut self) {
+        let session = self.remote.active.as_ref().map(|active| active.session.clone());
+        let Some(session) = session.filter(|_| self.offered_tools().is_some()) else {
+            let text = "There are no tools yet. Run /remote-control, and wait until it is online.";
+            return self.notice(text, NoticeLevel::Info);
+        };
+        if self.offered_tools() == self.remote.engine_tools.as_ref() {
+            return self.notice("This session has the tools already.", NoticeLevel::Info);
+        }
+        self.remote.wants_tools = self.start_restart(RestartKind::Tools, session) || self.remote.wants_tools;
+    }
+
+    /// The engine of a restart, and the tools that it gets; `None`: no restart, and the user knows
+    /// why.
+    pub(in crate::app) fn engine_for_restart(&mut self, kind: RestartKind) -> Option<(EngineCommand, Option<Value>)> {
+        let plain = (self.engine_command.clone(), None);
+        let is_wanted = self.remote.wants_tools || kind == RestartKind::Tools;
+        let Some(tools) = self.offered_tools().filter(|_| is_wanted).cloned() else { return Some(plain) };
+        match engine_with_tools(&self.paths, &self.engine_command, &tools) {
+            Ok(command) => Some((command, Some(tools))),
+            Err(why) => {
+                self.notice(format!("The engine cannot have push-messenger's tools. {why}"), NoticeLevel::Warning);
+                (kind != RestartKind::Tools).then_some(plain)
+            }
+        }
+    }
+
+    pub(in crate::app) fn remote_has_tools(&mut self, kind: RestartKind, tools: Option<Value>) {
+        // A sign-in that came between can have stopped the new engine.
+        if self.restarted.is_none() {
+            return;
+        }
+        self.remote.engine_tools = tools;
+        if kind == RestartKind::Tools {
+            self.notice("This session can now see your other sessions and write to them.", NoticeLevel::Info);
         }
     }
 
@@ -354,6 +410,37 @@ mod tests {
         app.remote_step().await;
         assert!(app.remote_status().is_none());
         assert_eq!(last(app), "This session is already open in another terminal.");
+    }
+
+    #[tokio::test]
+    async fn the_tools_come_with_a_restart_that_the_user_asks_for() {
+        use std::sync::{Arc, Mutex};
+        let (_dir, mut harness) = session(with_program(Some("https://chat.example.com")), "default");
+        let app = &mut harness.app;
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&started);
+        app.restart_boot = Arc::new(move |command, _, _, _| {
+            seen.lock().unwrap().push(command.env.clone());
+            Box::pin(std::future::pending())
+        });
+        app.cmd_remote_control("tools").await;
+        assert!(last(app).starts_with("There are no tools yet."));
+        app.cmd_remote_control("").await;
+        let tools = json!({ "name": "push", "command": "b", "args": [], "env": { "TOKEN": "t1" } });
+        app.on_link_event(LinkEvent::Tools(tools.clone()));
+        assert!(last(app).contains("/remote-control tools") && app.restart.is_none());
+
+        // Another restart does not bring them: the user did not agree.
+        let (command, without) = app.engine_for_restart(RestartKind::Reload).unwrap();
+        assert!(without.is_none() && command.env.is_empty());
+
+        app.cmd_remote_control("tools").await;
+        assert_eq!(app.restart.as_ref().map(|restart| restart.kind), Some(RestartKind::Tools));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(started.lock().unwrap()[0].contains(&("CODA_REMOTE_TOKEN".into(), "t1".into())));
+        assert!(app.engine_command.env.is_empty());
+        let (_, with) = app.engine_for_restart(RestartKind::Reload).unwrap();
+        assert_eq!(with, Some(tools));
     }
 
     #[tokio::test]

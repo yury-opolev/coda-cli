@@ -35,6 +35,7 @@ impl App {
             "clear" => {
                 self.staged_images.clear();
                 self.apply(UiEvent::Cleared);
+                self.remote_note("The terminal's view was cleared.");
             }
             "exit" => self.state.should_quit = true,
             "interrupt" => self.interrupt(),
