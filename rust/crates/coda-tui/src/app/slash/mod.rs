@@ -175,7 +175,7 @@ impl App {
                     }
                 }
                 if rpc_method == method::SET_GOAL {
-                    self.remote.has_goal = has_goal;
+                    self.remote_goal(has_goal);
                 }
                 self.output(format_result(spec.name, &value));
             }

@@ -302,6 +302,7 @@ impl App {
             return false;
         }
 
+        self.remote_mode_chosen(canonical);
         let mode = canonical.to_string();
         match self.persist_engine_default(move |settings| settings.set_permission_mode(&mode)).await
         {

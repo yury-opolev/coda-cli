@@ -8,17 +8,18 @@
 
 mod commands;
 
-use std::collections::VecDeque;
-use std::time::Duration;
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use coda_client::Responder;
 use coda_proto::jsonrpc::error_codes;
+use coda_proto::state::StateSnapshot;
 use coda_proto::messages::{method, server_method, PromptParams, SetPermissionModeParams, SteerResult};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use super::{image, App};
-use crate::api::view::Frame;
+use crate::api::view::{parse_state_frame, Frame};
 use crate::remote::history::{missed, newest, text_key, FromChat, Missed};
 use crate::remote::link::{Link, LinkEvent, Origin, RemotePrompt, State};
 use crate::remote::bridge::{self, Computer, Refusal};
@@ -31,6 +32,10 @@ const ASKS: &str = "default";
 /// The mode in which nothing is changed at all.
 const PLANS: &str = "plan";
 const BYPASS: &str = "bypassPermissions";
+/// A steer that came too early or too late is tried again after this.
+const STEER_AGAIN: Duration = Duration::from_millis(500);
+/// The engine reads the report of a task at once. Without a turn after this, there is none.
+const REPORT_WAIT: Duration = Duration::from_secs(3);
 
 /// Something for the event loop, from the connection `run`.
 pub(in crate::app) struct RemoteEvent {
@@ -44,18 +49,16 @@ enum Happened {
     Read { read: u64, missed: Option<Missed>, responder: Responder },
     /// The newest complete entry after a turn.
     Newest(String),
+    /// A time is up: the step after this looks again.
+    Look,
     Computer { job: commands::Job, server: String, result: Result<Computer, Refusal> },
-}
-
-/// What the chat asked for and the session has not done yet.
-enum Todo {
-    Prompt(RemotePrompt),
-    Answer { key: String, answer: Value },
 }
 
 /// A message for the chat while the history is read.
 enum Held {
     Event(Frame),
+    /// An event that says nothing to the chat, with its number.
+    Seen(i64),
     Prompt(Origin, String),
     Note(String),
 }
@@ -81,13 +84,30 @@ struct Active {
     asked: Option<String>,
     /// The mode and the goal that the chat knows.
     told: (String, bool),
-    todo: VecDeque<Todo>,
-    /// The first prompt of `todo` came when the turn was ending: it waits for the end.
-    is_too_late: bool,
+    prompts: VecDeque<RemotePrompt>,
+    /// Apart from the prompts: a turn can wait for an answer while a prompt waits for the turn.
+    answers: VecDeque<(String, Value)>,
+    /// The first prompt is not steered before this.
+    not_before: Option<Instant>,
+    /// The engine whose events the chat gets, and the number of the last one.
+    engine: Option<String>,
+    last_seen: i64,
+    /// Messages of the chat that the model did not get, and the chat knows it.
+    unsent: HashSet<String>,
     /// Prompts of the chat whose turn runs.
     waiting: Vec<Responder>,
     /// What the bridge offers for the engine.
     tools: Option<Value>,
+}
+
+/// The user's mode, while everything is asked for.
+struct Lent {
+    mode: String,
+    /// Tasks that ran before and have nothing to do with it.
+    before: BTreeSet<String>,
+    /// A task of the other agent's turn went on after it.
+    had_tasks: bool,
+    quiet_since: Option<Instant>,
 }
 
 pub(in crate::app) struct Remote {
@@ -97,15 +117,21 @@ pub(in crate::app) struct Remote {
     active: Option<Active>,
     /// The engine's permission mode, from its last snapshot.
     mode: Option<String>,
-    /// A goal was set and not taken back. The engine does not say when it is reached.
-    pub(in crate::app) has_goal: bool,
+    /// The engine keeps a goal until it is cleared, also when it was reached.
+    has_goal: bool,
+    /// The goal was cleared, and the turn that runs still has it.
+    goal_is_ending: bool,
+    /// The outcome of a turn is on its way to the reducer.
+    pub(in crate::app) outcome_is_due: bool,
+    /// A turn ran at the last look, also one that the engine started by itself.
+    was_busy: bool,
     model: Option<String>,
     /// Who wrote the prompt that is given to the reducer next.
     writer: Option<Origin>,
     from_chat: FromChat,
     /// The user's mode, while the engine works on the text of another agent and asks for
     /// everything.
-    lent: Option<String>,
+    lent: Option<Lent>,
     /// A command about the computer runs.
     job: Option<commands::Job>,
     /// The address of a new connection, to be kept.
@@ -130,6 +156,9 @@ impl Default for Remote {
             active: None,
             mode: None,
             has_goal: false,
+            goal_is_ending: false,
+            outcome_is_due: false,
+            was_busy: false,
             model: None,
             writer: None,
             from_chat: FromChat::new(),
@@ -152,11 +181,20 @@ impl Remote {
 
     /// The mode that the user chose. One that is not known counts as one without approvals.
     fn users_mode(&self) -> &str {
-        self.lent.as_deref().or(self.mode.as_deref()).unwrap_or(BYPASS)
+        self.lent.as_ref().map(|lent| lent.mode.as_str()).or(self.mode.as_deref()).unwrap_or(BYPASS)
     }
 
     fn approvals_are_off(&self) -> bool {
         self.has_goal || !["default", "acceptEdits", "plan"].contains(&self.users_mode())
+    }
+
+    /// Wakes the event loop after `time`.
+    fn look_after(&self, time: Duration) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(time).await;
+            let _ = tx.send(RemoteEvent { run: 0, what: Happened::Look });
+        });
     }
 
     /// Passes a message on, or keeps it until the chat has what came before.
@@ -176,15 +214,33 @@ fn send(link: &Link, cursor: i64, message: Held) {
         Held::Event(frame) if frame.seq < 0 || frame.seq > cursor => {
             link.event(&frame.method, Some(frame.params));
         }
-        Held::Event(_) => {}
+        Held::Event(_) | Held::Seen(_) => {}
         Held::Prompt(origin, text) => link.prompt(origin, &text),
         Held::Note(text) => link.note(&text),
     }
 }
 
-fn holds_prompt(answer: &Value, text: &str) -> bool {
+/// Whether the answer has the prompt already. The events after it say when it began, because an
+/// older one can have the same text.
+fn holds_prompt(answer: &Value, cursor: i64, text: &str, after: &[Held]) -> bool {
+    let next = after.iter().find_map(|message| match message {
+        Held::Event(frame) if frame.seq >= 0 => Some(frame.seq),
+        Held::Seen(seq) if *seq >= 0 => Some(*seq),
+        _ => None,
+    });
     let entries = answer["entries"].as_array().map(Vec::as_slice).unwrap_or_default();
-    entries.iter().any(|entry| entry["role"] == "user" && entry["text"].as_str() == Some(text.trim()))
+    next.is_some_and(|next| next <= cursor)
+        && entries.iter().any(|entry| entry["role"] == "user" && entry["text"].as_str() == Some(text.trim()))
+}
+
+/// The engine's name of a mode that the user chose here.
+fn wire_mode(chosen: &str) -> &'static str {
+    match chosen {
+        "default" => ASKS,
+        "acceptEdits" => "acceptEdits",
+        "plan" => PLANS,
+        _ => BYPASS,
+    }
 }
 
 fn request_of(prompt: &PendingPrompt) -> (&'static str, Value) {
@@ -231,8 +287,12 @@ impl App {
             read: 0,
             asked: None,
             told: (self.remote.users_mode().to_owned(), self.remote.has_goal),
-            todo: VecDeque::new(),
-            is_too_late: false,
+            prompts: VecDeque::new(),
+            answers: VecDeque::new(),
+            not_before: None,
+            engine: self.view.engine_instance_id().map(str::to_owned),
+            last_seen: -1,
+            unsent: HashSet::new(),
             waiting: Vec::new(),
             tools: None,
         });
@@ -260,33 +320,73 @@ impl App {
         })
     }
 
-    /// An event of the engine, as it came. Reasoning stays here.
-    pub(in crate::app) fn remote_passes(&mut self, frame: &Frame) {
-        if self.remote.active.is_some() && !frame.method.starts_with("event/thinking") {
-            self.remote.tell(Held::Event(frame.clone()));
+    /// An event of the engine as it came, before the terminal's own fence: that one drops what a
+    /// snapshot covers, and the chat gets no snapshot. Reasoning stays here.
+    pub(in crate::app) fn remote_passes(&mut self, method: &str, params: Option<&Value>) {
+        let Some(active) = &mut self.remote.active else { return };
+        let frame = Frame::new(method, params.cloned());
+        let engine = frame.params.get("engineInstanceId").and_then(Value::as_str);
+        if engine.is_some() && engine != active.engine.as_deref() {
+            active.engine = engine.map(str::to_owned);
+            self.remote_has_another_engine();
         }
+        let Some(active) = &mut self.remote.active else { return };
+        if frame.seq >= 0 {
+            let has_hole = active.last_seen >= 0 && frame.seq > active.last_seen + 1;
+            active.last_seen = active.last_seen.max(frame.seq);
+            if has_hole {
+                self.remote_note("Something got lost here. The terminal shows all of it.");
+            }
+        }
+        let is_for_the_chat =
+            !frame.method.starts_with("event/thinking") && parse_state_frame(&frame.method, &frame.params).is_none();
+        self.remote.tell(if is_for_the_chat { Held::Event(frame) } else { Held::Seen(frame.seq) });
+    }
+
+    /// The user chose a mode in the terminal: it holds now, whatever was lent.
+    pub(in crate::app) fn remote_mode_chosen(&mut self, chosen: &str) {
+        self.remote.mode = Some(wire_mode(chosen).to_owned());
+        self.remote.lent = None;
+    }
+
+    /// A goal was set or cleared. A running turn keeps the one that it began with.
+    pub(in crate::app) fn remote_goal(&mut self, is_set: bool) {
+        self.remote.goal_is_ending = !is_set && self.remote.has_goal && !self.session_rests();
+        self.remote.has_goal = is_set || self.remote.goal_is_ending;
+    }
+
+    /// No turn runs, and none is about to be ended here. The engine says that it is ready before
+    /// it answers the prompt.
+    fn session_rests(&self) -> bool {
+        !self.state.is_busy() && self.turn.is_none() && !self.remote.outcome_is_due
     }
 
     /// What the reducer is about to apply.
     pub(in crate::app) fn remote_saw(&mut self, event: &UiEvent) {
         match event {
             UiEvent::Submitted { text } | UiEvent::Queued { text, .. } => {
+                self.remote.was_busy = true;
                 let origin = self.remote.writer.take().unwrap_or(Origin::Terminal);
                 self.remote.tell(Held::Prompt(origin, text.clone()));
             }
             UiEvent::TurnFinished { interrupted, error } => {
+                self.remote.outcome_is_due = false;
                 let Some(active) = &mut self.remote.active else { return };
                 for responder in active.waiting.drain(..) {
                     responder.respond(json!({ "ok": error.is_none(), "interrupted": interrupted, "error": error }));
                 }
-                self.remote_marks_progress();
             }
             UiEvent::ModelChanged { id, .. } => self.remote_model(id.clone()),
             UiEvent::Snapshot(snapshot) => {
                 self.remote.mode = Some(snapshot.config.next.permission_mode.clone());
                 self.remote_model(snapshot.config.next.model.clone());
             }
-            UiEvent::EngineAdopted => self.remote_has_another_engine(),
+            UiEvent::EngineAdopted => {
+                if let Some(active) = &mut self.remote.active {
+                    active.engine = self.view.engine_instance_id().map(str::to_owned);
+                }
+                self.remote_has_another_engine();
+            }
             _ => {}
         }
     }
@@ -296,6 +396,7 @@ impl App {
         self.remote.lent = None;
         self.remote.engine_tools = None;
         let Some(active) = &mut self.remote.active else { return };
+        active.last_seen = -1;
         match &mut active.phase {
             Phase::Before => {}
             Phase::Live { cursor } => *cursor = -1,
@@ -332,7 +433,7 @@ impl App {
             Happened::Newest(id) => active.link.entry(&id),
             Happened::Read { read, missed, responder } => self.remote_catches_up(read, missed, responder),
             Happened::Link(event) => self.on_link_event(event),
-            Happened::Computer { .. } => {}
+            Happened::Look | Happened::Computer { .. } => {}
         }
     }
 
@@ -343,11 +444,15 @@ impl App {
                 active.state = state;
                 self.remote_shows();
             }
-            LinkEvent::Prompt(prompt) => active.todo.push_back(Todo::Prompt(prompt)),
-            LinkEvent::Answer { key, answer } => active.todo.push_back(Todo::Answer { key, answer }),
+            LinkEvent::Prompt(prompt) => active.prompts.push_back(prompt),
+            LinkEvent::Answer { key, answer } => active.answers.push_back((key, answer)),
             LinkEvent::Interrupt(responder) => {
+                // It also stops what was written before it and has not begun.
+                for prompt in active.prompts.drain(..) {
+                    prompt.responder.respond(json!({ "ok": true, "interrupted": true }));
+                }
                 responder.respond(json!({ "ok": true }));
-                if self.state.is_busy() {
+                if !self.session_rests() {
                     self.notice("Stopped in push-messenger.", NoticeLevel::Info);
                     self.request_interrupt();
                 }
@@ -403,15 +508,17 @@ impl App {
         } else {
             responder.respond(answer.clone());
         }
-        for message in held {
-            if !matches!(&message, Held::Prompt(_, text) if holds_prompt(&answer, text)) {
+        let mut held = VecDeque::from(held);
+        while let Some(message) = held.pop_front() {
+            let later = held.make_contiguous();
+            if !matches!(&message, Held::Prompt(_, text) if holds_prompt(&answer, cursor, text, later)) {
                 send(&active.link, cursor, message);
             }
         }
         active.phase = Phase::Live { cursor };
         // A bridge that lost its connection lost its cards.
         active.asked = None;
-        if !self.state.is_busy() {
+        if self.session_rests() {
             self.remote_marks_progress();
         }
     }
@@ -432,8 +539,13 @@ impl App {
 
     /// Between two loop iterations: does what the chat asked for, and tells it what changed.
     pub(in crate::app) async fn remote_step(&mut self) {
-        if !self.state.is_busy() {
-            self.give_the_mode_back().await;
+        if self.session_rests() {
+            self.remote_rests().await;
+        } else {
+            self.remote.was_busy = true;
+            if let Some(lent) = &mut self.remote.lent {
+                lent.quiet_since = None;
+            }
         }
         self.keep_remote_server().await;
         if let Some(session) = self.remote.again.take() {
@@ -447,29 +559,55 @@ impl App {
             return self.remote_connects_by_itself().await;
         }
         while self.remote_may_act() {
-            let next = self.remote.active.as_mut().and_then(|active| active.todo.pop_front());
-            match next {
-                Some(Todo::Prompt(prompt)) => {
-                    if let Some(active) = &mut self.remote.active {
-                        active.is_too_late = false;
-                    }
-                    self.run_remote_prompt(prompt).await;
-                }
-                Some(Todo::Answer { key, answer }) => self.take_remote_answer(&key, &answer).await,
-                None => break,
+            let Some((key, answer)) = self.remote.active.as_mut().and_then(|active| active.answers.pop_front()) else {
+                break;
+            };
+            self.take_remote_answer(&key, &answer).await;
+        }
+        while self.remote_may_act() && (self.session_rests() || self.state.is_busy()) {
+            let rests = self.session_rests();
+            let Some(active) = &mut self.remote.active else { break };
+            if !rests && active.not_before.is_some_and(|time| Instant::now() < time) {
+                break;
             }
+            let Some(prompt) = active.prompts.pop_front() else { break };
+            active.not_before = None;
+            self.run_remote_prompt(prompt).await;
         }
         self.remote_compares();
     }
 
+    /// No turn runs: closes what belonged to the last one, also when the engine had started it.
+    async fn remote_rests(&mut self) {
+        if std::mem::take(&mut self.remote.goal_is_ending) {
+            self.remote.has_goal = false;
+        }
+        self.give_the_mode_back().await;
+        if !std::mem::take(&mut self.remote.was_busy) {
+            return;
+        }
+        let Some(active) = &mut self.remote.active else { return };
+        for responder in active.waiting.drain(..) {
+            responder.respond(json!({ "ok": true }));
+        }
+        let from_chat = &self.remote.from_chat;
+        let unsent: Vec<_> = self
+            .state
+            .unsent
+            .iter()
+            .filter(|message| from_chat.contains(&text_key(&message.text)))
+            .filter(|message| active.unsent.insert(message.id.clone().unwrap_or_default()))
+            .map(|message| format!("The turn ended before the model read this. Send it again if you still want it:\n{}", message.text))
+            .collect();
+        for note in unsent {
+            self.remote_note(&note);
+        }
+        self.remote_marks_progress();
+    }
+
     /// As for the user's own actions: not while the engine is read, replaced or gone.
     fn remote_may_act(&self) -> bool {
-        let is_too_late = self.remote.active.as_ref().is_some_and(|active| active.is_too_late);
-        self.engine_connected
-            && !self.must_hold()
-            && self.restart.is_none()
-            && self.restarted.is_none()
-            && !(is_too_late && self.state.is_busy())
+        self.engine_connected && !self.must_hold() && self.restart.is_none() && self.restarted.is_none()
     }
 
     /// Opens and closes cards, and tells a change of the approvals.
@@ -527,10 +665,11 @@ impl App {
     fn start_remote_prompt(&mut self, prompt: RemotePrompt) {
         let RemotePrompt { text, images, origin, is_steer, responder, .. } = prompt;
         let shown = shown_text(&text, images.len());
+        let key = text_key(&text);
         let params = serde_json::to_value(PromptParams { text: Some(text), images }).unwrap_or_default();
         match self.connection.send_request(method::PROMPT, Some(params)) {
             Ok(turn) => {
-                self.remote_writes(origin, &shown);
+                self.remote_writes(origin, key, &shown);
                 self.apply(UiEvent::Submitted { text: shown });
                 self.turn = Some(turn);
                 match &mut self.remote.active {
@@ -554,16 +693,18 @@ impl App {
             return prompt.responder.fail(error_codes::INTERNAL_ERROR, "the engine did not confirm it");
         };
         if !result.ok && matches!(result.rejected_reason.as_deref(), Some("noActiveTurn" | "turnEnding")) {
-            // Too late for this turn: it is the first of the next one.
+            // The turn begins or ends right now: it goes into this one a little later, or it is the
+            // first of the next one.
             if let Some(active) = &mut self.remote.active {
-                active.todo.push_front(Todo::Prompt(prompt));
-                active.is_too_late = true;
+                active.prompts.push_front(prompt);
+                active.not_before = Some(Instant::now() + STEER_AGAIN);
+                self.remote.look_after(STEER_AGAIN);
             }
             return;
         }
         if result.ok {
             let shown = shown_text(&prompt.text, prompt.images.len());
-            self.remote_writes(prompt.origin, &shown);
+            self.remote_writes(prompt.origin, text_key(&prompt.text), &shown);
             self.apply(UiEvent::Queued { text: shown, id: result.message_id, images: prompt.images });
         }
         match &mut self.remote.active {
@@ -573,36 +714,67 @@ impl App {
         }
     }
 
-    fn remote_writes(&mut self, origin: Origin, text: &str) {
-        self.remote.from_chat.insert(text_key(text));
-        let from = if origin == Origin::Agent { "From another agent, through push-messenger:" } else { "From push-messenger:" };
+    fn remote_writes(&mut self, origin: Origin, key: String, shown: &str) {
+        // The history has the text without the count of the pictures, the list of unsent
+        // messages has it with the count.
+        self.remote.from_chat.extend([key, text_key(shown)]);
+        let from = if origin == Origin::Agent {
+            "From another agent, through push-messenger. Each command and each change is asked for:"
+        } else {
+            "From push-messenger:"
+        };
         self.notice(from, NoticeLevel::Info);
         self.remote.writer = Some(origin);
     }
 
     /// Before the engine reads the text of another agent: each command and each change is asked
-    /// for until the turn ends. `false`: the approvals are off, or the engine did not agree.
+    /// for until the work on it ends. `false`: the approvals are off, or the engine did not agree.
     async fn ask_for_everything(&mut self) -> bool {
+        // What holds now, not what the last snapshot said.
+        let state = self.ask::<StateSnapshot>(method::GET_STATE, Some(json!({}))).await;
+        let Ok(state) = state else { return false };
+        let mode = state.config.next.permission_mode;
+        if self.remote.lent.is_some() && mode != ASKS {
+            self.remote.lent = None;
+        }
+        self.remote.mode = Some(mode.clone());
         if self.remote.approvals_are_off() {
             return false;
         }
-        let mode = self.remote.mode.clone().unwrap_or_default();
         if mode == ASKS || mode == PLANS {
             return true;
         }
         let agreed = self.set_engine_mode(ASKS).await;
         if agreed {
-            self.remote.lent = Some(mode);
+            let before = self.state.running_tasks.clone();
+            self.remote.lent = Some(Lent { mode, before, had_tasks: false, quiet_since: None });
         }
         agreed
     }
 
+    /// The work on another agent's text ended, with its tasks and what the engine makes of their
+    /// reports.
     async fn give_the_mode_back(&mut self) {
-        let Some(mode) = self.remote.lent.clone() else { return };
-        // Changed in the terminal meanwhile: that is what the user wants now.
+        let may_act = self.remote_may_act();
+        let Some(lent) = &mut self.remote.lent else { return };
+        if self.state.running_tasks.iter().any(|task| !lent.before.contains(task)) {
+            lent.had_tasks = true;
+            lent.quiet_since = None;
+            return;
+        }
+        if lent.had_tasks {
+            let since = *lent.quiet_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < REPORT_WAIT {
+                if since.elapsed() < Duration::from_millis(100) {
+                    self.remote.look_after(REPORT_WAIT);
+                }
+                return;
+            }
+        }
+        let mode = lent.mode.clone();
         if self.remote.mode.as_deref() != Some(ASKS) {
             self.remote.lent = None;
-        } else if self.remote_may_act() {
+        } else if may_act {
             if !self.set_engine_mode(&mode).await {
                 self.notice("The engine still asks for everything. Set your mode with /permissions.", NoticeLevel::Warning);
             }

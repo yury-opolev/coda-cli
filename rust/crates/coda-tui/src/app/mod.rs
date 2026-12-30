@@ -606,6 +606,7 @@ impl App {
                         let outcome = result
                             .map_err(|_| ClientError::ConnectionClosed)
                             .and_then(|r| r.map_err(ClientError::Rpc));
+                        self.remote.outcome_is_due = true;
                         let _ = turn_tx.send(TurnOutcome { result: outcome });
                     }
 

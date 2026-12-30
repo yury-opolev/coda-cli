@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 
 use coda_client::EngineCommand;
-use coda_proto::state::StateSnapshot;
 use tokio::task::JoinHandle;
 
 use super::*;

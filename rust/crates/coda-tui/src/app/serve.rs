@@ -347,7 +347,6 @@ impl App {
             self.apply_state_frame(state);
             return;
         }
-        self.remote_passes(&frame);
         let event = Event::parse(&frame.method, Some(&frame.params));
         if let Event::AgentMessageDelivered { .. } = &event {
             // Reflected by HISTORY (Stage 3 chunk B), unlike
@@ -1514,6 +1513,7 @@ impl App {
     pub(in crate::app) fn on_inbound(&mut self, message: Inbound) {
         match message {
             Inbound::Notification { method, params } => {
+                self.remote_passes(&method, params.as_ref());
                 for frame in self.accept(method, params) {
                     self.dispatch_frame(frame);
                 }

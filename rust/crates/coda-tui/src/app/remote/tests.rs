@@ -45,11 +45,17 @@ fn history() -> Value {
 async fn chat_with(mode: &str, steer: Value) -> Chat {
     let engine = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&engine);
+    let engine_mode = Mutex::new(mode.to_owned());
     let mut harness = app_with(AccessMode::TrustedLocal, move |method, params| {
         seen.lock().unwrap().push((method.to_owned(), params.clone()));
         match method {
             "session/getHistory" => history(),
             "session/steer" => steer.clone(),
+            "session/getState" => snapshot(&engine_mode.lock().unwrap()),
+            "session/setPermissionMode" => {
+                *engine_mode.lock().unwrap() = params["mode"].as_str().unwrap().to_owned();
+                json!({ "ok": true })
+            }
             _ => json!({ "ok": true }),
         }
     });
@@ -76,7 +82,11 @@ async fn chat_with(mode: &str, steer: Value) -> Chat {
 
 /// The same, and the chat has the history.
 async fn live(mode: &str) -> Chat {
-    let mut chat = chat_with(mode, json!({ "ok": true, "messageId": "m1" })).await;
+    live_with(mode, accepted()).await
+}
+
+async fn live_with(mode: &str, steer: Value) -> Chat {
+    let mut chat = chat_with(mode, steer).await;
     let asked = chat.asks("session/getHistory", json!({ "afterId": null, "limit": 10 }));
     chat.turn_the_loop(2).await;
     asked.await.unwrap().unwrap();
@@ -128,11 +138,13 @@ impl Chat {
 
     fn event(&mut self, seq: i64, text: &str) {
         let params = json!({ "delta": text, "seq": seq, "engineInstanceId": "e1" });
-        self.harness.app.remote_passes(&Frame::new("event/assistantText", Some(params)));
+        self.harness.app.remote_passes("event/assistantText", Some(&params));
     }
 
-    fn ends_the_turn(&mut self) {
+    async fn ends_the_turn(&mut self) {
+        self.harness.app.turn = None;
         self.harness.app.apply(UiEvent::TurnFinished { interrupted: false, error: None });
+        self.harness.app.remote_step().await;
     }
 
     fn is_asked(&mut self, handle: &str) {
@@ -163,7 +175,9 @@ async fn both_windows_have_each_prompt_once_and_in_the_same_order() {
     assert!(!chat.harness.app.state.should_quit);
     assert_eq!(chat.harness.app.composer.text(), "half a th");
     assert!(notices(&chat.harness.app).contains(&"From push-messenger:".to_owned()));
-    chat.ends_the_turn();
+    let read = coda_proto::Event::SteeringDelivered { message_ids: vec!["m1".into()] };
+    chat.harness.app.apply(UiEvent::Engine(read));
+    chat.ends_the_turn().await;
     assert_eq!(answered.await.unwrap().unwrap()["ok"], true);
     chat.turn_the_loop(1).await;
     assert!(chat.expect("attach/entry").await["id"].as_str().unwrap().starts_with("1-"));
@@ -177,27 +191,27 @@ async fn a_text_that_comes_when_the_turn_ends_is_the_first_of_the_next_turn() {
     chat.turn_the_loop(1).await;
     chat.harness.app.remote_step().await;
     assert_eq!(chat.engine_was_asked("session/steer").len(), 1);
-    chat.ends_the_turn();
+    chat.ends_the_turn().await;
     chat.harness.app.remote_step().await;
     chat.harness.settle_wire().await;
     let prompts = chat.engine_was_asked("session/prompt");
     assert_eq!(prompts.last().unwrap()["text"], "two");
-    chat.ends_the_turn();
+    chat.ends_the_turn().await;
     assert_eq!(answered.await.unwrap().unwrap()["ok"], true);
 }
 
 #[tokio::test]
 async fn an_event_is_in_the_history_or_comes_after_it_and_never_both() {
     let mut chat = chat_with("default", Value::Null).await;
-    chat.event(5, "long ago");
+    chat.event(8, "long ago");
     let asked = chat.asks("session/getHistory", json!({ "afterId": null, "limit": 10 }));
     chat.turn_the_loop(1).await;
     // The history that is being read has everything up to 10.
     chat.event(9, "in the history");
+    chat.event(10, "in the history too");
     chat.event(11, "new");
     chat.turn_the_loop(1).await;
     assert_eq!(asked.await.unwrap().unwrap()["entries"].as_array().unwrap().len(), 2);
-    chat.event(10, "late, and in the history");
     chat.event(12, "newer");
     assert_eq!(chat.expect("event/assistantText").await["delta"], "new");
     let mut next = chat.told().await;
@@ -270,7 +284,7 @@ async fn everything_is_asked_for_while_the_engine_reads_another_agent() {
     assert_eq!(chat.engine_was_asked("session/setPermissionMode"), [json!({ "mode": "default" })]);
     // The chat is not told: the user changed nothing.
     assert_eq!(chat.expect("attach/prompt").await["origin"], "agent");
-    chat.ends_the_turn();
+    chat.ends_the_turn().await;
     chat.harness.app.remote_step().await;
     let modes = chat.engine_was_asked("session/setPermissionMode");
     assert_eq!(modes, [json!({ "mode": "default" }), json!({ "mode": "acceptEdits" })]);
@@ -313,4 +327,166 @@ async fn after_a_restart_the_events_of_the_new_engine_are_passed_on() {
     // It counts from the start: 3 is older than what the chat has of the old engine.
     chat.event(3, "hello from the new one");
     assert_eq!(chat.expect("event/assistantText").await["delta"], "hello from the new one");
+}
+
+fn accepted() -> Value {
+    json!({ "ok": true, "messageId": "m1" })
+}
+
+#[tokio::test]
+async fn an_answer_does_not_wait_for_a_prompt_that_waits_for_the_turn() {
+    let mut chat = live_with("default", json!({ "ok": false, "rejectedReason": "noActiveTurn" })).await;
+    chat.harness.app.submit_text("one".into(), 0).await;
+    chat.expect("attach/prompt").await;
+    let _waits = chat.writes("p1", "remote", "two");
+    chat.turn_the_loop(1).await;
+    chat.is_asked("r1");
+    let request = chat.harness.next_inbound().await;
+    chat.harness.app.on_inbound(request);
+    chat.harness.app.remote_step().await;
+    let (_, card) = chat.card().await;
+    card.respond(json!({ "allow": true }));
+    // The answer, and the wake-up for the prompt.
+    chat.turn_the_loop(2).await;
+    assert!(chat.harness.app.state.prompt.is_none());
+    assert_eq!(chat.engine_was_asked("session/steer").len(), 2, "tried again");
+}
+
+#[tokio::test]
+async fn nothing_starts_between_the_engines_ready_and_the_turns_outcome() {
+    let mut chat = live("acceptEdits").await;
+    chat.harness.app.submit_text("one".into(), 0).await;
+    chat.harness.app.apply(UiEvent::CoreLifecycle(coda_proto::state::EngineLifecycle::Ready));
+    assert!(!chat.harness.app.state.is_busy());
+    let _answer = chat.writes("p1", "agent", "two");
+    chat.turn_the_loop(1).await;
+    assert_eq!(chat.engine_was_asked("session/prompt").len(), 1);
+    chat.harness.app.turn = None;
+    chat.harness.app.remote.outcome_is_due = true;
+    chat.harness.app.remote_step().await;
+    assert_eq!(chat.engine_was_asked("session/prompt").len(), 1);
+    chat.ends_the_turn().await;
+    chat.harness.settle_wire().await;
+    assert_eq!(chat.engine_was_asked("session/prompt").len(), 2);
+}
+
+#[tokio::test]
+async fn everything_is_asked_for_until_the_tasks_of_the_other_agent_ended() {
+    let mut chat = live("acceptEdits").await;
+    let modes = |chat: &Chat| chat.engine_was_asked("session/setPermissionMode").len();
+    chat.harness.app.state.running_tasks.insert("mine".into());
+    let _answer = chat.writes("p1", "agent", "look");
+    chat.turn_the_loop(1).await;
+    chat.harness.app.state.running_tasks.insert("theirs".into());
+    chat.ends_the_turn().await;
+    assert_eq!(modes(&chat), 1);
+    chat.harness.app.state.running_tasks.remove("theirs");
+    chat.harness.app.remote_step().await;
+    assert_eq!(modes(&chat), 1, "the engine may still read the report");
+    let quiet = &mut chat.harness.app.remote.lent.as_mut().unwrap().quiet_since;
+    *quiet = Instant::now().checked_sub(REPORT_WAIT);
+    chat.harness.app.remote_step().await;
+    assert_eq!(modes(&chat), 2);
+}
+
+#[tokio::test]
+async fn the_users_own_choice_of_a_mode_counts_at_once() {
+    let mut chat = live("acceptEdits").await;
+    let _answer = chat.writes("p1", "agent", "look");
+    chat.turn_the_loop(1).await;
+    chat.harness.app.apply_permission_mode("default").await;
+    chat.ends_the_turn().await;
+    let modes = chat.engine_was_asked("session/setPermissionMode");
+    assert_eq!(modes.last().unwrap()["mode"], "default", "not set back to acceptEdits");
+
+    // The terminal did not hear of this change yet.
+    let mut chat = live("default").await;
+    let params = Some(json!({ "mode": "bypassPermissions" }));
+    chat.harness.app.connection.request("session/setPermissionMode", params).await.unwrap();
+    let answer = chat.writes("p1", "agent", "run this");
+    chat.turn_the_loop(1).await;
+    assert!(answer.await.unwrap().is_err());
+    assert!(chat.engine_was_asked("session/prompt").is_empty());
+}
+
+#[tokio::test]
+async fn a_cleared_goal_counts_until_its_turn_ends() {
+    let mut chat = live("default").await;
+    chat.harness.app.remote_goal(true);
+    chat.harness.app.submit_text("go".into(), 0).await;
+    chat.harness.app.remote_goal(false);
+    assert!(chat.harness.app.remote.approvals_are_off());
+    chat.ends_the_turn().await;
+    assert!(!chat.harness.app.remote.approvals_are_off());
+}
+
+#[tokio::test]
+async fn a_turn_that_the_engine_started_also_answers_and_counts() {
+    let mut chat = live_with("default", accepted()).await;
+    chat.harness.app.apply(UiEvent::CoreLifecycle(coda_proto::state::EngineLifecycle::Busy));
+    let answer = chat.writes("p1", "remote", "and this");
+    chat.turn_the_loop(1).await;
+    chat.expect("attach/prompt").await;
+    chat.harness.app.apply(UiEvent::CoreLifecycle(coda_proto::state::EngineLifecycle::Ready));
+    chat.harness.app.remote_step().await;
+    assert_eq!(answer.await.unwrap().unwrap()["ok"], true);
+    chat.turn_the_loop(1).await;
+    chat.expect("attach/entry").await;
+}
+
+#[tokio::test]
+async fn stop_also_stops_what_was_written_before_it() {
+    let mut chat = live_with("default", json!({ "ok": false, "rejectedReason": "turnEnding" })).await;
+    chat.harness.app.submit_text("one".into(), 0).await;
+    let first = chat.writes("p1", "remote", "two");
+    chat.turn_the_loop(1).await;
+    let stop = chat.asks("session/interrupt", json!({}));
+    chat.turn_the_loop(1).await;
+    assert_eq!(first.await.unwrap().unwrap()["interrupted"], true);
+    assert_eq!(stop.await.unwrap().unwrap()["ok"], true);
+    chat.ends_the_turn().await;
+    chat.harness.settle_wire().await;
+    assert_eq!(chat.engine_was_asked("session/prompt").len(), 1);
+}
+
+#[tokio::test]
+async fn the_chat_gets_what_a_snapshot_makes_the_terminal_skip_and_hears_of_a_hole() {
+    let mut chat = live("default").await;
+    // The terminal's fence stands at 0, so it takes none of these.
+    for seq in [11, 12, 14] {
+        let params = json!({ "delta": format!("t{seq}"), "seq": seq, "engineInstanceId": "e1" });
+        chat.harness.app.on_inbound(Inbound::Notification { method: "event/assistantText".into(), params: Some(params) });
+    }
+    assert_eq!(chat.expect("event/assistantText").await["delta"], "t11");
+    assert_eq!(chat.expect("event/assistantText").await["delta"], "t12");
+    assert!(chat.expect("attach/note").await["text"].as_str().unwrap().starts_with("Something got lost"));
+    assert_eq!(chat.expect("event/assistantText").await["delta"], "t14");
+}
+
+#[test]
+fn a_prompt_is_in_the_history_only_when_it_began_before_it() {
+    let answer = json!({ "entries": [{ "role": "user", "text": "continue" }] });
+    let event = |seq| Held::Event(Frame::new("event/x", Some(json!({ "seq": seq }))));
+    assert!(holds_prompt(&answer, 10, "continue", &[Held::Seen(9), event(12)]));
+    assert!(!holds_prompt(&answer, 10, "continue", &[Held::Seen(11)]));
+    assert!(!holds_prompt(&answer, 10, "continue", &[]));
+    assert!(!holds_prompt(&answer, 10, "other", &[event(9)]));
+}
+
+#[tokio::test]
+async fn the_chat_hears_once_when_the_model_did_not_read_its_text() {
+    let mut chat = live("default").await;
+    chat.harness.app.submit_text("one".into(), 0).await;
+    let _answer = chat.writes("p1", "remote", "and two");
+    chat.turn_the_loop(1).await;
+    chat.expect("attach/prompt").await;
+    chat.expect("attach/prompt").await;
+    chat.ends_the_turn().await;
+    assert!(chat.expect("attach/note").await["text"].as_str().unwrap().ends_with("still want it:\nand two"));
+    chat.turn_the_loop(1).await;
+    chat.expect("attach/entry").await;
+    chat.harness.app.remote.was_busy = true;
+    chat.harness.app.remote_step().await;
+    chat.turn_the_loop(1).await;
+    chat.expect("attach/entry").await;
 }
