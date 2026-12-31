@@ -48,8 +48,6 @@ const CLOSE_BOUND: Duration = Duration::from_secs(2);
 pub(in crate::app) enum RestartKind {
     Reload,
     Resume,
-    /// The same session, with the tools of push-messenger's bridge.
-    Tools,
 }
 
 impl RestartKind {
@@ -57,7 +55,6 @@ impl RestartKind {
         match self {
             RestartKind::Reload => "Reloading plugins",
             RestartKind::Resume => "Resuming session",
-            RestartKind::Tools => "Restarting with push-messenger's tools",
         }
     }
 
@@ -66,7 +63,6 @@ impl RestartKind {
         match self {
             RestartKind::Reload => "Reloading plugins",
             RestartKind::Resume => "Resuming a session",
-            RestartKind::Tools => "Restarting with push-messenger's tools",
         }
     }
 
@@ -74,7 +70,6 @@ impl RestartKind {
         match self {
             RestartKind::Reload => "Cancelled reloading plugins.",
             RestartKind::Resume => "Cancelled resuming the session.",
-            RestartKind::Tools => "Cancelled the restart.",
         }
     }
 
@@ -83,7 +78,6 @@ impl RestartKind {
         match self {
             RestartKind::Reload => "/plugin reload",
             RestartKind::Resume => "resuming a session",
-            RestartKind::Tools => "/remote-control tools",
         }
     }
 }
@@ -101,8 +95,6 @@ pub(in crate::app) struct Restart {
     /// without setting it never will, and nothing else would end the modal.
     reported: Arc<AtomicBool>,
     generation: u64,
-    /// The tools of push-messenger's bridge that the new engine gets.
-    tools: Option<Value>,
     /// When the spinner last advanced a frame.
     advanced_at: std::time::Instant,
 }
@@ -295,7 +287,7 @@ async fn read_replacement(
                 phase("reading loaded plugins");
                 Some(read(&connection, method::PLUGINS_LIST, json!({}), bound).await)
             }
-            RestartKind::Resume | RestartKind::Tools => None,
+            RestartKind::Resume => None,
         };
         (models, effort, plugins)
     };
@@ -353,14 +345,13 @@ impl App {
         if !self.engine_start_allowed(kind.what()) {
             return false;
         }
-        let Some((command, tools)) = self.engine_for_restart(kind) else { return false };
         let (cancel, cancelled) = oneshot::channel();
         self.restarts.next_generation += 1;
         let generation = self.restarts.next_generation;
         let reported = Arc::new(AtomicBool::new(false));
         let handle = tokio::spawn(run(Job {
             boot: Arc::clone(&self.restart_boot),
-            command,
+            command: self.engine_command.clone(),
             kind,
             session_id: session_id.clone(),
             timeout: self.restart_timeout,
@@ -378,7 +369,6 @@ impl App {
             handle,
             reported,
             generation,
-            tools,
             advanced_at: std::time::Instant::now(),
         });
         self.dirty = true;
@@ -419,7 +409,6 @@ impl App {
                     }
                     Ok(replacement) => {
                         self.adopt_replacement(restart.kind, &restart.session_id, *replacement);
-                        self.remote_has_tools(restart.kind, restart.tools);
                     }
                     Err(BootError::Stopped(reason)) => self.report_stopped(restart.kind, reason),
                     Err(_) if cancelled => self.report_stopped(restart.kind, StopReason::Cancelled),
@@ -441,8 +430,7 @@ impl App {
             let doing = match kind {
                 RestartKind::Reload => "plugins were being reloaded",
                 RestartKind::Resume => "the session was being resumed",
-                RestartKind::Tools => "the engine was being restarted",
-            };
+                };
             self.notice(
                 format!(
                     "A sign-in or sign-out started while {doing}, so the engine that had \
@@ -484,7 +472,7 @@ impl App {
                 ),
                 NoticeLevel::Warning,
             ),
-            (RestartKind::Reload, None) | (RestartKind::Tools, _) => {}
+            (RestartKind::Reload, None) => {}
             (RestartKind::Resume, _) => {
                 let escaped = coda_render::text::sanitize(session_id);
                 self.notice(format!("Resumed session {escaped}."), NoticeLevel::Info);
@@ -518,12 +506,7 @@ impl App {
                  then /plugin reload."
                     .to_string()
             }
-            (RestartKind::Tools, BootError::NotFound(_) | BootError::NoSessions) => {
-                "This conversation has no messages yet, so the engine cannot be restarted on it. Send a \
-                 message first, then /remote-control tools."
-                    .to_string()
-            }
-            (RestartKind::Reload | RestartKind::Tools, _) => {
+            (RestartKind::Reload, _) => {
                 format!("Could not restart the engine: {reason}. {KEEPS_RUNNING}")
             }
             (RestartKind::Resume, _) => {

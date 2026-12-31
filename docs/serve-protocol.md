@@ -288,6 +288,7 @@ prompt. Each note is a block under a key.
 | `config/set` | `{ key, value }` | `{ ok, key, appliedAt, effective?, error? }` |
 | `mcp/list` | `{}` | `{ servers: McpServer[], enabled, managerAvailable }` |
 | `mcp/auth` | `{ server, action: "login" \| "logout" }` | `{ ok, message }` |
+| `mcp/attach` | `{ server?: { name, command, args?, env? } }` | `{ ok, tools: string[], error? }` |
 | `session/import` | `{ path }` | `{ ok, sessionId }` |
 | `session/backgroundAll` | `{}` | `{ ok, count }` |
 | `session/stopAllTasks` | `{}` | `{ ok, count }` |
@@ -314,7 +315,7 @@ prompt. Each note is a block under a key.
 `session/resolveRequest`, `session/cancelRequest`, `config/set`, the nine task controls
 (`session/backgroundAll`, `session/stopAllTasks`, `task/background`, `task/stop`, `task/send`,
 `task/suspend`, `task/resume`, `session/suspendAllTasks`, `session/resumeAllTasks`),
-`session/askAside`, `session/prepareRestart` and `mcp/auth` require a completed
+`session/askAside`, `session/prepareRestart`, `mcp/auth` and `mcp/attach` require a completed
 `initialize` and otherwise return `-32011`. Read-only discovery — `session/listSessions`,
 `session/listTasks`, `config/describe`, `mcp/list`, `session/getState`, `session/getEvents` — is valid **before**
 `initialize`, so a client can choose a session before resuming one. The `plugins/*` and

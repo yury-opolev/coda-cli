@@ -1,0 +1,51 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "server": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/McpAttachedServer"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "description": "`mcp/attach`: the server that the client gives to the running engine. There is one at a time: a new\none takes the place of the last, and without `server` the last one goes. It is in no `.mcp.json`\nand not in `mcp/list`, and it goes with the engine.",
+  "title": "McpAttachParams",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "McpAttachedServer": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        }
+      },
+      "required": [
+        "name",
+        "command"
+      ],
+      "description": "A stdio server. The values are used as they are: no `${VAR}` and no `coda-secret:`."
+    }
+  }
+}

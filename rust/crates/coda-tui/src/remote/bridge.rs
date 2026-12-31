@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use super::RemoteSettings;
@@ -17,7 +17,13 @@ const PROGRAM: &str = "push-agent-bridge";
 
 /// The browser part of `connect` waits for the user, for up to five minutes.
 const CONNECT_WAIT: Duration = Duration::from_secs(330);
+/// After a typed code the user has ten minutes to approve the computer, and the bridge waits a little
+/// longer.
+const APPROVAL_WAIT: Duration = Duration::from_secs(690);
 const COMMAND_WAIT: Duration = Duration::from_secs(60);
+
+/// A SHA-256 in base64url.
+const THUMBPRINT_CHARS: usize = 43;
 
 /// Where the bridge is when the settings do not say: folders of this user only. The current
 /// folder and `PATH` are never looked at, because a repository can put a program there.
@@ -80,11 +86,16 @@ pub struct Computer {
 pub struct Refusal(pub String);
 
 /// Runs `command` for `server`. The code goes over standard input, because other programs can
-/// read arguments.
-pub async fn computer(bridge: &Path, server: &str, command: ComputerCommand) -> Result<Computer, Refusal> {
+/// read arguments. `approve` gets the key's thumbprint while the computer waits for its approval.
+pub async fn computer(
+    bridge: &Path,
+    server: &str,
+    command: ComputerCommand,
+    approve: impl Fn(String) + Send + 'static,
+) -> Result<Computer, Refusal> {
     let (arguments, input, wait): (&[&str], _, _) = match command {
         ComputerCommand::Connect => (&["connect"], None, CONNECT_WAIT),
-        ComputerCommand::ConnectWithCode(code) => (&["connect", "--code", "-"], Some(code), COMMAND_WAIT),
+        ComputerCommand::ConnectWithCode(code) => (&["connect", "--code", "-"], Some(code), APPROVAL_WAIT),
         ComputerCommand::Status => (&["status"], None, COMMAND_WAIT),
         ComputerCommand::Clean => (&["disconnect", "--delete-key"], None, COMMAND_WAIT),
     };
@@ -95,16 +106,31 @@ pub async fn computer(bridge: &Path, server: &str, command: ComputerCommand) -> 
         .args(["--server", server])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     without_window(&mut process);
     let mut child = process.spawn().map_err(|_| Refusal("cannot_start".to_owned()))?;
     if let (Some(mut stdin), Some(code)) = (child.stdin.take(), input) {
         let _ = stdin.write_all(format!("{}\n", code.trim()).as_bytes()).await;
     }
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(tell_thumbprint(stderr, approve));
+    }
     match tokio::time::timeout(wait, child.wait_with_output()).await {
         Ok(Ok(output)) => read_answer(&output.stdout),
         _ => Err(Refusal("no_answer".to_owned())),
+    }
+}
+
+/// Reads all that the bridge says, so that it never waits for a reader. The thumbprint is on a line
+/// of its own.
+async fn tell_thumbprint(said: impl AsyncRead + Unpin, approve: impl Fn(String)) {
+    let mut lines = BufReader::new(said).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let line = line.trim();
+        if line.len() == THUMBPRINT_CHARS && line.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
+            approve(line.to_owned());
+        }
     }
 }
 
@@ -149,7 +175,12 @@ pub fn explain(code: &str) -> String {
         }
         "not_offered" => "This server has no remote control, or it is switched off there.",
         "no_web_app" => "This server names no web page to connect with. Use /remote-setup --code.",
-        "timed_out" => "Nobody agreed in the browser in time. Run /remote-setup again.",
+        "no_typed_codes" => "This server takes no codes. Run /remote-setup without --code.",
+        "timed_out" => "Nobody agreed in time. Run /remote-setup again.",
+        "not_approved" => "The computer was not approved in push-messenger. Make a new code to try again.",
+        "approval_needed" => {
+            "The server waits for an approval that this push-agent-bridge does not know. Update push-agent-bridge."
+        }
         "code_refused" => "The code is wrong, already used or too old. Make a new one.",
         "key_in_use" => "This computer is connected to another person's account.",
         "too_many_computers" => "You have too many connected computers. Disconnect one in push-messenger.",
@@ -215,11 +246,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_thumbprint_is_told_and_nothing_else_that_the_bridge_says() {
+        let thumbprint = "xx0BcA-wMohw8atYDJOe6peGModklG2wRHBlXHMvl0M";
+        let said = format!(
+            "Open https://chat.example.com/connect\r\nIt must show this thumbprint:\r\nWaiting\r\n{thumbprint}\r\n{}\n",
+            "a b".repeat(15),
+        );
+        let told = std::sync::Mutex::new(Vec::new());
+        tell_thumbprint(said.as_bytes(), |line| told.lock().unwrap().push(line)).await;
+        assert_eq!(told.into_inner().unwrap(), [thumbprint]);
+    }
+
+    #[tokio::test]
     async fn a_program_that_is_no_bridge_is_a_refusal() {
-        let missing = computer(Path::new("no-such-bridge"), "https://a", ComputerCommand::Status).await;
+        let missing = computer(Path::new("no-such-bridge"), "https://a", ComputerCommand::Status, |_| {}).await;
         assert_eq!(missing, Err(Refusal("cannot_start".into())));
         let other = std::env::current_exe().unwrap();
-        let other = computer(&other, "https://a", ComputerCommand::Status).await;
+        let other = computer(&other, "https://a", ComputerCommand::Status, |_| {}).await;
         assert_eq!(other, Err(Refusal("too_old".into())));
     }
 }

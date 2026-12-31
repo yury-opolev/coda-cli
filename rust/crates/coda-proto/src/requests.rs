@@ -29,6 +29,7 @@ pub const INITIALIZATION_GATED_METHODS: &[&str] = &[
     crate::messages::method::SUSPEND_ALL_TASKS,
     crate::messages::method::RESUME_ALL_TASKS,
     crate::messages::method::MCP_AUTH,
+    crate::messages::method::MCP_ATTACH,
     crate::messages::method::SET_SYSTEM_CONTEXT,
 ];
 

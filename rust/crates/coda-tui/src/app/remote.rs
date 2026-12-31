@@ -23,10 +23,15 @@ use super::{image, App};
 use crate::api::view::{parse_state_frame, Frame};
 use crate::remote::history::{missed, newest, text_key, FromChat, Missed};
 use crate::remote::link::{Link, LinkEvent, Origin, RemotePrompt, State};
+use coda_client::Connection;
+use coda_proto::mcp::{McpAttachResult, McpAttachedServer};
+use crate::api::mcp_attach;
+use crate::render::untrusted_line;
 use crate::remote::bridge::{self, Computer, Refusal};
 use crate::state::{PendingPrompt, UiEvent};
 use crate::transcript::NoticeLevel;
 
+const TOOLS_WAIT: Duration = Duration::from_secs(60);
 const HISTORY_WAIT: Duration = Duration::from_secs(20);
 /// The mode in which each command and each change is asked for.
 const ASKS: &str = "default";
@@ -53,6 +58,10 @@ enum Happened {
     /// A time is up: the step after this looks again.
     Look,
     Computer { job: commands::Job, server: String, result: Result<Computer, Refusal> },
+    /// Whether the engine took the tools.
+    Tools(Result<McpAttachResult, String>),
+    /// The computer waits until its user approves the key with this thumbprint.
+    Approve(String),
 }
 
 /// A message for the chat while the history is read.
@@ -95,8 +104,15 @@ struct Active {
     unsent: HashSet<String>,
     /// Prompts of the chat whose turn runs.
     waiting: Vec<Responder>,
-    /// What the bridge offers for the engine.
-    tools: Option<Value>,
+    /// The bridge's tools for the engine: with them the session sees the user's other sessions.
+    tools: Option<McpAttachedServer>,
+}
+
+struct ToolChange {
+    run: u64,
+    engine: Connection,
+    /// `None`: the engine loses them.
+    tools: Option<McpAttachedServer>,
 }
 
 /// The user's mode, while everything is asked for.
@@ -138,10 +154,8 @@ pub(in crate::app) struct Remote {
     job: Option<commands::Job>,
     /// The address of a new connection, to be kept.
     new_server: Option<String>,
-    /// The user agreed to a restart for the tools. Each later restart has them too.
-    wants_tools: bool,
-    /// The tools that the engine has.
-    engine_tools: Option<Value>,
+    /// To the task that gives the engine its tools and takes them away.
+    tool_changes: Option<mpsc::UnboundedSender<ToolChange>>,
     /// How often a bridge that died may be started again.
     restarts: u32,
     /// The session whose bridge is started again next.
@@ -168,8 +182,7 @@ impl Default for Remote {
             tasks: BTreeSet::new(),
             job: None,
             new_server: None,
-            wants_tools: false,
-            engine_tools: None,
+            tool_changes: None,
             restarts: 0,
             again: None,
         }
@@ -297,7 +310,7 @@ impl App {
 
     /// The session goes on in the terminal only.
     fn remote_ends(&mut self) {
-        self.remote.active = None;
+        self.remote_stops();
         self.remote.again = None;
         self.remote_shows();
     }
@@ -402,6 +415,7 @@ impl App {
                     active.engine = self.view.engine_instance_id().map(str::to_owned);
                 }
                 self.remote_has_another_engine();
+                self.remote_gives_tools();
             }
             _ => {}
         }
@@ -411,7 +425,6 @@ impl App {
     pub(in crate::app) fn remote_has_another_engine(&mut self) {
         self.remote.lent = None;
         self.remote.tasks.clear();
-        self.remote.engine_tools = None;
         let Some(active) = &mut self.remote.active else { return };
         active.last_seen = -1;
         match &mut active.phase {
@@ -426,6 +439,58 @@ impl App {
         for responder in active.waiting.drain(..) {
             responder.fail(error_codes::INTERNAL_ERROR, "the engine was replaced");
         }
+    }
+
+    /// The engine takes the tools while it runs. They have no part in what the session is allowed.
+    fn remote_gives_tools(&mut self) {
+        let Some(active) = &self.remote.active else { return };
+        // The engine of another session: remote control of this one is about to end.
+        if self.state.session_id.as_deref() != Some(active.session.as_str()) {
+            return;
+        }
+        let (run, tools) = (active.run, active.tools.clone());
+        if tools.is_some() {
+            self.remote_changes_tools(run, tools);
+        }
+    }
+
+    /// One change after the other: the engine works on several requests at once, and the last one
+    /// must be the one that holds.
+    fn remote_changes_tools(&mut self, run: u64, tools: Option<McpAttachedServer>) {
+        let tx = self.remote.tx.clone();
+        let changes = self.remote.tool_changes.get_or_insert_with(|| {
+            let (changes, mut next) = mpsc::unbounded_channel::<ToolChange>();
+            tokio::spawn(async move {
+                while let Some(ToolChange { run, engine, tools }) = next.recv().await {
+                    let result = match tokio::time::timeout(TOOLS_WAIT, mcp_attach(&engine, tools)).await {
+                        Ok(answer) => answer.map_err(|error| error.to_string()),
+                        Err(_) => Err("The engine did not answer.".to_owned()),
+                    };
+                    let _ = tx.send(RemoteEvent { run, what: Happened::Tools(result) });
+                }
+            });
+            changes
+        });
+        let _ = changes.send(ToolChange { run, engine: self.connection.clone(), tools });
+    }
+
+    /// Without an active session nobody hears how it went.
+    fn remote_stops(&mut self) -> Option<Active> {
+        let active = self.remote.active.take()?;
+        if active.tools.is_some() {
+            self.remote_changes_tools(0, None);
+        }
+        Some(active)
+    }
+
+    fn remote_has_tools(&mut self, result: Result<McpAttachResult, String>) {
+        let why = match result {
+            Ok(result) if result.ok => return,
+            Ok(result) => result.error.unwrap_or_default(),
+            Err(why) => why,
+        };
+        let text = format!("This session cannot see your other sessions. {}", untrusted_line(&why));
+        self.notice(text, NoticeLevel::Warning);
     }
 
     pub(in crate::app) fn remote_note(&mut self, text: &str) {
@@ -443,6 +508,9 @@ impl App {
         if let Happened::Computer { job, server, result } = event.what {
             return self.on_remote_computer(job, server, result);
         }
+        if let Happened::Approve(thumbprint) = &event.what {
+            return self.on_remote_approval(thumbprint);
+        }
         let Some(active) = self.remote.active.as_mut().filter(|active| active.run == event.run) else {
             return;
         };
@@ -450,7 +518,8 @@ impl App {
             Happened::Newest(id) => active.link.entry(&id),
             Happened::Read { read, missed, responder } => self.remote_catches_up(read, missed, responder),
             Happened::Link(event) => self.on_link_event(event),
-            Happened::Look | Happened::Computer { .. } => {}
+            Happened::Tools(result) => self.remote_has_tools(result),
+            Happened::Look | Happened::Approve(_) | Happened::Computer { .. } => {}
         }
     }
 
@@ -478,8 +547,8 @@ impl App {
             LinkEvent::GetState(responder) => responder.respond(json!({ "model": self.state.model })),
             LinkEvent::History { after, limit, responder } => self.remote_reads(after, limit, responder),
             LinkEvent::Tools(tools) => {
-                active.tools = Some(tools);
-                self.offer_tools();
+                active.tools = serde_json::from_value(tools).ok();
+                self.remote_gives_tools();
             }
             LinkEvent::Ended { code } => {
                 let session = std::mem::take(&mut active.session);
