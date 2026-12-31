@@ -684,6 +684,12 @@ impl App {
     // -- Terminal input -----------------------------------------------------
 
     async fn on_key(&mut self, key: KeyEvent) {
+        let before = self.remote.last_key.replace(std::time::Instant::now());
+        let is_for_requests =
+            key.code == KeyCode::Char('o') && key.modifiers == crossterm::event::KeyModifiers::CONTROL;
+        if is_for_requests && self.remote_opens_question() {
+            return;
+        }
         // A running restart owns Esc and Ctrl+C, ahead of surfaces, chords and
         // copying: cancelling it must always work, and at once. Every other
         // key — scrolling, typing — carries on as usual.
@@ -721,6 +727,10 @@ impl App {
                 }
                 StackOutcome::Ignored => {}
             }
+        }
+
+        if self.remote_holds_enter(key, before) {
+            return;
         }
 
         // Ctrl+C copies when there is a selection, matching the Windows console
@@ -1583,6 +1593,10 @@ impl App {
             SurfaceAction::CancelAuth => self.cancel_auth(),
             SurfaceAction::AnswerPrompt { allowed, answer } => {
                 self.answer_open_prompt(allowed, answer).await;
+            }
+            SurfaceAction::AnswerSession { key, choice } => self.answer_session(&key, choice),
+            SurfaceAction::TypedOverSession { key, text, then } => {
+                self.remote_was_typed_over(&key, &text, then).await;
             }
             SurfaceAction::PasteIntoPrompt => self.paste_into_question(),
             SurfaceAction::SetEffort { effort, persist, for_model } => {

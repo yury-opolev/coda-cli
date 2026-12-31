@@ -51,9 +51,9 @@
     },
     {
       "method": "session/recallSteering",
-      "paramsSchema": null,
+      "paramsSchema": "schemas/RecallSteeringParams.json",
       "resultSchema": "schemas/RecallSteeringResult.json",
-      "paramsContract": null,
+      "paramsContract": "clientWriter",
       "resultContract": "clientReader",
       "requiresInitialize": false,
       "availability": "reusable"

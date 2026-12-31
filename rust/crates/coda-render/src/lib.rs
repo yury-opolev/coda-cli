@@ -13,6 +13,5 @@ pub mod theme;
 pub use line::{Gutter, LinkSpan, RenderLine, Span, CHILD_CELLS, MARKER_CELLS};
 pub use theme::{ColorDepth, Role, Theme, ThemeColor};
 
-
-
-
+#[cfg(test)]
+coda_test_home::guard!();

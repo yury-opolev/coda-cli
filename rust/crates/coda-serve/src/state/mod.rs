@@ -1544,7 +1544,7 @@ impl EngineState {
 
     // ── Steering projection (sole owner of `SteeringQueueState`) ─────────
 
-    pub fn steering_enqueued(&self, message_id: &str, text: &str, images: Vec<coda_proto::state::SteeringImageMeta>) {
+    pub fn steering_enqueued(&self, message_id: &str, text: &str, images: Vec<coda_proto::state::SteeringImageMeta>, sender: Option<coda_proto::messages::PromptSender>) {
         let (message_id, text) = (message_id.to_string(), text.to_string());
         self.transact(move |s| {
             let (capped, full_len) =
@@ -1556,6 +1556,7 @@ impl EngineState {
                 text_truncated: full_len.is_some(),
                 text: capped,
                 images,
+                sender,
             });
             s.steering_queue_event()
         });
@@ -2223,8 +2224,8 @@ pub(crate) mod tests {
             media_type: media_type.into(),
             byte_length: 16,
         };
-        state.steering_enqueued("m1", "see this", vec![meta("image/png"), meta("image/gif")]);
-        state.steering_enqueued("m2", "", vec![meta("image/jpeg")]);
+        state.steering_enqueued("m1", "see this", vec![meta("image/png"), meta("image/gif")], None);
+        state.steering_enqueued("m2", "", vec![meta("image/jpeg")], None);
         state.steering_delivered(&["m1".into(), "m2".into()], Some("t1"));
 
         let live = state.history_view().live.expect("a turn is running");
@@ -2250,7 +2251,7 @@ pub(crate) mod tests {
         let state = test_state();
         state.begin_turn("t1", "start", active_config(), ActivityPhase::Responding);
         state.transact(|s| s.observed_text_delta("half a reply"));
-        state.steering_enqueued("m1", "operator correction", Vec::new());
+        state.steering_enqueued("m1", "operator correction", Vec::new(), None);
         state.steering_delivered(&["m1".into()], Some("t1"));
 
         let snapshot = state.project("v1", limits());
@@ -2281,7 +2282,7 @@ pub(crate) mod tests {
     fn a_repeated_delivery_notification_does_not_double_the_text() {
         let state = test_state();
         state.begin_turn("t1", "start", active_config(), ActivityPhase::Responding);
-        state.steering_enqueued("m1", "operator correction", Vec::new());
+        state.steering_enqueued("m1", "operator correction", Vec::new(), None);
         state.steering_delivered(&["m1".into()], Some("t1"));
         state.steering_delivered(&["m1".into()], Some("t1"));
 
@@ -2298,8 +2299,8 @@ pub(crate) mod tests {
     fn two_messages_delivered_together_keep_their_order_and_their_own_ids() {
         let state = test_state();
         state.begin_turn("t1", "start", active_config(), ActivityPhase::Responding);
-        state.steering_enqueued("m1", "first", Vec::new());
-        state.steering_enqueued("m2", "first", Vec::new());
+        state.steering_enqueued("m1", "first", Vec::new(), None);
+        state.steering_enqueued("m2", "first", Vec::new(), None);
         state.steering_delivered(&["m1".into(), "m2".into()], Some("t1"));
 
         assert_eq!(
@@ -2317,7 +2318,7 @@ pub(crate) mod tests {
     fn a_delivery_reported_for_another_turn_never_lands_in_this_ones_projection() {
         let state = test_state();
         state.begin_turn("t1", "start", active_config(), ActivityPhase::Responding);
-        state.steering_enqueued("m1", "meant for the previous turn", Vec::new());
+        state.steering_enqueued("m1", "meant for the previous turn", Vec::new(), None);
         state.steering_delivered(&["m1".into()], Some("t0"));
 
         assert_eq!(live_user_entries(&state), vec![("start".to_string(), None)]);
@@ -2343,7 +2344,7 @@ pub(crate) mod tests {
         let state = test_state();
         state.begin_turn("t1", "start", active_config(), ActivityPhase::Responding);
         let long = "x".repeat(DEFAULT_STEERING_TEXT_CAP + 512);
-        state.steering_enqueued("m1", &long, Vec::new());
+        state.steering_enqueued("m1", &long, Vec::new(), None);
         state.steering_delivered(&["m1".into()], Some("t1"));
 
         let live = state.history_view().live.expect("a turn is running");
@@ -2371,7 +2372,7 @@ pub(crate) mod tests {
     fn a_delivery_after_the_turn_ended_is_recorded_without_reopening_a_projection() {
         let state = test_state();
         state.begin_turn("t1", "start", active_config(), ActivityPhase::Responding);
-        state.steering_enqueued("m1", "operator correction", Vec::new());
+        state.steering_enqueued("m1", "operator correction", Vec::new(), None);
         state.end_turn(ended("t1"));
         state.steering_delivered(&["m1".into()], Some("t1"));
 

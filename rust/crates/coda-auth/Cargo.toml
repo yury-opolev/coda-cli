@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Authentication and credential storage for the Coda engine."
 
+[lib]
+# A doc test cannot have the guard of coda-test-home.
+doctest = false
+
 [dependencies]
 coda-llm.workspace = true
 
@@ -34,5 +38,6 @@ fs2.workspace = true
 url = { workspace = true }
 
 [dev-dependencies]
+coda-test-home.workspace = true
 tokio = { workspace = true, features = ["net", "macros", "rt-multi-thread", "io-util", "time", "sync"] }
 tempfile.workspace = true

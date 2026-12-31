@@ -11,3 +11,6 @@ pub mod transport;
 pub use error::ClientError;
 pub use process::{Engine, EngineCommand};
 pub use transport::{connect, Connection, ConnectionTasks, Inbound, Responder};
+
+#[cfg(test)]
+coda_test_home::guard!();

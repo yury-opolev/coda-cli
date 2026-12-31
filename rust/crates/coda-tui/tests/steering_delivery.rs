@@ -9,6 +9,8 @@
 //! times, never twice, and never sitting in the recovery list as though it
 //! had not been sent.
 
+coda_test_home::guard!();
+
 use coda_proto::events::Event;
 use coda_proto::history::{GetHistoryResult, HistoryBlock, HistoryEntry};
 use coda_proto::messages::CONTRACT_VERSION;
@@ -299,6 +301,7 @@ fn the_local_copy_is_shown_even_when_the_engines_preview_was_truncated() {
             text_length: long.len() as i64,
             text_truncated: true,
             images: Vec::new(),
+            sender: None,
         }],
         pending_count: 1,
         ..Default::default()
@@ -889,6 +892,7 @@ fn pending_dto(id: &str) -> SteeringPendingDto {
         text_length: batch_text(id).len() as i64,
         text_truncated: false,
         images: Vec::new(),
+        sender: None,
     }
 }
 

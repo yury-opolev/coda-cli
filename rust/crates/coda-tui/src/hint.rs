@@ -39,6 +39,8 @@ struct HintEntry {
 #[derive(Default)]
 pub struct HintQueue {
     entries: Vec<HintEntry>,
+    /// What holds until it is taken away. Everything that passes goes before it.
+    standing: Option<String>,
 }
 
 impl std::fmt::Debug for HintQueue {
@@ -51,7 +53,7 @@ impl std::fmt::Debug for HintQueue {
 
 impl HintQueue {
     pub fn new() -> Self {
-        Self { entries: Vec::new() }
+        Self::default()
     }
 
     /// Push a transient informational hint (e.g. "Copied N characters").
@@ -79,6 +81,17 @@ impl HintQueue {
             expires_at: now + ttl,
             priority: HintPriority::Chord,
         });
+    }
+
+    /// `true`: it is another one than before.
+    pub fn set_standing(&mut self, text: Option<String>) -> bool {
+        let is_new = self.standing != text;
+        self.standing = text;
+        is_new
+    }
+
+    pub fn standing(&self) -> Option<&str> {
+        self.standing.as_deref()
     }
 
     /// Discard the chord hint immediately (chord fired or was abandoned by a

@@ -176,3 +176,52 @@ async fn recall_restores_the_text_and_restages_its_images() {
     assert_eq!(images_for_draft(&harness.app.staged_images, &draft), vec![image]);
     assert!(harness.app.state.queued.is_empty(), "the recalled item left the queue");
 }
+
+/// The engine's queue: `mine` of the person and `theirs` of another session.
+fn mixed_queue() -> Value {
+    let pending = |id: &str, sender: Value| {
+        let mut pending = json!({
+            "messageId": id, "enqueuedAt": "now", "text": id, "textLength": 4, "textTruncated": false,
+        });
+        if !sender.is_null() {
+            pending["sender"] = sender;
+        }
+        pending
+    };
+    let mut state = crate::app::serve::tests::snapshot_value(0, 0, 100);
+    let theirs = pending("theirs", json!({ "handle": "shop", "title": "Shop", "isSession": true }));
+    state["lifecycle"] = json!("busy");
+    state["steering"]["pendingCount"] = json!(2);
+    state["steering"]["pending"] = json!([theirs, pending("mine", Value::Null)]);
+    state
+}
+
+#[tokio::test]
+async fn a_recall_never_makes_a_draft_of_the_text_of_another_session() {
+    // An engine that hands back both, as one of before did.
+    let recalled = json!({ "messages": [{ "id": "theirs", "text": "theirs" }, { "id": "mine", "text": "mine" }] });
+    let mut harness = app_with(AccessMode::TrustedLocal, move |method, _| match method {
+        "session/recallSteering" => recalled.clone(),
+        _ => json!({}),
+    });
+    let snapshot = serde_json::from_value(mixed_queue()).unwrap();
+    harness.app.apply(UiEvent::Snapshot(Box::new(snapshot)));
+    assert_eq!(harness.app.state.queued.len(), 2);
+    assert!(harness.app.recall_pending_into_composer().await);
+    assert_eq!(harness.app.composer.text(), "mine");
+    let queued: Vec<_> = harness.app.state.queued.iter().map(|message| message.text.as_str()).collect();
+    assert_eq!(queued, ["theirs"]);
+
+    // With only such texts, Up is not about the queue at all.
+    harness.app.composer.clear();
+    assert!(!harness.app.recall_pending_into_composer().await);
+    // The turn ends before the model read it: it is still not the person's own.
+    harness.app.apply(UiEvent::TurnFinished { interrupted: true, error: None });
+    assert!(!harness.app.recall_unsent_into_composer());
+    let told = crate::app::serve::tests::notices(&harness.app);
+    assert!(told.iter().any(|line| line == "1 message of another agent did not reach the model."), "{told:?}");
+    assert!(!told.iter().any(|line| line.contains("press Up")), "{told:?}");
+    // The next turn has no old text in its list.
+    harness.app.apply(UiEvent::Submitted { text: "go on".into() });
+    assert!(harness.app.state.unsent.is_empty());
+}

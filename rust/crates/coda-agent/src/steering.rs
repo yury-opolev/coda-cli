@@ -24,6 +24,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use coda_proto::messages::PromptSender;
+
 /// What an inbox item is (non-blocking runtime, Phase 2). Every agent's inbox
 /// carries more than steering: a subagent's inbox also receives the
 /// completions of the tasks it started and its own deadline notice.
@@ -103,6 +105,8 @@ pub struct SteeringEntry {
     pub text: String,
     pub kind: InboxItemKind,
     pub images: Arc<[SteeringImage]>,
+    /// The other agent that wrote it; `None` for the person's own words.
+    pub sender: Option<PromptSender>,
 }
 
 impl SteeringEntry {
@@ -271,6 +275,7 @@ impl SteeringInbox {
             text: text.into(),
             kind,
             images: images.into(),
+            sender: None,
         };
         self.gate.lock().unwrap().pending.push(entry.clone());
         self.arrived.notify_waiters();
@@ -301,6 +306,16 @@ impl SteeringInbox {
     /// ([`MAX_QUEUED_IMAGE_BYTES`]); a refusal queues nothing at all.
     pub fn enqueue_message(
         &self,
+        text: impl Into<String>,
+        images: Vec<SteeringImage>,
+    ) -> Result<SteeringEntry, SteerRejectReason> {
+        self.enqueue_message_of(None, text, images)
+    }
+
+    /// [`Self::enqueue_message`] for the text of another agent.
+    pub fn enqueue_message_of(
+        &self,
+        sender: Option<PromptSender>,
         text: impl Into<String>,
         images: Vec<SteeringImage>,
     ) -> Result<SteeringEntry, SteerRejectReason> {
@@ -339,6 +354,7 @@ impl SteeringInbox {
             text,
             kind: InboxItemKind::Message,
             images: images.into(),
+            sender,
         };
         inner.pending.push(entry.clone());
         // Observer runs while `inner` is still held (INBOX -> STATE -> BUS).
@@ -372,11 +388,17 @@ impl SteeringInbox {
     /// Withdraws only entries not already claimed for delivery, atomically
     /// against the delivery path. Recalling never reopens a sealed inbox.
     pub fn recall_all(&self) -> Vec<SteeringEntry> {
+        self.recall_if(|_| true)
+    }
+
+    /// [`Self::recall_all`] for the entries that are `wanted`. The others stay queued, in order.
+    pub fn recall_if(&self, wanted: impl Fn(&SteeringEntry) -> bool) -> Vec<SteeringEntry> {
         let mut inner = self.gate.lock().unwrap();
-        if inner.pending.is_empty() {
+        let (entries, kept) = std::mem::take(&mut inner.pending).into_iter().partition::<Vec<_>, _>(wanted);
+        inner.pending = kept;
+        if entries.is_empty() {
             return Vec::new();
         }
-        let entries = std::mem::take(&mut inner.pending);
         if let Some(obs) = &self.observer {
             obs.on_recalled(&entries);
         }

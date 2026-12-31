@@ -4,6 +4,8 @@
 //! port, an explicit environment map, and loopback HTTP sockets. Nothing reads
 //! the developer's real credentials, keyring, settings file or environment.
 
+coda_test_home::guard!();
+
 mod common;
 
 use std::sync::Arc;

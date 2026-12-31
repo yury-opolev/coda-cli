@@ -52,3 +52,6 @@ pub use auth::{
 /// Hard cap on tool result text forwarded to the model, matching the built-in
 /// tool limit and preventing a misbehaving MCP server from flooding the context.
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 100_000;
+
+#[cfg(test)]
+coda_test_home::guard!();

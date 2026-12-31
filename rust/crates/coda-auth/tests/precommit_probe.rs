@@ -10,6 +10,8 @@
 //!   the credential could not be **checked**, which is not the same as being
 //!   refused and must not delete the account that currently works.
 
+coda_test_home::guard!();
+
 use std::sync::Arc;
 
 use async_trait::async_trait;

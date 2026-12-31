@@ -122,7 +122,7 @@ impl App {
     /// screen describes messages an engine still holds, and emptying it here
     /// on the strength of a call that never happened would lose them.
     pub(super) async fn recall_pending_into_composer(&mut self) -> bool {
-        if !self.composer.is_empty() || self.state.queued.is_empty() {
+        if !self.composer.is_empty() || self.state.queued.iter().all(|message| message.is_from_another) {
             return false;
         }
         if !self.engine_connected() {
@@ -143,13 +143,18 @@ impl App {
             self.hint("The engine returned an invalid recall response; the queue was left unchanged.");
             return true;
         }
-        let result: RecallSteeringResult = match serde_json::from_value(value) {
+        let mut result: RecallSteeringResult = match serde_json::from_value(value) {
             Ok(result) => result,
             Err(_) => {
                 self.hint("The engine returned invalid recalled messages; the queue was left unchanged.");
                 return true;
             }
         };
+        // The text of another agent never becomes the user's own. The engine leaves it queued.
+        let is_theirs = |id: &str| {
+            self.state.queued.iter().any(|message| message.is_from_another && message.id.as_deref() == Some(id))
+        };
+        result.messages.retain(|message| !is_theirs(&message.id));
         if result.messages.is_empty() {
             self.hint("No messages remain pending at the engine; nothing was reclaimed.");
             return true;

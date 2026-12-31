@@ -10,6 +10,8 @@
 //! The scripted turn is the exact one the plan requires: a genuine
 //! `ask_user_question` **ToolUse** with options `["Delete", "Keep"]`.
 
+coda_test_home::guard!();
+
 mod support;
 
 use std::time::Duration;

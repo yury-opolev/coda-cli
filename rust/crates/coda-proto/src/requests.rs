@@ -159,6 +159,9 @@ pub struct SetSystemContextParams {
     pub key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// The block is for this session while this engine runs: it is not saved, and a fork does not get it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transient: bool,
 }
 
 /// The keys now held, in the order they appear in the prompt. Never the text.

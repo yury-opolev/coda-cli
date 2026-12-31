@@ -507,6 +507,7 @@ impl App {
     /// a prompt; sending stays a separate, explicit action.
     pub(super) fn apply_paste_text(&mut self, text: String, source: PasteSource, txn: u64) {
         self.dirty = true;
+        self.remote.last_key = Some(std::time::Instant::now());
         let current = self.current_paste_target();
         let target = match source {
             PasteSource::Clipboard => Some(current),

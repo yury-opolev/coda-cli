@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Coda terminal user interface."
 
+[lib]
+# A doc test cannot have the guard of coda-test-home.
+doctest = false
+
 [[bin]]
 name = "coda-tui"
 path = "src/main.rs"
@@ -56,6 +60,7 @@ url = "2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_Threading"] }
 
 [dev-dependencies]
+coda-test-home.workspace = true
 insta.workspace = true
 pretty_assertions.workspace = true
 tempfile = "3"

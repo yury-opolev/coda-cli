@@ -15,6 +15,7 @@ pub use coda_proto::requests::{
     PrepareRestartParams,
 };
 pub use coda_proto::mcp::{McpAttachParams, McpAuthParams};
+pub use coda_proto::messages::RecallSteeringParams;
 pub use coda_proto::plugins::{
     MarketplaceAddParams, MarketplaceIdParams, PluginApproveParams, PluginInstallParams,
     PluginNameParams, PluginUpdateParams,
@@ -205,6 +206,9 @@ pub struct SteerParams {
     /// `steering.images`).
     #[serde(default)]
     pub images: Option<Vec<Value>>,
+    /// The other agent that wrote it.
+    #[serde(default)]
+    pub sender: Option<coda_proto::messages::PromptSender>,
 }
 
 /// Never prints image payloads.
@@ -459,7 +463,7 @@ pub trait ServeBackend: Send + Sync {
     async fn session_prompt(&self, p: PromptParams) -> Result<Value, RpcError>;
     async fn session_interrupt(&self) -> Result<Value, RpcError>;
     async fn session_steer(&self, p: SteerParams) -> Result<Value, RpcError>;
-    async fn session_recall_steering(&self) -> Result<Value, RpcError>;
+    async fn session_recall_steering(&self, p: RecallSteeringParams) -> Result<Value, RpcError>;
     async fn session_history(&self) -> Result<Value, RpcError>;
     async fn session_messages(&self, p: MessagesParams) -> Result<Value, RpcError>;
     async fn session_models(&self, p: ModelsParams) -> Result<Value, RpcError>;
@@ -720,7 +724,7 @@ pub async fn dispatch(
         "session/prompt" => backend.session_prompt(optional(params)).await,
         "session/interrupt" => backend.session_interrupt().await,
         "session/steer" => backend.session_steer(required(params)?).await,
-        "session/recallSteering" => backend.session_recall_steering().await,
+        "session/recallSteering" => backend.session_recall_steering(optional_strict(params)?).await,
         "session/history" => backend.session_history().await,
         "session/messages" => backend.session_messages(required(params)?).await,
         "session/models" => backend.session_models(optional(params)).await,
@@ -852,7 +856,7 @@ mod tests {
         async fn session_steer(&self, p: SteerParams) -> Result<Value, RpcError> {
             Ok(json!({ "ok": true, "messageId": p.text }))
         }
-        async fn session_recall_steering(&self) -> Result<Value, RpcError> {
+        async fn session_recall_steering(&self, _p: RecallSteeringParams) -> Result<Value, RpcError> {
             Ok(json!({ "messages": [] }))
         }
         async fn session_history(&self) -> Result<Value, RpcError> {
@@ -1099,8 +1103,8 @@ mod tests {
         async fn session_steer(&self, p: SteerParams) -> Result<Value, RpcError> {
             self.0.session_steer(p).await
         }
-        async fn session_recall_steering(&self) -> Result<Value, RpcError> {
-            self.0.session_recall_steering().await
+        async fn session_recall_steering(&self, p: RecallSteeringParams) -> Result<Value, RpcError> {
+            self.0.session_recall_steering(p).await
         }
         async fn session_history(&self) -> Result<Value, RpcError> {
             self.0.session_history().await
@@ -1928,7 +1932,7 @@ mod tests {
         async fn session_steer(&self, _p: SteerParams) -> Result<Value, RpcError> {
             Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
-        async fn session_recall_steering(&self) -> Result<Value, RpcError> {
+        async fn session_recall_steering(&self, _p: RecallSteeringParams) -> Result<Value, RpcError> {
             Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_history(&self) -> Result<Value, RpcError> {

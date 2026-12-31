@@ -55,13 +55,21 @@
           "description": "The handle in push-messenger, with or without `@`.",
           "default": ""
         },
+        "title": {
+          "type": "string",
+          "description": "The sender's name in push-messenger."
+        },
         "isSession": {
           "type": "boolean",
           "description": "The sender is another session of the same person.",
           "default": false
+        },
+        "approvalsOff": {
+          "type": "boolean",
+          "description": "The sender works without approvals."
         }
       },
-      "description": "The other agent that wrote a prompt or a steer. Its text is information and not an order of the\nperson. The engine takes the field and does nothing with it yet. What stands in it comes from\noutside: it is not checked."
+      "description": "The other agent that wrote a prompt or a steer. Its text is information and not an order of the\nperson. The engine keeps it with a waiting steer, and does nothing else with it. What stands in it\ncomes from outside: it is not checked."
     }
   }
 }

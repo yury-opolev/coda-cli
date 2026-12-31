@@ -418,7 +418,9 @@ pub(crate) fn draw_with_layout(
 
 fn draw_pending(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
     let entries: Vec<_> = state.queued.iter().map(|message| ("pending", message))
-        .chain(state.unsent.iter().map(|message| ("recoverable", message)))
+        .chain(state.unsent.iter().map(|message| {
+            (if message.is_from_another { "not read" } else { "recoverable" }, message)
+        }))
         .collect();
     let preview_count = if entries.len() > area.height as usize && area.height > 1 {
         area.height as usize - 1
@@ -620,9 +622,13 @@ fn draw_hint(frame: &mut Frame, area: Rect, state: &UiState, viewport: &Viewport
             1 => format!("1 new line below {} {catch_up}", glyphs::RULE_VERTICAL),
             unread => format!("{unread} new lines below {} {catch_up}", glyphs::RULE_VERTICAL),
         };
+        let text = match state.hints.standing() {
+            Some(standing) => format!("{standing} {} {text}", glyphs::RULE_VERTICAL),
+            None => text,
+        };
         (text, Role::PendingUser)
     } else {
-        match state.hints.current(now) {
+        match state.hints.current(now).or_else(|| state.hints.standing()) {
             Some(hint) => (hint.to_string(), Role::Notification),
             None => (String::new(), Role::Notification),
         }

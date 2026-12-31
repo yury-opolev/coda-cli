@@ -8,6 +8,8 @@
 //! restoring a credential that was previously absent would invent retirement
 //! state that never existed.
 
+coda_test_home::guard!();
+
 use std::sync::Arc;
 
 use coda_auth::coordination::LocalCoordinator;

@@ -4,6 +4,8 @@
 //! test: the harness runs tests of one binary on parallel threads, and any
 //! other test allocating inside the measured window would be counted too.
 
+coda_test_home::guard!();
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;

@@ -358,6 +358,14 @@ pub(crate) fn load_settings_json(path: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_never_uses_the_persons_own_files() {
+        let (user_mcp, _) = coda_mcp::config::resolve_paths(std::path::Path::new("project"));
+        for path in [settings_path().unwrap(), user_mcp] {
+            assert!(path.starts_with(std::env::temp_dir()), "{}", path.display());
+        }
+    }
     use serde_json::json;
 
     #[test]

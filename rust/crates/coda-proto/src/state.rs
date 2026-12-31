@@ -81,6 +81,9 @@ pub struct SteeringPendingDto {
     /// handed back solely by `session/recallSteering`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<SteeringImageMeta>,
+    /// The other agent that wrote it. `session/recallSteering` leaves it queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<crate::messages::PromptSender>,
 }
 
 /// What a queued image is, without its bytes.

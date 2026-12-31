@@ -54,7 +54,7 @@ pub mod store;
 // Re-export the most commonly used types at the crate root.
 pub use coordination::{CommitCoordinator, CommitGuard, FileCoordinator, LocalCoordinator};
 pub use credential::{AccountInfo, Credential, CredentialKind};
-pub use home::{coda_dir, coda_home};
+pub use home::{check_home, coda_dir, coda_home, find_home, folder_of};
 pub use credential_source::{
     credential_to_auth_headers, CredentialManagerSource, EnvironmentApiKeySource,
 };
@@ -67,3 +67,6 @@ pub use store::{
     open_profile_storage, open_profile_storage_with, AuthStorage, BackendKind, CredentialStore,
     DpapiStore, EncryptedFileStore, InMemoryStore, KeyringStore, Profile,
 };
+
+#[cfg(test)]
+coda_test_home::guard!();

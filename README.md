@@ -540,6 +540,7 @@ You need a push-messenger server that has computers turned on, and its program `
 /remote-setup https://chat.example.com   connect this computer, once: click Connect in the browser
 /remote-setup --code <code>              the same with a code from push-messenger; then approve it there
 /remote-control                          connect this session; again: show the state
+/remote-control --session-requests ask   what your other sessions may ask for: auto, ask, yolo or refuse
 /remote-control off                      disconnect this session; it goes on in the terminal
 /remote-clean                            disconnect this computer and delete its key
 ```
@@ -549,15 +550,15 @@ You need a push-messenger server that has computers turned on, and its program `
 - **Text from the phone is text for the model.** A `/` or a `!` at its start does nothing here, and
   the phone cannot change the permission mode.
 - **With approvals off** (`bypassPermissions` or a goal), whoever controls your push-messenger account
-  can run commands on this computer. `/remote-control` then connects only after
-  `/remote-control yes`. A goal counts until you clear it with `/goal`, also when it was reached.
-- **Messages of your other sessions** come as information. While the engine works on one, each command
-  and each change is asked for. With approvals off they are refused.
+  can run commands on this computer. `/remote-control` connects at once and warns you with one line. Such a
+  session never connects by itself. A goal counts until you clear it with `/goal`, also when it was reached.
+- **`/remote-control` never changes the permission mode** of the session. In a connected session it shows the
+  name, your own mode and what happens with requests of your other sessions.
 - **Your connected sessions see each other** and can write to each other. Nothing is restarted. Your sessions
   without `/remote-control` stay out of it.
 - **Two things need no approval:** the list of your sessions, and a message to you or to a session of that
   list. This holds also while the engine works on a message of another session. The session that gets a
-  message still asks you before it runs a command or changes a file. Everything else is asked for: a message
+  message [decides what it does with it](#requests-of-your-other-sessions). Everything else is asked for: a message
   to somebody else, a picture, a file, a note to you. Subagents and scheduled runs are always asked for. Plan
   mode refuses all of it.
 - **Each message can start work** in the other session, and that costs usage. To forbid
@@ -579,6 +580,79 @@ storage. A project file can set none of this:
 
 `autoConnect` connects each new session by itself, except while approvals are off. `"tools": false` counts from
 the next `/remote-control`. The session is then still a chat, but it does not see your other sessions.
+
+#### Requests of your other sessions
+
+A text of another session is a request. Coda decides about it before the model gets it. While approvals are on
+in this session, a request is taken, and each command and each change is asked for, as always. While they are
+off, `--session-requests` decides:
+
+| Value | With approvals on | With approvals off |
+|---|---|---|
+| `auto`, also without a value | taken, commands are asked for | taken without a question when the other session works without approvals too; else Coda asks you |
+| `ask` | the same | Coda always asks you |
+| `yolo` | the same | taken without a question |
+| `refuse` | refused | refused |
+
+So two connected sessions in yolo mode work together, and nobody is asked. Start each one with `coda --yolo`,
+or run `/yolo` in it, and then run `/remote-control`.
+
+- **The question** is open in the terminal and in push-messenger: `Session "Shop" (@s-7f3k2m9q) asks: …`. Choose *Allow once*,
+  *Allow all from this session* or *Refuse*. "All" ends when you disconnect, and when you set `ask` or `refuse`.
+  **"All" and `yolo` trust everything that steers the other session:** the person at its keyboard, but also the
+  files, web pages and other sessions that its model reads.
+  Without an answer the request waits, and nothing of it runs. A long text is cut: press `v` in the terminal to
+  see all of it.
+- **You see exactly what the model gets**, in the question, on the card and in the conversation, also when a request is
+  taken without a question. Coda drops nothing: a hidden character becomes a mark, such as `<U+E0041>` or `␛`, and
+  what an escape sequence holds stays readable. A letter keeps up to four accents, and small letters above another
+  letter become marks. The question then says so. Line breaks, tabs and usual emojis stay as
+  they are. An emoji of joined parts stays when it has up to four of them; a terminal may draw only its first part.
+  Languages that need joiners inside a word (Persian, for example) show marks there.
+- **Pictures** of another session are named with their number, kind and size. Coda does not check what they show.
+- **The question never takes your typing.** It opens in the terminal when the message box is empty and you pressed
+  no key for a second. Until then a line above the box tells of it, and `Ctrl+O` opens it at once; your text stays
+  in the box. `Down` chooses, then press `Enter`; without a choice `Enter` does nothing. *Allow all* asks once
+  more. Keys in the first 0.7 seconds, held keys and pasted lines are no answer.
+- **When you type and a question comes up,** the first letter or digit puts it aside. While nothing is chosen, so do
+  `Up` (an older message) and the keys that edit, and they do their work in the message box. What you typed is in the message
+  box, and the first `Enter` does not send it yet: press `Enter` once more. The question comes back when the box is
+  empty and you pressed no key for five seconds. Only `v` after a pause belongs to the question, and `y` when Coda
+  asks once more.
+- **A long request** says how many rows are above and below. Scroll with `PgUp` and `PgDn`. You can allow it only
+  after you saw its end, so press `v` first when it is cut. A window that is too small says so.
+- **`Esc` puts a request aside.** The question of the next session comes up, and later requests of the same session
+  wait behind it. The line stays, and `Ctrl+O` or `/remote-control` shows all of them again.
+- **One question for the whole request.** A request that you allowed with approvals off runs in the session's own
+  mode. No command is asked for.
+- **`/yolo` while a request runs** that you took with approvals on lets it go on without a question for each
+  command. One line warns you then.
+- **An answer is no request.** After this session wrote to another one, the next text of that session comes in
+  without a question, also with `refuse`. This counts once for each message.
+- **A session is known by its handle**, never by its title. Two sessions can have the same title, so the question
+  and each line show both.
+- **When a message to another session waits or is refused there,** you read one line at once. The model learns it
+  with its next turn, as information: no turn starts, and it is no approval. When you hear nothing, the message
+  was taken.
+- **The value counts at once**, also for requests that wait. When you set `ask` or `refuse` while the engine works
+  for another session, it counts from the next command on: with `ask` each command is asked for, with `refuse`
+  each command and change is refused until that work ends. A goal cannot ask you, so there `ask` refuses too.
+- **The state line** shows `automatic` for `auto`. **The value ends** with `/remote-control off`, when you close Coda and with another session (`/resume`,
+  `coda --resume`). No file has it, and nobody else can set it: no text of a chat, no session, no model and
+  no project.
+- **When you stop the turn,** the requests that wait are refused.
+- **When the connection ends** (`/remote-control off`, a crash, or you close Coda), their questions are gone, and
+  nothing runs. push-messenger keeps these requests and sends them again after the next `/remote-control`. An answer
+  to an old question counts for nothing.
+- **`/remote-control off` also takes back** a request that went into the running turn and that the model has not read.
+  It is not sent again. One line names it: `Not started: 1 request of session "Shop" (@s-7f3k2m9q).`
+- **Other agents** are not your sessions. Their texts are held to the rules of before: each command is asked for,
+  and with approvals off they are refused.
+- **An older `push-agent-bridge`** keeps such requests back while approvals are off. Coda then tells you to update it.
+
+A session starts in the mode of its command line. `coda --resume <id>`, `/resume` and `/plugin reload` start an engine
+that asks for commands, also when the session was in yolo mode before. Use `coda --resume <id> --yolo`, or run
+`/yolo` again.
 
 ### Model, effort & context
 
@@ -1692,6 +1766,13 @@ uses `warm-ember`; an unknown name, a value that is not a name, or an unreadable
 ```powershell
 $env:CODA_HOME = "$HOME\coda-work"; coda   # then /theme cool-dark once; later launches keep it
 ```
+
+With `CODA_HOME` set, the logs of tasks, the trust in hooks and your own `.mcp.json` come from that profile too. So
+after you set it, trust your hooks there again, and move your MCP servers: copy them from `~/.coda/.mcp.json` to
+`<CODA_HOME>/.coda/.mcp.json`.
+
+`CODA_HOME`, `CODA_SETTINGS_DIR` and `CODA_USER_MCP_DIR` must be full paths. Coda refuses to start with a part of a path, or when it finds no home folder at all,
+because a folder of the project would then become your profile.
 
 ### History paging notice
 

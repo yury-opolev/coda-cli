@@ -47,7 +47,7 @@ impl SteeringObserver for SteeringStateObserver {
                 byte_length: image.byte_len() as i64,
             })
             .collect();
-        self.state.steering_enqueued(&entry.id, &entry.text, images);
+        self.state.steering_enqueued(&entry.id, &entry.text, images, entry.sender.clone());
     }
 
     fn on_undeliverable(&self, entries: &[SteeringEntry]) {

@@ -252,3 +252,6 @@ mod tests {
         assert_eq!(result.images, vec![image]);
     }
 }
+
+#[cfg(test)]
+coda_test_home::guard!();

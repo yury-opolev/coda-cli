@@ -1,0 +1,499 @@
+//! Requests of the person's other sessions. The bridge only delivers them: this is where it is
+//! decided, before the engine gets a text.
+//!
+//! A text that needs a question waits in [`Active::requests`]. Each step of the event loop decides
+//! again about what waits, so a new mode and a new value count at once.
+
+use std::collections::HashMap;
+
+use coda_proto::messages::RecallSteeringResult;
+use coda_proto::Event;
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+
+use super::*;
+use crate::remote::requests::{clean, delivery, plain_handle, Choice, Pass, SessionRequests, Shown, CHOICES};
+use crate::surface::session_request::SessionRequestSurface;
+
+/// So long no key may be pressed before a question opens by itself.
+const QUIET: Duration = Duration::from_secs(1);
+/// The same after a question that came up while the person was typing.
+const LONG_QUIET: Duration = Duration::from_secs(5);
+/// An Enter that comes sooner after another key is held down or pasted.
+const HELD: Duration = Duration::from_millis(100);
+
+/// What holds until the connection ends.
+#[derive(Default)]
+pub(super) struct Gate {
+    pub(super) value: SessionRequests,
+    /// Messages of this session that have no answer yet, by the handle of the session that got them.
+    unanswered: HashMap<String, u32>,
+    /// Messages on their way, by the id of the tool call.
+    sending: HashMap<String, String>,
+}
+
+impl Gate {
+    pub(super) fn of(value: SessionRequests) -> Self {
+        Self { value, ..Self::default() }
+    }
+}
+
+fn key_of(prompt: &RemotePrompt) -> String {
+    format!("session-request-{}", prompt.standing.number)
+}
+
+pub(super) fn label(prompt: &RemotePrompt) -> String {
+    prompt.sender.as_ref().map(|sender| label_of(&sender.title, &sender.handle)).unwrap_or_default()
+}
+
+/// Puts `prompt` in its place in the order in which the texts came.
+fn put_in_order(prompts: &mut VecDeque<RemotePrompt>, prompt: RemotePrompt) {
+    let place = prompts.partition_point(|other| other.standing.number < prompt.standing.number);
+    prompts.insert(place, prompt);
+}
+
+/// The bridge's result of `send_message`: only then the message is on its way.
+fn is_sent(content: &str) -> bool {
+    serde_json::from_str::<Value>(content).is_ok_and(|result| result["code"] == "done")
+}
+
+impl App {
+    /// A text of the chat came. The first one of a session after a message to it is the answer.
+    pub(super) fn remote_gets(&mut self, mut prompt: RemotePrompt) {
+        let Some(active) = &mut self.remote.active else { return };
+        self.remote.came += 1;
+        prompt.standing.number = self.remote.came;
+        // From here on there is one text: the person, the transcript and the engine get the same.
+        if prompt.session().is_some() {
+            let (text, marks) = coda_render::text::visible(&prompt.text);
+            prompt.text = text;
+            prompt.standing.has_marks = marks > 0;
+            if let Some(sender) = &mut prompt.sender {
+                sender.title = clean(&sender.title);
+            }
+        }
+        let unanswered = &mut self.remote.gate.unanswered;
+        if prompt.session().is_some_and(|session| count_down(unanswered, &session)) {
+            prompt.standing.pass = Pass::Answer;
+        }
+        active.prompts.push_back(prompt);
+    }
+
+    /// Counts the messages that the model sent to other sessions, from the engine's events.
+    pub(super) fn remote_counts_messages(&mut self, method: &str, params: Option<&Value>) {
+        if ![event_method::TOOL_CALL, event_method::TOOL_RESULT].contains(&method) {
+            return;
+        }
+        let Some(tools) = self.remote.active.as_ref().and_then(|active| active.tools.as_ref()) else { return };
+        let send_message = format!("mcp__{}_send_message", tools.name);
+        let gate = &mut self.remote.gate;
+        match Event::parse(method, params) {
+            Event::ToolCall { tool_name, input_json, correlation } if tool_name == send_message => {
+                let input: Value = serde_json::from_str(&input_json).unwrap_or_default();
+                let to = input["to"].as_str().and_then(plain_handle).filter(|to| to != "owner");
+                if let (Some(call), Some(to)) = (correlation.call_id, to) {
+                    gate.sending.insert(call, to);
+                }
+            }
+            Event::ToolResult { content, is_error, correlation, .. } => {
+                let to = correlation.call_id.and_then(|call| gate.sending.remove(&call));
+                if let Some(to) = to.filter(|_| !is_error && is_sent(&content)) {
+                    *gate.unanswered.entry(to).or_default() += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What became of the last message to another session. The person reads it now and the model with
+    /// its next turn: no turn starts.
+    pub(super) fn on_remote_delivery(&mut self, handle: &str, title: &str, state: &str) {
+        let Some(text) = delivery(&label_of(title, handle), state) else { return };
+        if ["refused", "closed", "approvals_off"].contains(&state) {
+            // It tells of the last message only, so none of them has a sure answer any more.
+            self.remote.gate.unanswered.remove(&plain_handle(handle).unwrap_or_default());
+        }
+        self.keep_news(handle, title, state);
+        self.notice(text, NoticeLevel::Info);
+    }
+
+    /// What happens with `prompt` now. A text of another agent is no request of a session.
+    pub(super) fn remote_verdict(&self, prompt: &RemotePrompt) -> Verdict {
+        let (Some(session), Some(active)) = (prompt.session(), &self.remote.active) else { return Verdict::Take };
+        if prompt.standing.pass == Pass::Answer {
+            return Verdict::Take;
+        }
+        // Its texts stay in their order.
+        let is_after_another = active.requests.iter().any(|other| {
+            other.standing.number < prompt.standing.number && other.session().as_ref() == Some(&session)
+        });
+        let sender_is_off = prompt.sender.as_ref().is_some_and(|sender| sender.approvals_off);
+        let is_allowed = prompt.standing.pass == Pass::Allowed || active.allowed.contains(&session);
+        match self.remote.gate.value.verdict(self.remote.approvals_are_off(), sender_is_off) {
+            Verdict::Refuse => Verdict::Refuse,
+            _ if is_after_another => Verdict::Ask,
+            Verdict::Ask if is_allowed => Verdict::Take,
+            verdict => verdict,
+        }
+    }
+
+    pub(super) fn tell_request(&self, id: &str, state: &str) {
+        if let Some(active) = &self.remote.active {
+            active.link.prompt_state(id, state);
+        }
+    }
+
+    /// The person decides about it.
+    pub(super) fn put_off_request(&mut self, mut prompt: RemotePrompt) {
+        if !std::mem::replace(&mut prompt.standing.is_told, true) {
+            self.tell_request(&prompt.id, "waiting");
+        }
+        if let Some(active) = &mut self.remote.active {
+            put_in_order(&mut active.requests, prompt);
+        }
+    }
+
+    pub(super) fn refuse_request(&mut self, prompt: RemotePrompt, state: &str) {
+        self.notice(format!("A request of session {} was refused.", label(&prompt)), NoticeLevel::Info);
+        self.turn_away(prompt, state);
+    }
+
+    /// Its turn never begins.
+    fn turn_away(&self, prompt: RemotePrompt, state: &str) {
+        self.tell_request(&prompt.id, state);
+        let gates = self.remote.active.as_ref().and_then(|active| active.link.gates());
+        if gates == Some(true) {
+            prompt.responder.respond(json!({ "ok": false, "interrupted": true }));
+        } else {
+            prompt.responder.fail(error_codes::INVALID_REQUEST, "this session did not take the request");
+        }
+    }
+
+    /// The person stopped the turn: nothing that another session asked for and that has not begun runs
+    /// later.
+    pub(in crate::app) fn remote_drops_requests(&mut self) {
+        for prompt in self.take_requests() {
+            self.turn_away(prompt, "refused");
+        }
+        self.remote_shows_question();
+    }
+
+    /// The connection ends. The bridge keeps the texts that were not taken and sends them again after
+    /// the next start, so it hears of no decision, and their questions are gone.
+    pub(in crate::app) fn remote_loses_requests(&mut self) {
+        for prompt in self.take_requests() {
+            if let (Pass::Answer, Some(session)) = (prompt.standing.pass, prompt.session()) {
+                *self.remote.gate.unanswered.entry(session).or_default() += 1;
+            }
+            prompt.responder.discard();
+        }
+        if let Some(gone) = self.remote.active.as_mut().and_then(|active| active.question.take()) {
+            if let Some(active) = &self.remote.active {
+                active.link.resolved(&gone);
+            }
+        }
+        self.remote_shows_question();
+    }
+
+    /// The texts of other sessions that the engine did not get.
+    fn take_requests(&mut self) -> Vec<RemotePrompt> {
+        let Some(active) = &mut self.remote.active else { return Vec::new() };
+        let prompts = std::mem::take(&mut active.prompts);
+        let (theirs, others): (Vec<_>, Vec<_>) = prompts.into_iter().partition(|prompt| prompt.session().is_some());
+        active.prompts = others.into();
+        std::mem::take(&mut active.requests).into_iter().chain(theirs).collect()
+    }
+
+    /// The person disconnects: what other agents wrote into the running turn and the model did not
+    /// read yet is taken back. The line for the person says of whom it was.
+    pub(super) async fn remote_takes_back(&mut self) -> Option<String> {
+        if !self.state.queued.iter().any(|message| message.is_from_another) {
+            return None;
+        }
+        let others = Some(json!({ "ofOthers": true }));
+        let taken_back = self.ask::<RecallSteeringResult>(method::RECALL_STEERING, others).await.ok()?.messages;
+        let mut counts: Vec<(Option<String>, usize)> = Vec::new();
+        for message in &taken_back {
+            let steered = self.remote.steered.iter().find(|(id, _)| *id == message.id);
+            let session = steered.and_then(|(_, session)| session.clone());
+            match counts.iter_mut().find(|(known, _)| *known == session) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((session, 1)),
+            }
+        }
+        // This line stands for the one about texts that the model did not get.
+        self.apply(UiEvent::SteeringRecalled { message_ids: taken_back.into_iter().map(|message| message.id).collect() });
+        let parts = counts.into_iter().map(|(session, count)| {
+            let end = if count == 1 { "" } else { "s" };
+            match session {
+                Some(session) => format!("{count} request{end} of session {session}"),
+                None => format!("{count} message{end} of another agent"),
+            }
+        });
+        let parts = parts.collect::<Vec<_>>().join(", ");
+        (!parts.is_empty()).then(|| format!("Not started: {parts}."))
+    }
+
+    /// What waits and needs no question now goes to the texts that the engine gets.
+    pub(super) fn remote_decides_again(&mut self) {
+        let mut place = 0;
+        while let Some(prompt) = self.remote.active.as_ref().and_then(|active| active.requests.get(place)) {
+            if self.remote_verdict(prompt) == Verdict::Ask {
+                place += 1;
+                continue;
+            }
+            let Some(active) = &mut self.remote.active else { return };
+            if let Some(prompt) = active.requests.remove(place) {
+                put_in_order(&mut active.prompts, prompt);
+            }
+        }
+    }
+
+    /// The card of the oldest request that waits.
+    pub(super) fn remote_compares_question(&mut self) {
+        let Some(active) = &mut self.remote.active else { return };
+        let first = active.requests.front();
+        let key = first.map(key_of);
+        if active.question == key {
+            return;
+        }
+        if let Some(gone) = &active.question {
+            active.link.resolved(gone);
+        }
+        if let (Some(key), Some(prompt)) = (&key, first) {
+            let options = CHOICES.map(|(_, label)| label);
+            let params = json!({
+                "question": shown(prompt).question(), "options": options, "multiSelect": false, "allowFreeText": false,
+            });
+            active.link.ask(key, server_method::QUESTION, params);
+        }
+        active.question = key;
+    }
+
+    /// The same question in the terminal. It never covers another window, no turn waits for it, and it
+    /// does not take the keyboard from a person who types: until it can open, a line tells of it.
+    pub(super) fn remote_shows_question(&mut self) {
+        let is_called = std::mem::take(&mut self.remote.is_called);
+        let requests = self.remote.active.as_ref().map(|active| &active.requests);
+        let waits = |key: &str| {
+            requests.is_some_and(|all| all.iter().any(|one| key_of(one) == key && !one.standing.is_aside))
+        };
+        fn question(surface: &dyn crate::surface::Surface) -> Option<&SessionRequestSurface> {
+            surface.as_any().downcast_ref()
+        }
+        let top = self.surfaces.top().and_then(question);
+        let is_over = top.is_some_and(|open| !waits(open.key()));
+        match top {
+            Some(open) => open.covered(false),
+            None => {
+                self.surfaces.any(|surface| question(surface).is_some_and(|open| {
+                    open.covered(true);
+                    false
+                }));
+            }
+        }
+        if is_over {
+            self.surfaces.pop();
+            self.dirty = true;
+        }
+        let next = self.next_question().map(|prompt| (key_of(prompt), shown(prompt)));
+        if let (Some((key, shown)), true) = (next, self.surfaces.is_empty()) {
+            if is_called || self.keyboard_rests() {
+                self.surfaces.push(Box::new(SessionRequestSurface::new(key, shown)));
+                self.remote.is_typing = false;
+                self.dirty = true;
+            }
+        }
+        let line = self.line_about_requests();
+        self.dirty |= self.state.hints.set_standing(line);
+    }
+
+    /// The first request that the person did not put aside. One that comes after such a request of the
+    /// same session waits with it.
+    fn next_question(&self) -> Option<&RemotePrompt> {
+        let mut aside = Vec::new();
+        self.remote.active.as_ref()?.requests.iter().find(|prompt| {
+            let session = prompt.session();
+            if prompt.standing.is_aside {
+                aside.push(session.clone());
+            }
+            !aside.contains(&session)
+        })
+    }
+
+    /// Nobody writes: the message box is empty and no key was pressed for a while. When only the while
+    /// is missing, the loop looks again after it.
+    fn keyboard_rests(&mut self) -> bool {
+        if !self.composer.is_empty() || self.paste_target.is_some() || !self.startup_input.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let quiet = if self.remote.is_typing { LONG_QUIET } else { QUIET };
+        let due = self.remote.last_key.map(|last| last + quiet).filter(|due| *due > now);
+        if let Some(due) = due {
+            if self.remote.looks_at.is_none_or(|time| time <= now) {
+                self.remote.looks_at = Some(due);
+                self.remote.look_after(due - now);
+            }
+        }
+        due.is_none()
+    }
+
+    /// For the line above the message box: the requests that no open question shows.
+    fn line_about_requests(&self) -> Option<String> {
+        let is_open = self.surfaces.any(|surface| surface.as_any().is::<SessionRequestSurface>());
+        let requests = &self.remote.active.as_ref()?.requests;
+        let mut hidden = requests.iter().filter(|prompt| !is_open || prompt.standing.is_aside);
+        let first = hidden.next()?;
+        Some(match hidden.count() {
+            0 => format!("A request of session {} waits. Ctrl+O opens it.", label(first)),
+            more => format!("{} requests of your other sessions wait. Ctrl+O opens them.", more + 1),
+        })
+    }
+
+    /// The person pressed the key for the requests. `false`: none waits.
+    pub(in crate::app) fn remote_opens_question(&mut self) -> bool {
+        self.surfaces.is_empty() && self.requests_come_back() > 0
+    }
+
+    /// The person was typing and did not see the question: it goes, and `text` is what they typed.
+    /// Then `then` does its work in the message box.
+    pub(in crate::app) async fn remote_was_typed_over(&mut self, key: &str, text: &str, then: Option<KeyEvent>) {
+        let top = self.surfaces.top().and_then(|top| top.as_any().downcast_ref::<SessionRequestSurface>());
+        if top.is_some_and(|open| open.key() == key) {
+            self.surfaces.pop();
+        }
+        self.remote.is_typing = true;
+        text.chars().for_each(|letter| self.composer.insert_char(letter));
+        self.refresh_completions();
+        if let Some(key) = then {
+            Box::pin(self.on_key(key)).await;
+        }
+        self.remote.holds_enter = true;
+        self.remote.has_held_enter = false;
+        self.dirty = true;
+        self.remote_shows_question();
+    }
+
+    /// Whether this is an Enter that must not send that text: the first one, and those of a key that is held
+    /// down. `before` is the time of the key before it.
+    pub(in crate::app) fn remote_holds_enter(&mut self, key: KeyEvent, before: Option<Instant>) -> bool {
+        self.remote.holds_enter &= !self.composer.is_empty();
+        if !self.remote.holds_enter || key.code != KeyCode::Enter || !key.modifiers.is_empty() {
+            return false;
+        }
+        let is_held = key.kind == KeyEventKind::Repeat || before.is_some_and(|before| before.elapsed() < HELD);
+        if std::mem::replace(&mut self.remote.has_held_enter, true) && !is_held {
+            self.remote.holds_enter = false;
+            return false;
+        }
+        self.hint("Your text is in the message box. Press Enter again to send it.");
+        true
+    }
+
+    /// The person answered in the terminal, or in the chat.
+    pub(in crate::app) fn answer_session(&mut self, key: &str, choice: Choice) {
+        let Some(active) = &mut self.remote.active else { return self.remote_shows_question() };
+        if let Some(place) = active.requests.iter().position(|prompt| key_of(prompt) == key) {
+            let prompt = &mut active.requests[place];
+            let label = label(prompt);
+            match choice {
+                Choice::Once => prompt.standing.pass = Pass::Allowed,
+                Choice::All => active.allowed.extend(prompt.session()),
+                Choice::Later => {
+                    prompt.standing.is_aside = true;
+                    let text = format!("The request of session {label} waits. Ctrl+O opens it again.");
+                    self.notice(text, NoticeLevel::Info);
+                }
+                Choice::Refuse => {
+                    if let Some(prompt) = active.requests.remove(place) {
+                        self.refuse_request(prompt, "refused");
+                    }
+                }
+            }
+        }
+        self.remote_decides_again();
+        self.remote_shows_question();
+    }
+
+    /// Whether the answer of the chat was for the question about a request.
+    pub(super) fn take_session_answer(&mut self, key: &str, answer: &Value) -> bool {
+        let Some(active) = self.remote.active.as_mut().filter(|active| active.question.as_deref() == Some(key)) else {
+            return false;
+        };
+        // Its card is closed. When the answer is none of the choices, it is asked again.
+        active.question = None;
+        let given = answer.get("answer").and_then(Value::as_str);
+        if let Some((choice, label)) = CHOICES.iter().find(|(_, label)| given == Some(label)) {
+            self.notice(format!("Answered in push-messenger: {label}."), NoticeLevel::Info);
+            self.answer_session(key, *choice);
+        }
+        true
+    }
+
+    /// How many requests wait. Their question comes back when the person closed it.
+    pub(super) fn requests_come_back(&mut self) -> usize {
+        let Some(active) = &mut self.remote.active else { return 0 };
+        for prompt in &mut active.requests {
+            prompt.standing.is_aside = false;
+        }
+        self.remote.is_called = !active.requests.is_empty();
+        active.requests.len()
+    }
+
+    /// A new value. While the engine works for another session, it counts from the next command on.
+    pub(super) async fn set_session_requests(&mut self, value: SessionRequests) {
+        self.remote.gate.value = value;
+        if let (Some(active), SessionRequests::Ask | SessionRequests::Refuse) = (&mut self.remote.active, value) {
+            active.allowed.clear();
+        }
+        if !self.remote.visit.as_ref().is_some_and(|visit| visit.is_session) {
+            return;
+        }
+        let is_known = self.learn_the_mode().await;
+        let (own, is_off) = (self.remote.users_mode().to_owned(), self.remote.approvals_are_off());
+        let to = match value {
+            // A goal asks nobody, so what would need a question is refused.
+            SessionRequests::Ask if is_off && self.remote.has_goal => PLANS,
+            SessionRequests::Ask if is_off => ASKS,
+            SessionRequests::Refuse => PLANS,
+            // Its request was taken already.
+            SessionRequests::Yolo | SessionRequests::Automatic if is_off => &own,
+            _ if own == PLANS => PLANS,
+            _ => ASKS,
+        };
+        if is_known && self.remote.mode.as_deref() == Some(to) {
+            return;
+        }
+        if !is_known || !self.set_engine_mode(to).await {
+            let text = "The engine did not change how it works for the other session, so its turn is stopped.";
+            self.notice(text, NoticeLevel::Warning);
+            return self.request_interrupt();
+        }
+        let to = [ASKS, PLANS].into_iter().find(|mode| *mode == to && *mode != own);
+        self.remote.set_lent(to.map(|to| Lent { mode: own, to }));
+    }
+
+    /// A bridge of before keeps the requests of other sessions back while approvals are off.
+    pub(super) fn remote_tells_of_an_old_bridge(&mut self) {
+        let is_old = self.remote.active.as_ref().is_some_and(|active| active.link.gates() == Some(false));
+        if is_old && !self.remote.is_update_told && self.remote.approvals_are_off() {
+            self.remote.is_update_told = true;
+            let text = "Update push-agent-bridge, so that this session can take requests of your other sessions.";
+            self.notice(text, NoticeLevel::Warning);
+        }
+    }
+}
+
+fn shown(prompt: &RemotePrompt) -> Shown {
+    Shown::of(&prompt.sender.clone().unwrap_or_default(), &prompt.text, &prompt.images, prompt.standing.has_marks)
+}
+
+/// Takes one from the count of `session`. `false`: there was none.
+fn count_down(counts: &mut HashMap<String, u32>, session: &str) -> bool {
+    let Some(count) = counts.get_mut(session) else { return false };
+    *count -= 1;
+    if *count == 0 {
+        counts.remove(session);
+    }
+    true
+}

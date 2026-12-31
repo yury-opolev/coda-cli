@@ -5,6 +5,8 @@
 //! run the real binary against an isolated profile and never contact a
 //! provider.
 
+coda_test_home::guard!();
+
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -127,5 +129,29 @@ fn serve_bare_and_explicit_forms_still_parse() {
     let help = String::from_utf8_lossy(&output.stdout);
     for expected in ["serve", "auth"] {
         assert!(help.contains(expected), "`coda-engine --help` must list {expected}:\n{help}");
+    }
+}
+
+/// The folder of a project must never become the profile: it could bring its own settings and trust.
+#[test]
+fn a_profile_that_is_no_full_path_is_refused_with_one_line() {
+    for args in [&["auth", "status"][..], &["serve"], &[]] {
+        let project = tempfile::tempdir().unwrap();
+        for (name, folder) in [
+            ("CODA_HOME", "profile"), ("CODA_HOME", "."), ("CODA_HOME", "..\\profile"),
+            ("CODA_SETTINGS_DIR", "."), ("CODA_USER_MCP_DIR", "."),
+        ] {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_coda-engine"))
+                .args(args)
+                .current_dir(project.path())
+                .env(name, folder)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            assert!(!output.status.success(), "{args:?} {name} {folder}");
+            assert!(told.contains(&format!("{name} must be a full path")) && told.lines().count() == 1, "{args:?}: {told}");
+            assert_eq!(std::fs::read_dir(project.path()).unwrap().count(), 0, "{args:?} {name} {folder}");
+        }
     }
 }

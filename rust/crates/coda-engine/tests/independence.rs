@@ -6,6 +6,8 @@
 //! Checks normal dependencies (`-e normal`), which are linked into the
 //! executable. Cross-binary checks live in coda/tests/engine_parity.rs.
 
+coda_test_home::guard!();
+
 use std::process::Command;
 
 /// The crates a genuinely core-only engine must never link. Each one pulls

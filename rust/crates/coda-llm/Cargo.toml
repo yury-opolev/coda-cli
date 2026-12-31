@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Provider clients and the neutral chat model for the Coda engine."
 
+[lib]
+# A doc test cannot have the guard of coda-test-home.
+doctest = false
+
 [dependencies]
 coda-diagnostics.workspace = true
 
@@ -23,6 +27,7 @@ async-stream = "0.3"
 async-trait = "0.1"
 
 [dev-dependencies]
+coda-test-home.workspace = true
 pretty_assertions.workspace = true
 tokio = { workspace = true, features = ["net", "macros", "rt-multi-thread", "io-util", "time"] }
 tempfile = "3"

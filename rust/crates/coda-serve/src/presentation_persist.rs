@@ -128,7 +128,7 @@ impl PresentationPersister {
                 None,
                 usage,
                 checkpoint.as_ref().map(|c| &c.value),
-                Some(&self.system_context.snapshot()),
+                Some(&self.system_context.lasting()),
             )
             .await;
         if let (Some(state), Some(checkpoint)) = (state, checkpoint) {
@@ -146,7 +146,7 @@ impl PresentationPersister {
     /// first save carries the context.
     pub async fn persist_system_context(&self, session_id: &str) -> std::io::Result<()> {
         let _writer = self.writer.lock().await;
-        let context = self.system_context.snapshot();
+        let context = self.system_context.lasting();
         SessionTranscriptStore::new(&self.working_dir)
             .save_system_context(session_id, &context)
             .await

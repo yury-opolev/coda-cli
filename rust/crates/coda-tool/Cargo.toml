@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Tool trait, ToolContext, ToolResult, path sandbox — shared by coda-agent and coda-mcp."
 
+[lib]
+# A doc test cannot have the guard of coda-test-home.
+doctest = false
+
 [dependencies]
 coda-llm.workspace = true
 async-trait.workspace = true
@@ -14,4 +18,5 @@ tokio-util = { workspace = true }
 serde_json.workspace = true
 
 [dev-dependencies]
+coda-test-home.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }

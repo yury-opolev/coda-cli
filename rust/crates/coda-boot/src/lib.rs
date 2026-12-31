@@ -35,8 +35,12 @@ pub mod settings_store;
 mod prompt;
 mod version;
 
+pub use coda_auth::check_home;
 pub use prompt::resolve_system_prompt;
 pub use serve::{parse_context_tier, parse_diagnostic_verbosity, parse_effort_level, ServeArgs};
 pub use session_intent::SessionIntent;
 pub use settings_store::{SettingsError, SettingsFile};
 pub use version::version;
+
+#[cfg(test)]
+coda_test_home::guard!();

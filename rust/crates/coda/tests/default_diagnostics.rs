@@ -11,6 +11,8 @@
 //! such flags of its own) — no Copilot token exchange or real credential is
 //! ever needed.
 
+coda_test_home::guard!();
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

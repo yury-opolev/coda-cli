@@ -31,3 +31,6 @@ pub use jsonrpc::{
     error_codes, Message, Notification, Request, RequestId, Response, ResponseError, Version,
 };
 pub use messages::{Correlation, PROTOCOL_VERSION};
+
+#[cfg(test)]
+coda_test_home::guard!();

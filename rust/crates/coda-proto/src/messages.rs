@@ -496,16 +496,22 @@ pub struct PromptParams {
 }
 
 /// The other agent that wrote a prompt or a steer. Its text is information and not an order of the
-/// person. The engine takes the field and does nothing with it yet. What stands in it comes from
-/// outside: it is not checked.
+/// person. The engine keeps it with a waiting steer, and does nothing else with it. What stands in it
+/// comes from outside: it is not checked.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PromptSender {
     /// The handle in push-messenger, with or without `@`.
     pub handle: String,
+    /// The sender's name in push-messenger.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
     /// The sender is another session of the same person.
     pub is_session: bool,
+    /// The sender works without approvals.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub approvals_off: bool,
 }
 
 impl PromptParams {
@@ -611,6 +617,15 @@ pub struct SteerResult {
     /// Human-readable detail for a rejection; never contains image data.
     #[serde(default)]
     pub rejected_detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RecallSteeringParams {
+    /// `true` withdraws the texts of other agents, those with a `sender`. Without it only the
+    /// person's own are withdrawn, and the others stay queued.
+    pub of_others: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

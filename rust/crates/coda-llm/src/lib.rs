@@ -32,3 +32,6 @@ pub use message::{
 };
 pub use sse::{SseDecoder, SseEvent};
 pub use thinking::{ThinkingMode, ThinkingPolicy, ThinkingSource, ThinkingSupport};
+
+#[cfg(test)]
+coda_test_home::guard!();

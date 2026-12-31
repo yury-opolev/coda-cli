@@ -23,3 +23,6 @@ pub use context::{
 };
 pub use event::Event;
 pub use writer::{Health, Limits, Logger, Options, Status};
+
+#[cfg(test)]
+coda_test_home::guard!();

@@ -5,6 +5,8 @@
 //! is signed in as, which is why none of them may be resolved by iteration
 //! order or by a silent fallback.
 
+coda_test_home::guard!();
+
 use coda_auth::service::{
     select_provider, CredentialOrigin, ProviderIdentity, SelectionError, SelectionInputs,
     SelectionSource,

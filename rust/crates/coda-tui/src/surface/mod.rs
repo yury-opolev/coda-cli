@@ -26,6 +26,7 @@ pub mod form;
 pub mod mcp_editor;
 pub mod prompt;
 pub mod question;
+pub mod session_request;
 pub mod settings;
 pub mod stack;
 
@@ -130,6 +131,14 @@ pub enum SurfaceAction {
     AnswerPrompt {
         allowed: bool,
         answer: Option<String>,
+    },
+    /// Answer the question about a request of another session.
+    /// The person was typing and did not see the question: `text` belongs to the message box, and `then` is
+    /// a key that does its work there.
+    TypedOverSession { key: String, text: String, then: Option<crossterm::event::KeyEvent> },
+    AnswerSession {
+        key: String,
+        choice: crate::remote::requests::Choice,
     },
     /// Read the clipboard for the open question: an image is attached, text
     /// is pasted into its answer field.

@@ -406,17 +406,10 @@ pub(crate) fn parse_auth_config(def: &Value) -> crate::auth::types::McpAuthConfi
 
 /// Resolve the standard `.mcp.json` paths from a project root.
 ///
-/// `CODA_USER_MCP_DIR` overrides the user directory; otherwise `~/.coda` is
-/// used. This mirrors the C# `McpConfig.FilePath` resolution.
+/// `CODA_USER_MCP_DIR` overrides the user directory; otherwise `.coda` in
+/// `CODA_HOME`, or in the home folder, is used. This mirrors the C# `McpConfig.FilePath` resolution.
 pub fn resolve_paths(project_root: &Path) -> (PathBuf, PathBuf) {
-    let user_dir = std::env::var("CODA_USER_MCP_DIR")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            directories::BaseDirs::new().map(|b| b.home_dir().join(".coda"))
-        })
-        .unwrap_or_else(|| PathBuf::from(".coda"));
+    let user_dir = coda_auth::folder_of(coda_auth::home::USER_MCP_DIR_ENV).unwrap_or_else(coda_auth::coda_dir);
 
     (user_dir.join(".mcp.json"), project_root.join(".mcp.json"))
 }

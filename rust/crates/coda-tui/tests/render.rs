@@ -5,6 +5,8 @@
 //! anything that panics, overflows the buffer, or writes to the wrong region
 //! shows up here.
 
+coda_test_home::guard!();
+
 use coda_proto::events::ToolCallStatus;
 use coda_proto::{Correlation, Event};
 use coda_render::theme::{ColorDepth, Theme};

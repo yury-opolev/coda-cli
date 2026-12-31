@@ -6,6 +6,8 @@
 //! stored credential: every endpoint is a local fixture and every credential is
 //! synthesised from the fixture's response.
 
+coda_test_home::guard!();
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;

@@ -5,7 +5,7 @@
 //! arithmetic goes through here rather than using `str::len` or `chars().count()`.
 
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Columns a tab advances to the next multiple of.
 pub const TAB_WIDTH: usize = 4;
@@ -454,6 +454,130 @@ pub fn strip_invisible(text: &str) -> String {
         .collect()
 }
 
+/// Whether `c` shows nothing, or changes how the text around it reads: soft hyphen, fillers, marks of
+/// width zero and of direction, variation selectors, tags, format controls and private characters. Also the
+/// small letters that stand above another one (Latin and Cyrillic): a row of them is a second text.
+pub fn is_hidden(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AD}'
+            | '\u{34F}'
+            | '\u{363}'..='\u{36F}'
+            | '\u{1ABF}'..='\u{1AC0}'
+            | '\u{1ACC}'..='\u{1ACE}'
+            | '\u{1DCA}'
+            | '\u{1DD3}'..='\u{1DF4}'
+            | '\u{2DE0}'..='\u{2DFF}'
+            | '\u{A674}'..='\u{A67B}'
+            | '\u{A69E}'..='\u{A69F}'
+            | '\u{1E08F}'
+            | '\u{61C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{E000}'..='\u{F8FF}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{FFFE}'..='\u{FFFF}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{16FE4}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D159}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{10FFFF}'
+    )
+}
+
+fn is_emoji(c: char) -> bool {
+    matches!(
+        c,
+        '\u{A9}' | '\u{AE}' | '\u{203C}' | '\u{2049}' | '\u{2122}' | '\u{2139}' | '\u{3030}' | '\u{303D}'
+            | '\u{3297}' | '\u{3299}' | '\u{2190}'..='\u{21FF}' | '\u{2300}'..='\u{23FF}'
+            | '\u{24C2}' | '\u{25A0}'..='\u{27BF}' | '\u{2900}'..='\u{297F}' | '\u{2B00}'..='\u{2BFF}'
+            | '\u{1F000}'..='\u{1FAFF}'
+    )
+}
+
+/// As many marks as a letter has in usual writing: Hebrew with points and an accent has three or four.
+const MARKS_ON_A_LETTER: usize = 4;
+
+/// The joiners of the longest usual emoji, a family of four.
+const JOINERS: usize = 3;
+
+/// `text` as a person can read all of it, and how many characters became a mark: `U+241B` for the escape
+/// character and its like for other controls, `<U+E0041>` for the rest. Nothing is dropped, and what an
+/// escape sequence holds stays readable. Line breaks and tabs stay. A joiner or an emoji selector stays only
+/// inside a usual emoji.
+pub fn visible(text: &str) -> (String, usize) {
+    let chars: Vec<char> = text.replace("\r\n", "\n").chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let (mut marks, mut joiners, mut on_letter) = (0, 0, 0);
+    let mut mark = |out: &mut String, c: char| {
+        marks += 1;
+        match u32::from(c) {
+            code @ 0..=0x1F => out.extend(char::from_u32(0x2400 + code)),
+            0x7F => out.push('\u{2421}'),
+            code => out.push_str(&format!("<U+{code:04X}>")),
+        }
+    };
+    for (at, &c) in chars.iter().enumerate() {
+        let before = at.checked_sub(1).map(|at| chars[at]);
+        let next = chars.get(at + 1).copied();
+        match c {
+            '\n' | '\t' => out.push(c),
+            '\u{FE0F}' if before.is_some_and(is_emoji) => out.push(c),
+            '\u{FE0F}' if next == Some('\u{20E3}') && before.is_some_and(|c| c.is_ascii_digit() || "#*".contains(c)) => {
+                out.push(c);
+            }
+            '\u{200D}' if joiners < JOINERS && next.is_some_and(is_emoji) && ends_with_emoji(&chars[..at]) => {
+                joiners += 1;
+                out.push(c);
+                continue;
+            }
+            c if c.is_control() || is_hidden(c) => mark(&mut out, c),
+            c if c.width() == Some(0) => {
+                on_letter += 1;
+                if on_letter > MARKS_ON_A_LETTER {
+                    mark(&mut out, c);
+                } else {
+                    out.push(c);
+                }
+                continue;
+            }
+            c => out.push(c),
+        }
+        on_letter = 0;
+        let goes_on = before == Some('\u{200D}') || c == '\u{FE0F}' || ('\u{1F3FB}'..='\u{1F3FF}').contains(&c);
+        if !goes_on {
+            joiners = 0;
+        }
+    }
+    // What is left and takes no room of its own has no letter to stand on.
+    let mut shown = String::with_capacity(out.len());
+    for grapheme in out.graphemes(true) {
+        if grapheme_width(grapheme) == 0 && !grapheme.contains(['\n', '\t']) {
+            grapheme.chars().for_each(|c| mark(&mut shown, c));
+        } else {
+            shown.push_str(grapheme);
+        }
+    }
+    (shown, marks)
+}
+
+fn ends_with_emoji(chars: &[char]) -> bool {
+    match chars {
+        [.., c, '\u{FE0F}'] | [.., c] => is_emoji(*c),
+        [] => false,
+    }
+}
+
 /// Wraps text and prefixes continuation lines with a hanging indent.
 pub fn wrap_with_hanging_indent(text: &str, max_width: usize, indent: usize) -> Vec<String> {
     if indent >= max_width {
@@ -483,6 +607,77 @@ pub fn wrap_with_hanging_indent(text: &str, max_width: usize, indent: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_that_is_hidden_goes_without_a_mark() {
+        for (text, wanted) in [
+            ("a\u{1b}]0;rm -rf\u{7}b", "a\u{241b}]0;rm -rf\u{2407}b"),
+            ("\u{1b}Pq\u{1b}\\\u{9d}x\u{9c}", "\u{241b}Pq\u{241b}\\<U+009D>x<U+009C>"),
+            ("a\rb\u{7f}\0", "a\u{240d}b\u{2421}\u{2400}"),
+            ("\u{e0041}\u{e007f}", "<U+E0041><U+E007F>"),
+            ("so\u{ad}ft\u{200b}\u{202e}\u{2066}\u{feff}", "so<U+00AD>ft<U+200B><U+202E><U+2066><U+FEFF>"),
+            ("\u{3164}\u{115f}\u{ffa0}\u{2800}\u{34f}", "<U+3164><U+115F><U+FFA0><U+2800><U+034F>"),
+            ("a\u{fe0f}\u{fe00}\u{e0100}\u{180b}", "a<U+FE0F><U+FE00><U+E0100><U+180B>"),
+            ("a\u{2028}b\u{e000}", "a<U+2028>b<U+E000>"),
+            // A joiner between letters, and a lone mark with nothing to stand on.
+            ("a\u{200d}b\u{200c}c", "a<U+200D>b<U+200C>c"),
+            ("\n\u{301}", "\n<U+0301>"),
+        ] {
+            let (shown, marks) = visible(text);
+            assert_eq!(shown, wanted);
+            assert!(marks > 0, "{text:?}");
+            assert_eq!(visible(&shown), (shown.clone(), 0), "a second time changes nothing");
+        }
+    }
+
+    #[test]
+    fn usual_text_and_usual_emojis_stay_as_they_are() {
+        for text in [
+            "one\ttwo\n  three\n",
+            "caf\u{e9} cafe\u{301} \u{65e5}\u{672c} \u{5e9}\u{5dc} \u{915}\u{94d}\u{937}",
+            "\u{2764}\u{fe0f} \u{1f44d}\u{1f3fd} \u{1f1e9}\u{1f1ea} 1\u{fe0f}\u{20e3}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}",
+            "\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb} \u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+        ] {
+            assert_eq!(visible(text), (text.to_owned(), 0));
+        }
+        // Windows line breaks are line breaks.
+        assert_eq!(visible("a\r\nb"), ("a\nb".to_owned(), 0));
+        // A terminal draws only the first emoji of a chain, so a chain cannot be longer than a family.
+        let chain = ["\u{1f5d1}"; 6].join("\u{200d}");
+        assert_eq!(visible(&chain).1, 1);
+        // One selector for each emoji: more would carry a message.
+        assert_eq!(visible("\u{2764}\u{fe0f}\u{fe0f}").1, 1);
+    }
+
+    #[test]
+    fn a_letter_carries_only_a_few_marks() {
+        let piled = format!("a{}b", "\u{301}".repeat(9));
+        let wanted = format!("a{}{}b", "\u{301}".repeat(4), "<U+0301>".repeat(5));
+        assert_eq!(visible(&piled), (wanted.clone(), 5));
+        assert_eq!(visible(&wanted), (wanted, 0));
+        // Small letters above a letter spell words.
+        assert_eq!(visible("a\u{363}\u{36f}\u{1ddc}\u{2de0}").0, "a<U+0363><U+036F><U+1DDC><U+2DE0>");
+    }
+
+    #[test]
+    fn languages_that_use_marks_stay_readable() {
+        for text in [
+            "Ti\u{1ebf}ng Vi\u{1ec7}t Tie\u{302}\u{301}ng Vie\u{323}\u{302}t",
+            // Hebrew with points and an accent.
+            "\u{5d1}\u{5bc}\u{5b0}\u{5e8}\u{5b5}\u{5d0}\u{5e9}\u{5c1}\u{5b4}\u{596}\u{5d9}\u{5ea}",
+            // Arabic with all its vowels.
+            "\u{627}\u{644}\u{644}\u{651}\u{64e}\u{670}\u{647}\u{650} \u{645}\u{64f}\u{62d}\u{64e}\u{645}\u{651}\u{64e}\u{62f}\u{64c}",
+            // Hindi, Tamil, Bengali and Thai.
+            "\u{915}\u{94d}\u{937}\u{924}\u{94d}\u{930}\u{93f}\u{92f} \u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}",
+            "\u{ba4}\u{bae}\u{bbf}\u{bb4}\u{bcd} \u{9ac}\u{9be}\u{982}\u{9b2}\u{9be}",
+            "\u{e17}\u{e35}\u{e48}\u{e19}\u{e35}\u{e49}",
+            // Korean in single letters.
+            "\u{1112}\u{1161}\u{11ab}",
+        ] {
+            assert_eq!(visible(text), (text.to_owned(), 0));
+        }
+    }
 
     #[test]
     fn measures_ascii_by_character_count() {

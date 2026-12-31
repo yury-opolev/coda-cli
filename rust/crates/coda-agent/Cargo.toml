@@ -7,7 +7,12 @@ license.workspace = true
 repository.workspace = true
 description = "The Coda agent core: the tool-use loop, tool registry, permissions and goals."
 
+[lib]
+# A doc test cannot have the guard of coda-test-home.
+doctest = false
+
 [dependencies]
+coda-auth.workspace = true
 coda-llm.workspace = true
 coda-tool.workspace = true
 coda-proto.workspace = true
@@ -32,6 +37,7 @@ chrono-tz.workspace = true
 sha2 = "0.10"
 
 [dev-dependencies]
+coda-test-home.workspace = true
 pretty_assertions.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "time", "net", "io-util", "test-util"] }
 tempfile = "3"

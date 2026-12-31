@@ -17,6 +17,8 @@
 //! shipping `GH_COPILOT_*` overrides pointed at a loopback fixture, no
 //! browser, no real provider, no paid completion.
 
+coda_test_home::guard!();
+
 #[path = "../../coda/tests/support/copilot_fixture.rs"]
 mod copilot_fixture;
 

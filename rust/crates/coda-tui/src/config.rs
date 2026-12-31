@@ -25,11 +25,8 @@ pub struct Paths {
 impl Paths {
     /// Resolves the standard locations for a session in `project_root`.
     pub fn new(project_root: impl Into<PathBuf>) -> Self {
-        let user_root = dirs_home()
-            .map(|home| home.join(".coda"))
-            .unwrap_or_else(|| PathBuf::from(".coda"));
         Self {
-            user_root,
+            user_root: coda_auth::coda_dir(),
             project_root: project_root.into(),
         }
     }
@@ -72,15 +69,6 @@ impl Paths {
     pub fn skills_user(&self) -> PathBuf {
         self.user_root.join("skills")
     }
-}
-
-fn dirs_home() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("CODA_HOME") {
-        if !explicit.is_empty() {
-            return Some(PathBuf::from(explicit));
-        }
-    }
-    directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1105,6 +1093,14 @@ pub fn read_task_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_test_never_uses_the_persons_own_files() {
+        let paths = Paths::new("project");
+        assert!(paths.user_root.starts_with(std::env::temp_dir()), "{}", paths.user_root.display());
+        let engine = coda_auth::coda_dir();
+        assert!(engine.starts_with(std::env::temp_dir()), "{}", engine.display());
+    }
 
     pub(super) fn temp_paths() -> (tempdir::TempDir, Paths) {
         let dir = tempdir::TempDir::new();

@@ -12,6 +12,8 @@
 //! redirected starts nothing and says why, with no escape sequences.
 #![cfg(windows)]
 
+coda_test_home::guard!();
+
 #[path = "support/conpty.rs"]
 mod conpty;
 mod support;

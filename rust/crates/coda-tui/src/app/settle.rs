@@ -339,6 +339,7 @@ impl App {
     /// backlog is still being applied; then it is held too and runs in order,
     /// so a message sent before it is not overtaken and then run anyway.
     pub(in crate::app) fn request_interrupt(&mut self) {
+        self.remote_drops_requests();
         if self.deferred.is_empty() && self.pending_finish.is_none() {
             self.interrupt();
         } else if self.deferred.contains(&Deferred::Interrupt) {
@@ -510,6 +511,8 @@ fn repeat_is_harmless(action: &Deferred) -> bool {
 fn runs_locally(action: &SurfaceAction) -> bool {
     match action {
         SurfaceAction::SaveSettings
+        | SurfaceAction::AnswerSession { .. }
+        | SurfaceAction::TypedOverSession { .. }
         | SurfaceAction::PasteIntoPrompt
         | SurfaceAction::CancelAuth
         | SurfaceAction::NewMcpServer

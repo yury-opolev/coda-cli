@@ -12,6 +12,8 @@
 //! must keep answering.
 #![cfg(windows)]
 
+coda_test_home::guard!();
+
 #[path = "support/conpty.rs"]
 mod conpty;
 mod support;

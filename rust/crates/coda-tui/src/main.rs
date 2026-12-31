@@ -14,6 +14,7 @@ const STARTUP_CANCELLED_EXIT: i32 = 130;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    coda_boot::check_home()?;
     let (ctx, forward_dir) = coda_tui::diagnostics::init(
         ProcessRole::Tui,
         cli.log_file.clone(),
@@ -133,3 +134,6 @@ async fn run(cli: Cli, diagnostics: coda_diagnostics::DiagnosticContext, engine_
 
     coda_tui::exit::finish_interactive(guard, exit)
 }
+
+#[cfg(test)]
+coda_test_home::guard!();

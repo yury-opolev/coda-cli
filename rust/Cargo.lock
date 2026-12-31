@@ -610,6 +610,7 @@ dependencies = [
  "coda-proto",
  "coda-render",
  "coda-serve",
+ "coda-test-home",
  "coda-tui",
  "crossterm",
  "ratatui",
@@ -627,10 +628,12 @@ dependencies = [
  "async-trait",
  "chrono",
  "chrono-tz",
+ "coda-auth",
  "coda-client",
  "coda-diagnostics",
  "coda-llm",
  "coda-proto",
+ "coda-test-home",
  "coda-tool",
  "futures",
  "libc",
@@ -659,6 +662,7 @@ dependencies = [
  "base64",
  "chrono",
  "coda-llm",
+ "coda-test-home",
  "directories",
  "fs2",
  "keyring",
@@ -686,6 +690,7 @@ dependencies = [
  "coda-diagnostics",
  "coda-llm",
  "coda-proto",
+ "coda-test-home",
  "fs2",
  "libc",
  "serde_json",
@@ -703,6 +708,7 @@ dependencies = [
  "bytes",
  "coda-diagnostics",
  "coda-proto",
+ "coda-test-home",
  "pretty_assertions",
  "serde",
  "serde_json",
@@ -717,6 +723,7 @@ name = "coda-diagnostics"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "coda-test-home",
  "fs2",
  "serde",
  "serde_json",
@@ -736,6 +743,7 @@ dependencies = [
  "coda-diagnostics",
  "coda-proto",
  "coda-serve",
+ "coda-test-home",
  "serde_json",
  "tempfile",
  "tokio",
@@ -750,6 +758,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "coda-diagnostics",
+ "coda-test-home",
  "futures-util",
  "pretty_assertions",
  "reqwest",
@@ -772,8 +781,8 @@ dependencies = [
  "coda-auth",
  "coda-diagnostics",
  "coda-proto",
+ "coda-test-home",
  "coda-tool",
- "directories",
  "futures",
  "libc",
  "pretty_assertions",
@@ -796,6 +805,7 @@ name = "coda-proto"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "coda-test-home",
  "pretty_assertions",
  "schemars",
  "serde",
@@ -807,6 +817,7 @@ dependencies = [
 name = "coda-render"
 version = "0.1.0"
 dependencies = [
+ "coda-test-home",
  "insta",
  "linkify",
  "once_cell",
@@ -834,6 +845,7 @@ dependencies = [
  "coda-llm",
  "coda-mcp",
  "coda-proto",
+ "coda-test-home",
  "coda-tool",
  "futures",
  "serde",
@@ -848,11 +860,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "coda-test-home"
+version = "0.1.0"
+dependencies = [
+ "ctor",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "coda-tool"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "coda-llm",
+ "coda-test-home",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -878,6 +900,7 @@ dependencies = [
  "coda-proto",
  "coda-render",
  "coda-serve",
+ "coda-test-home",
  "crossterm",
  "directories",
  "futures",
@@ -1069,6 +1092,16 @@ checksum = "eb2a7d3066da2de787b7f032c736763eb7ae5d355f81a68bab2675a96008b0bf"
 dependencies = [
  "lab",
  "phf 0.11.3",
+]
+
+[[package]]
+name = "ctor"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "634fddd2efdd9320b175eef51a91fa8c787e76f8f848024daf372cf4fd286392"
+dependencies = [
+ "link-section",
+ "linktime-proc-macro",
 ]
 
 [[package]]
@@ -2124,6 +2157,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "link-section"
+version = "0.19.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91d3c7928816ab9ebef4682f0ade7e64c74f0ecd50428cef4eeaa5aa62155307"
+
+[[package]]
 name = "linkify"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2131,6 +2170,12 @@ checksum = "19ddb16a872aaef460efdefe77da5f20e12226d220580952710c4a9d60e1aa7c"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "linktime-proc-macro"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e57c38c1e860fd37c604281cdfb1dd2216977fd76a50f85ba2f388ef3219616"
 
 [[package]]
 name = "linux-keyutils"

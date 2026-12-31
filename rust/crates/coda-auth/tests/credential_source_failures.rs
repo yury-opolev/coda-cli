@@ -1,3 +1,5 @@
+coda_test_home::guard!();
+
 use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 use std::time::Duration;
 

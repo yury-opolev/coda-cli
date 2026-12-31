@@ -15,6 +15,7 @@ members = [
     "crates/coda-diagnostics",
     "crates/coda-boot",
     "crates/coda-engine",
+    "crates/coda-test-home",
 ]
 
 [workspace.package]
@@ -37,6 +38,7 @@ coda-serve = { path = "crates/coda-serve" }
 coda-tui = { path = "crates/coda-tui" }
 coda-diagnostics = { path = "crates/coda-diagnostics" }
 coda-boot = { path = "crates/coda-boot" }
+coda-test-home = { path = "crates/coda-test-home" }
 
 anyhow = "1"
 thiserror = "2"

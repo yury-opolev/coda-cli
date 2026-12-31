@@ -56,3 +56,6 @@ pub mod usage;
 
 pub use dispatch::{dispatch, RpcError, ServeBackend};
 pub use transport::serve_stdio;
+
+#[cfg(test)]
+coda_test_home::guard!();

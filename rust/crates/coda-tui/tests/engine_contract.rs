@@ -15,24 +15,27 @@
 //! where `<target>` is the cargo target directory (`CARGO_TARGET_DIR`, or
 //! `rust\target`); `coda` on `PATH` is used when `CODA_ENGINE` is unset.
 
+coda_test_home::guard!();
+
 use std::time::Duration;
 
 use coda_client::{Engine, EngineCommand, Inbound};
 use coda_proto::messages::{method, HistoryResult, InitializeParams, InitializeResult, ModelsResult, OkResult};
 use serde_json::json;
+
 /// Locates an engine, or returns `None` so the test can skip.
 fn engine_command() -> Option<EngineCommand> {
     engine_command_in(None)
 }
 
-/// An isolated engine environment: the profile root (`CODA_HOME`) and the
+/// An engine environment of its own: the profile root (`CODA_HOME`) and the
 /// working directory the engine runs in.
 struct Isolation<'a> {
     coda_home: &'a std::path::Path,
     workspace: &'a std::path::Path,
 }
 
-/// [`engine_command`], optionally isolated to a temporary profile and workspace.
+/// [`engine_command`], optionally with a profile and a workspace for this test alone.
 fn engine_command_in(isolation: Option<&Isolation<'_>>) -> Option<EngineCommand> {
     let program = std::env::var("CODA_ENGINE").unwrap_or_else(|_| "coda".to_string());
 
@@ -51,12 +54,14 @@ fn engine_command_in(isolation: Option<&Isolation<'_>>) -> Option<EngineCommand>
                 // developer's real MCP servers just because they exist in
                 // ~/.coda/.mcp.json.
                 .env("CODA_SERVE_DISABLE_MCP", "1");
-            Some(match isolation {
-                Some(iso) => command
-                    .env("CODA_HOME", iso.coda_home)
-                    .working_dir(iso.workspace),
-                None => command.working_dir(std::env::temp_dir()),
-            })
+            let shared = std::path::PathBuf::from(std::env::var_os("CODA_HOME").expect("a test home"));
+            let (home, workspace) = isolation
+                .map_or((shared, std::env::temp_dir()), |iso| (iso.coda_home.into(), iso.workspace.into()));
+            // An engine of before looks for its task logs in the home folder of the system.
+            let command = ["CODA_HOME", "USERPROFILE", "HOME"]
+                .into_iter()
+                .fold(command, |command, name| command.env(name, &home));
+            Some(command.working_dir(workspace))
         }
         _ => None,
     }
@@ -72,7 +77,7 @@ async fn connect() -> Option<(
     connect_in(None).await
 }
 
-/// [`connect`], optionally isolated to a temporary profile and workspace.
+/// [`connect`], optionally with a profile and a workspace for this test alone.
 async fn connect_in(
     isolation: Option<&Isolation<'_>>,
 ) -> Option<(
@@ -95,6 +100,11 @@ async fn connect_in(
     .expect("initialize failed");
 
     let initialized: InitializeResult = serde_json::from_value(result).expect("parse initialize");
+    // The log is in the profile that the engine runs under.
+    let home = isolation.map_or_else(|| std::env::var_os("CODA_HOME").expect("a test home").into(), |iso| iso.coda_home.to_owned());
+    if let Some(log) = &initialized.telemetry_log_path {
+        assert!(std::path::Path::new(log).starts_with(&home), "another profile: {log}");
+    }
     Some((engine, connection, inbound, initialized))
 }
 
@@ -254,8 +264,14 @@ async fn advertises_image_steering_and_refuses_images_with_no_turn_explicitly() 
 /// live coverage in the contract suite.  This test sends a prompt, collects
 /// at least one event, and verifies `event/turnComplete` arrives, which is the
 /// signal that makes the TUI transition from "working" back to "ready".
+///
+/// It sends a prompt with the login of the profile that `CODA_TEST_REAL_HOME` names.
+#[ignore = "talks to a real provider with a real login; see CODA_TEST_REAL_HOME in rust/README.md"]
 #[tokio::test]
 async fn streaming_prompt_turn_receives_turn_complete() {
+    if !coda_test_home::runs_with_real_home("streaming_prompt_turn_receives_turn_complete") {
+        return;
+    }
     let Some((engine, connection, mut inbound, _)) = connect().await else {
         eprintln!("skipping: no `coda` engine on PATH");
         return;
@@ -623,4 +639,28 @@ async fn installs_a_git_marketplace_plugin_headlessly_and_the_next_engine_loads_
         home.path().join(".coda").join("marketplaces").join("fixture-market").is_dir(),
         "the marketplace was not cloned into the isolated CODA_HOME"
     );
+}
+
+/// The folder of a project must never become the profile: it could bring its own settings and trust.
+#[test]
+fn a_profile_that_is_no_full_path_is_refused_with_one_line() {
+    for args in [&[][..]] {
+        let project = tempfile::tempdir().unwrap();
+        for (name, folder) in [
+            ("CODA_HOME", "profile"), ("CODA_HOME", "."), ("CODA_HOME", "..\\profile"),
+            ("CODA_SETTINGS_DIR", "."), ("CODA_USER_MCP_DIR", "."),
+        ] {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_coda-tui"))
+                .args(args as &[&str])
+                .current_dir(project.path())
+                .env(name, folder)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            assert!(!output.status.success(), "{args:?} {name} {folder}");
+            assert!(told.contains(&format!("{name} must be a full path")) && told.lines().count() == 1, "{args:?}: {told}");
+            assert_eq!(std::fs::read_dir(project.path()).unwrap().count(), 0, "{args:?} {name} {folder}");
+        }
+    }
 }

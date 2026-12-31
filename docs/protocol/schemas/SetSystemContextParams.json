@@ -15,6 +15,10 @@
         "string",
         "null"
       ]
+    },
+    "transient": {
+      "type": "boolean",
+      "description": "The block is for this session while this engine runs: it is not saved, and a fork does not get it."
     }
   },
   "description": "`session/setSystemContext`. `text: null` (or absent) removes the key.",
