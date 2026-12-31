@@ -401,6 +401,15 @@
       "availability": "reusable"
     },
     {
+      "method": "mcp/attach",
+      "paramsSchema": "schemas/McpAttachParams.json",
+      "resultSchema": "schemas/McpAttachResult.json",
+      "paramsContract": "sharedParser",
+      "resultContract": "sharedServerDto",
+      "requiresInitialize": true,
+      "availability": "reusable"
+    },
+    {
       "method": "session/pendingMessages",
       "paramsSchema": "schemas/PendingMessagesParams.json",
       "resultSchema": "schemas/PendingMessagesResult.json",

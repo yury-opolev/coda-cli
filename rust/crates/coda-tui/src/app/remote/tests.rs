@@ -136,6 +136,13 @@ impl Chat {
         assert!(next.is_err(), "{next:?}");
     }
 
+    /// Nothing more about tools is on its way to the engine.
+    async fn silent_engine(&self) {
+        let before = self.engine_was_asked("mcp/attach").len();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(self.engine_was_asked("mcp/attach").len(), before);
+    }
+
     fn event(&mut self, seq: i64, text: &str) {
         let params = json!({ "delta": text, "seq": seq, "engineInstanceId": "e1" });
         self.harness.app.remote_passes("event/assistantText", Some(&params));
@@ -533,4 +540,94 @@ async fn an_engine_replaced_on_the_same_connection_ends_the_turn() {
     let event = Inbound::Notification { method: "event/assistantText".into(), params: Some(params) };
     chat.harness.app.on_inbound(event);
     assert!(chat.harness.app.session_rests());
+}
+
+fn offered() -> Value {
+    json!({ "name": "push", "command": "bridge", "args": ["tools-mcp"], "env": { "TOKEN": "t1" } })
+}
+
+/// Waits until the engine was asked `count` times to take or drop the tools.
+async fn attachments(chat: &Chat, count: usize) -> Vec<Value> {
+    let asked = || chat.engine_was_asked("mcp/attach");
+    let enough = async {
+        while asked().len() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let _ = tokio::time::timeout(WAIT, enough).await;
+    asked()
+}
+
+#[tokio::test]
+async fn the_running_engine_gets_the_tools_as_soon_as_the_bridge_has_them() {
+    let mut chat = live("default").await;
+    // Also while a turn runs: nothing is restarted.
+    chat.harness.app.submit_text("work".into(), 0).await;
+    chat.bridge.notify("attach/tools", Some(offered())).unwrap();
+    chat.turn_the_loop(1).await;
+    assert_eq!(attachments(&chat, 1).await, [json!({ "server": offered() })]);
+    assert!(chat.harness.app.restart.is_none());
+
+    chat.harness.app.cmd_remote_control("off").await;
+    assert_eq!(attachments(&chat, 2).await[1], json!({}));
+}
+
+#[tokio::test]
+async fn another_engine_of_the_session_gets_the_tools_too() {
+    let mut chat = live("default").await;
+    chat.harness.app.apply(UiEvent::EngineAdopted);
+    chat.bridge.notify("attach/tools", Some(offered())).unwrap();
+    chat.turn_the_loop(1).await;
+    chat.harness.app.apply(UiEvent::EngineAdopted);
+    let asked = attachments(&chat, 2).await;
+    assert_eq!(asked, [json!({ "server": offered() }), json!({ "server": offered() })]);
+}
+
+#[tokio::test]
+async fn tools_that_the_engine_refuses_are_told_once_and_the_chat_goes_on() {
+    let mut chat = live("default").await;
+    let refused = json!({ "ok": false, "tools": [], "error": "it did not start" });
+    chat.harness.app.remote_has_tools(Ok(serde_json::from_value(refused).unwrap()));
+    let told = notices(&chat.harness.app);
+    assert!(told.last().unwrap().contains("cannot see your other sessions. it did not start"), "{told:?}");
+    assert!(chat.harness.app.remote_status().is_some());
+    let taken = json!({ "ok": true, "tools": ["mcp__push_list_sessions"] });
+    chat.harness.app.remote_has_tools(Ok(serde_json::from_value(taken).unwrap()));
+    assert_eq!(notices(&chat.harness.app), told);
+}
+
+#[tokio::test]
+async fn a_disconnected_computer_and_another_session_leave_no_tools_behind() {
+    let mut chat = live("default").await;
+    chat.bridge.notify("attach/tools", Some(offered())).unwrap();
+    chat.turn_the_loop(1).await;
+    drop(chat.harness.app.remote_stops());
+    assert_eq!(attachments(&chat, 2).await, [json!({ "server": offered() }), json!({})]);
+
+    // The engine of another session never gets them.
+    let mut chat = live("default").await;
+    chat.bridge.notify("attach/tools", Some(offered())).unwrap();
+    chat.turn_the_loop(1).await;
+    chat.harness.app.state.session_id = Some("another".into());
+    chat.harness.app.apply(UiEvent::EngineAdopted);
+    chat.harness.app.remote_step().await;
+    assert_eq!(attachments(&chat, 2).await, [json!({ "server": offered() }), json!({})]);
+    chat.silent_engine().await;
+}
+
+/// The engine is asked for one change after the other, in the order in which they were decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_tools_come_and_go_in_order() {
+    let mut chat = live("default").await;
+    chat.bridge.notify("attach/tools", Some(offered())).unwrap();
+    chat.turn_the_loop(1).await;
+    for _ in 0..20 {
+        chat.harness.app.remote_changes_tools(0, None);
+        chat.harness.app.remote_gives_tools();
+    }
+    let asked = attachments(&chat, 41).await;
+    assert_eq!(asked.len(), 41);
+    for (index, asked) in asked.iter().enumerate() {
+        assert_eq!(asked.get("server").is_some(), index % 2 == 0, "{index}");
+    }
 }

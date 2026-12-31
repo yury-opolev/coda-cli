@@ -90,6 +90,8 @@ pub mod method {
     pub const MCP_LIST: &str = "mcp/list";
     /// Sign in to or out of an HTTP MCP server (`McpAuthParams`).
     pub const MCP_AUTH: &str = "mcp/auth";
+    /// Give the running engine the tools of one more server, or take them away (`McpAttachParams`).
+    pub const MCP_ATTACH: &str = "mcp/attach";
     /// Non-destructive recovery of engine-owned user notifications
     /// (Stage 2 `notify_user`), paged by the bus's own cursor — distinct
     /// from the `EventBus` seq used by `session/getEvents`. Public and

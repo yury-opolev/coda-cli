@@ -538,9 +538,8 @@ You need a push-messenger server that has computers turned on, and its program `
 
 ```
 /remote-setup https://chat.example.com   connect this computer, once: click Connect in the browser
-/remote-setup --code <code>              the same with a code that you made in push-messenger
+/remote-setup --code <code>              the same with a code from push-messenger; then approve it there
 /remote-control                          connect this session; again: show the state
-/remote-control tools                    let the session see your other sessions and write to them
 /remote-control off                      disconnect this session; it goes on in the terminal
 /remote-clean                            disconnect this computer and delete its key
 ```
@@ -555,8 +554,10 @@ You need a push-messenger server that has computers turned on, and its program `
 - **Messages of your other sessions** come as information. While the engine works on one, each command
   and each change is asked for, except what your own allow rules permit. With approvals off they are
   refused.
-- **`/remote-control tools`** restarts the engine and keeps the conversation. A running engine cannot
-  get new tools. The engine then reads a copy of your `~/.coda/.mcp.json`, in `~/.coda/remote`.
+- **Your connected sessions see each other** and can write to each other. Nothing is restarted. Your sessions
+  without `/remote-control` stay out of it.
+- **After `--code`,** Coda shows the key of this computer. Approve it in push-messenger within ten minutes,
+  and only when the same key is there.
 - After `coda --resume <id>`, `/remote-control` gives the same chat again, with what it missed. A fork
   is a new session with a new chat.
 

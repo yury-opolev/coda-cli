@@ -30,7 +30,10 @@ pub mod view;
 use coda_client::{ClientError, Connection};
 use coda_proto::config::ConfigDescribeResult;
 use coda_proto::history::{GetHistoryResult, ListSessionsResult};
-use coda_proto::mcp::{McpAuthAction, McpAuthActionResult, McpAuthParams, McpListResult};
+use coda_proto::mcp::{
+    McpAttachParams, McpAttachResult, McpAttachedServer, McpAuthAction, McpAuthActionResult, McpAuthParams,
+    McpListResult,
+};
 use coda_proto::messages::method;
 use coda_proto::responses::PendingMessagesResult;
 use coda_proto::state::{PendingRequestDto, StateSnapshot};
@@ -176,6 +179,15 @@ pub async fn config_describe(
 /// `mcp/list` — read-only MCP server inventory as the engine sees it.
 pub async fn mcp_list(connection: &Connection) -> Result<McpListResult, ClientError> {
     fetch(connection, method::MCP_LIST, Some(json!({}))).await
+}
+
+/// `mcp/attach` — give the running engine the tools of `server`; `None` takes them away.
+pub async fn mcp_attach(
+    connection: &Connection,
+    server: Option<McpAttachedServer>,
+) -> Result<McpAttachResult, ClientError> {
+    let params = serde_json::to_value(McpAttachParams { server }).map_err(ClientError::Serde)?;
+    fetch(connection, method::MCP_ATTACH, Some(params)).await
 }
 
 /// `mcp/auth` — sign in to (or out of) one configured HTTP MCP server.

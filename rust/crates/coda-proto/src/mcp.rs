@@ -159,6 +159,52 @@ pub struct McpAuthActionResult {
     pub message: String,
 }
 
+/// `mcp/attach`: the server that the client gives to the running engine. There is one at a time: a new
+/// one takes the place of the last, and without `server` the last one goes. It is in no `.mcp.json`
+/// and not in `mcp/list`, and it goes with the engine.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct McpAttachParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<McpAttachedServer>,
+}
+
+/// A stdio server. The values are used as they are: no `${VAR}` and no `coda-secret:`.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct McpAttachedServer {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::HashMap<String, String>,
+}
+
+/// The values of `env` can be secrets.
+impl std::fmt::Debug for McpAttachedServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<_> = self.env.keys().collect();
+        f.debug_struct("McpAttachedServer").field("name", &self.name).field("env", &names).finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct McpAttachResult {
+    /// The engine has what was asked for. Otherwise it has no attached server.
+    pub ok: bool,
+    /// The names of the tools, as the model sees them.
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// Why it did not work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -306,6 +352,14 @@ mod tests {
         let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(|k| k.as_str()).collect();
         keys.sort_unstable();
         assert_eq!(keys, ["account", "expiresAtUnix", "lastError", "mode"]);
+    }
+
+    #[test]
+    fn the_debug_output_of_an_attached_server_has_no_secret() {
+        let server = serde_json::json!({ "name": "push", "command": "b", "env": { "TOKEN": "s3cret" } });
+        let params: McpAttachParams = serde_json::from_value(serde_json::json!({ "server": server })).unwrap();
+        let text = format!("{params:?}");
+        assert!(text.contains("TOKEN") && !text.contains("s3cret"), "{text}");
     }
 
     #[test]

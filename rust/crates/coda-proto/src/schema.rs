@@ -29,6 +29,8 @@ pub fn documents() -> BTreeMap<&'static str, Value> {
         ("ConfigSetResult.json", schemars::schema_for!(crate::config::ConfigSetResult).to_value()),
         ("McpListResult.json", schemars::schema_for!(crate::mcp::McpListResult).to_value()),
         ("McpAuthParams.json", schemars::schema_for!(crate::mcp::McpAuthParams).to_value()),
+        ("McpAttachParams.json", schemars::schema_for!(crate::mcp::McpAttachParams).to_value()),
+        ("McpAttachResult.json", schemars::schema_for!(crate::mcp::McpAttachResult).to_value()),
         ("McpAuthActionResult.json", schemars::schema_for!(crate::mcp::McpAuthActionResult).to_value()),
         ("InitializeParams.json", schemars::schema_for!(crate::messages::InitializeParams).to_value()),
         ("InitializeResult.json", schemars::schema_for!(crate::messages::InitializeResult).to_value()),

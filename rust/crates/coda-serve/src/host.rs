@@ -71,7 +71,7 @@ use crate::dispatch::{
     ServeBackend, SetEffortParams, SetGoalParams, SetModelParams, SetPermissionModeParams,
     SetSystemPromptParams, SteerParams,
 };
-use crate::dispatch::{AdjustEffortParams, McpAuthParams};
+use crate::dispatch::{AdjustEffortParams, McpAttachParams, McpAuthParams};
 use crate::prompts::{ImageAwareQuestion, PromptChannel, WirePermissionPrompt, WirePlanApprover, WireUserQuestion};
 use crate::mcp::McpBundle;
 use crate::session::Session;
@@ -1268,6 +1268,8 @@ pub struct ServeHost {
     /// Live MCP manager for connected servers; `None` when MCP is disabled or
     /// no servers are configured. Retained so the servers can be shut down.
     mcp_manager: Option<Arc<McpClientManager>>,
+    /// The client's own server, from `mcp/attach`.
+    attached: Arc<crate::attached::Attached>,
     /// MCP connection/config failures to surface to the user on `initialize`,
     /// once a client is listening. Drained when emitted.
     pending_mcp_notices: Mutex<Vec<String>>,
@@ -1617,6 +1619,9 @@ impl ServeHost {
 
         let mut registry =
             ToolRegistry::new(built_in_tools().into_iter().chain(mcp_tools).chain(plugin_tools));
+        // First, so that no server of the user's with the same name hides it.
+        let attached = Arc::new(crate::attached::Attached::default());
+        registry = registry.with_source(Arc::clone(&attached) as Arc<dyn coda_tool::ToolSource>);
         if let Some(manager) = &mcp_manager {
             registry = registry.with_source(manager.tool_source());
         }
@@ -1808,6 +1813,7 @@ impl ServeHost {
             session_start_fired: std::sync::atomic::AtomicBool::new(false),
             session_services: tokio::sync::Mutex::new(None),
             mcp_manager,
+            attached,
             pending_mcp_notices: Mutex::new(mcp_notices),
             pending_interrupt: Mutex::new(false),
             startup_provider_diagnostic: copilot_diagnostic,
@@ -4438,10 +4444,13 @@ impl ServeBackend for ServeHost {
         }
         // Shut down any connected MCP servers so child processes do not leak.
         let started = std::time::Instant::now();
-        let mcp_result = match &self.mcp_manager {
-            Some(manager) => manager.shutdown().await,
-            None => Ok(()),
+        let users = async {
+            match &self.mcp_manager {
+                Some(manager) => manager.shutdown().await,
+                None => Ok(()),
+            }
         };
+        let (mcp_result, ()) = tokio::join!(users, self.attached.shutdown());
         if let Some(ctx) = &self.diagnostics {
             ctx.record(coda_diagnostics::Event::ShutdownPhase {
                 phase: "integrations",
@@ -5843,6 +5852,10 @@ impl ServeBackend for ServeHost {
     async fn mcp_list(&self) -> Result<Value, RpcError> {
         let result = self.mcp_inventory().await;
         serde_json::to_value(&result).map_err(|e| RpcError::internal(e.to_string()))
+    }
+
+    async fn mcp_attach(&self, p: McpAttachParams) -> Result<Value, RpcError> {
+        serde_json::to_value(self.attached.replace(p.server).await).map_err(|e| RpcError::internal(e.to_string()))
     }
 
     /// `/mcp login|logout`. An unknown server or a failed sign-in is

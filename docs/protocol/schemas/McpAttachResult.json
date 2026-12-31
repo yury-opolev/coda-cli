@@ -1,0 +1,29 @@
+{
+  "type": "object",
+  "properties": {
+    "ok": {
+      "type": "boolean",
+      "description": "The engine has what was asked for. Otherwise it has no attached server."
+    },
+    "tools": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The names of the tools, as the model sees them.",
+      "default": []
+    },
+    "error": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Why it did not work."
+    }
+  },
+  "required": [
+    "ok"
+  ],
+  "title": "McpAttachResult",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

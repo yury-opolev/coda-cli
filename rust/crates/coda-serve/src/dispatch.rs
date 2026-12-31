@@ -14,7 +14,7 @@ pub use coda_proto::requests::{
     HooksInfoParams, HooksTrustParams, ForkParams, RewindParams, TaskIdParams, TaskSendParams, AskAsideParams,
     PrepareRestartParams,
 };
-pub use coda_proto::mcp::McpAuthParams;
+pub use coda_proto::mcp::{McpAttachParams, McpAuthParams};
 pub use coda_proto::plugins::{
     MarketplaceAddParams, MarketplaceIdParams, PluginApproveParams, PluginInstallParams,
     PluginNameParams, PluginUpdateParams,
@@ -543,6 +543,9 @@ pub trait ServeBackend: Send + Sync {
     /// A failed action is `ok: false` with a message; only a missing MCP
     /// manager is an RPC error.
     async fn mcp_auth(&self, p: McpAuthParams) -> Result<Value, RpcError>;
+    /// Give the engine the tools of the client's own server, or take them away. Requires
+    /// initialization. A server that does not start is `ok: false` with the reason.
+    async fn mcp_attach(&self, p: McpAttachParams) -> Result<Value, RpcError>;
     /// Non-destructive recovery of engine-owned user notifications (Stage 2
     /// `notify_user`). Public and valid before `initialize` (§ same
     /// discovery rationale as `session/getHistory`/`session/listSessions`).
@@ -779,6 +782,7 @@ pub async fn dispatch(
         }
         "mcp/list" => backend.mcp_list().await,
         "mcp/auth" => backend.mcp_auth(required(params)?).await,
+        "mcp/attach" => backend.mcp_attach(required(params)?).await,
         "session/pendingMessages" => {
             let mut p: PendingMessagesParams = optional_strict(params)?;
             p.normalise()?;
@@ -994,6 +998,9 @@ mod tests {
         }
         async fn mcp_auth(&self, p: McpAuthParams) -> Result<Value, RpcError> {
             Ok(json!({ "ok": true, "message": format!("{:?} {}", p.action, p.server) }))
+        }
+        async fn mcp_attach(&self, p: McpAttachParams) -> Result<Value, RpcError> {
+            Ok(json!({ "ok": true, "name": p.server.map(|server| server.name) }))
         }
         async fn session_list_tasks(&self, _p: ListTasksParams) -> Result<Value, RpcError> {
             Ok(json!({"sessionId": "test", "tasks": []}))
@@ -1217,6 +1224,9 @@ mod tests {
         }
         async fn mcp_auth(&self, p: McpAuthParams) -> Result<Value, RpcError> {
             self.0.mcp_auth(p).await
+        }
+        async fn mcp_attach(&self, p: McpAttachParams) -> Result<Value, RpcError> {
+            self.0.mcp_attach(p).await
         }
         async fn session_list_tasks(&self, p: ListTasksParams) -> Result<Value, RpcError> {
             self.0.session_list_tasks(p).await
@@ -1454,7 +1464,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_initialized_backend_passes_the_gate() {
-        for method in INITIALIZATION_GATED_METHODS {
+        // `mcp/attach` takes no field that it does not know; it has its own test.
+        for method in INITIALIZATION_GATED_METHODS.iter().filter(|method| **method != "mcp/attach") {
             let result =
                 dispatch(method, Some(json!({ "requestId": "req-x-1", "key": "model", "taskId": "task-0001", "text": "hi", "question": "q", "server": "s", "action": "login" })), &FakeBackend)
                     .await;
@@ -1475,6 +1486,22 @@ mod tests {
         let err = dispatch("mcp/auth", Some(json!({ "server": "docs", "action": "login" })), &UninitialisedBackend(FakeBackend))
             .await
             .unwrap_err();
+        assert_eq!(err.code, coda_proto::messages::error_code::NOT_INITIALIZED);
+    }
+
+    #[tokio::test]
+    async fn dispatches_mcp_attach_with_and_without_a_server() {
+        let server = json!({ "server": { "name": "push", "command": "bridge" } });
+        let r = dispatch("mcp/attach", Some(server.clone()), &FakeBackend).await.unwrap();
+        assert_eq!(r["name"], "push");
+        let r = dispatch("mcp/attach", Some(json!({})), &FakeBackend).await.unwrap();
+        assert_eq!(r["name"], Value::Null);
+        // A misspelled field must not read as "take the server away".
+        for params in [None, Some(json!({ "sever": {} })), Some(json!({ "server": { "name": "push" } }))] {
+            let err = dispatch("mcp/attach", params.clone(), &FakeBackend).await.unwrap_err();
+            assert_eq!(err.code, -32602, "{params:?}");
+        }
+        let err = dispatch("mcp/attach", Some(server), &UninitialisedBackend(FakeBackend)).await.unwrap_err();
         assert_eq!(err.code, coda_proto::messages::error_code::NOT_INITIALIZED);
     }
 
@@ -2015,6 +2042,9 @@ mod tests {
             Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn mcp_auth(&self, _p: McpAuthParams) -> Result<Value, RpcError> {
+            Err(RpcError { code: self.0, message: self.1.into(), data: None })
+        }
+        async fn mcp_attach(&self, _p: McpAttachParams) -> Result<Value, RpcError> {
             Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_list_tasks(&self, _p: ListTasksParams) -> Result<Value, RpcError> {

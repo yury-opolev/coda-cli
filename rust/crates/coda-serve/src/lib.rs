@@ -25,6 +25,7 @@
 pub mod aside;
 pub mod catalog;
 pub mod bus;
+mod attached;
 pub mod capabilities;
 pub mod config_api;
 pub mod dispatch;
