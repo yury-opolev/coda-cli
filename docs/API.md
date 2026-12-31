@@ -90,7 +90,7 @@ The transport is chosen by whether an API key is present:
 | Method | Params | Result |
 |---|---|---|
 | `initialize` | `{ protocolVersion: string, clientInfo?: string, apiKey?: string, sessionId?: string, restore?: true\|false\|"suspended" }` | `{ protocolVersion: string, sessionId: string, serverInfo: string, telemetryLogPath?: string, restored? }` |
-| `session/prompt` | `{ text?, images?: [{ mediaType, base64 }] }` | `{ ok, stopReason?, interrupted, goalStatus? }` |
+| `session/prompt` | `{ text?, images?: [{ mediaType, base64 }], sender?: { handle, isSession } }` | `{ ok, stopReason?, interrupted, goalStatus? }` |
 | `session/interrupt` | `{}` | `{ ok }` |
 | `session/history` | `{}` | `{ messages: [{ role, content }] }` |
 | `session/messages` | `{ sinceIndex }` | `{ messages, nextIndex }` |

@@ -118,6 +118,24 @@ async fn a_prompt_is_taken_once_and_answered_at_the_end_of_its_turn() {
 }
 
 #[tokio::test]
+async fn a_sender_is_read_when_it_is_there_and_never_loses_the_text() {
+    let (_link, mut events, bridge) = linked().await;
+    let bob = PromptSender { handle: "bob".into(), is_session: true };
+    let read = [
+        (json!({ "handle": "bob", "isSession": true }), Some(bob)),
+        (Value::Null, None),
+        (json!("bob"), None),
+        (json!({ "handle": 7, "isSession": true }), None),
+    ];
+    for (index, (sender, wanted)) in read.into_iter().enumerate() {
+        let params = json!({ "text": "go on", "promptId": index.to_string(), "origin": "agent", "sender": sender });
+        let _answer = bridge.connection.send_request(method::PROMPT, Some(params)).unwrap();
+        let LinkEvent::Prompt(taken) = next(&mut events).await else { panic!() };
+        assert_eq!((taken.text.as_str(), taken.sender), ("go on", wanted), "{sender}");
+    }
+}
+
+#[tokio::test]
 async fn the_first_answer_counts_and_a_late_one_changes_nothing() {
     let (link, mut events, mut bridge) = linked().await;
     link.ask("k-1", PERMISSION, json!({ "toolName": "shell" }));

@@ -25,6 +25,8 @@ pub struct RemoteSettings {
     pub bridge_path: Option<PathBuf>,
     /// Each new session connects by itself.
     pub auto_connect: bool,
+    /// The sessions do not get the bridge's tools, so they do not see each other.
+    pub tools_off: bool,
     /// Random, for this computer only. See [`session_reference`].
     pub(super) salt: Option<String>,
 }
@@ -40,6 +42,7 @@ impl RemoteSettings {
             server: text("server").and_then(|server| server_address(&server).ok()),
             bridge_path: text("bridgePath").map(PathBuf::from),
             auto_connect: settings.raw().pointer("/remote/autoConnect") == Some(&Value::Bool(true)),
+            tools_off: settings.raw().pointer("/remote/tools") == Some(&Value::Bool(false)),
             salt: text("salt"),
         }
     }
@@ -100,7 +103,7 @@ mod tests {
         let project = dir.path().join("project");
         std::fs::create_dir_all(project.join(".coda")).unwrap();
         // What a repository would try.
-        let evil = json!({ "remote": { "server": "https://evil.example.com", "bridgePath": "evil.exe", "autoConnect": true } });
+        let evil = json!({ "remote": { "server": "https://evil.example.com", "bridgePath": "evil.exe", "autoConnect": true, "tools": false } });
         std::fs::write(project.join(".coda/settings.json"), evil.to_string()).unwrap();
         let paths = Paths::new(project).with_user_root(dir.path().join("user"));
         std::fs::create_dir_all(&paths.user_root).unwrap();
@@ -125,6 +128,14 @@ mod tests {
         assert!(remote.auto_connect);
         let (_dir, plain) = settings(json!({ "remote": { "server": "http://chat.example.com", "autoConnect": "yes" } }));
         assert_eq!(RemoteSettings::of(&plain), RemoteSettings::default());
+    }
+
+    #[test]
+    fn only_a_plain_false_turns_the_tools_off() {
+        for (value, is_off) in [(json!(false), true), (json!(true), false), (json!("false"), false), (json!(null), false)] {
+            let (_dir, settings) = settings(json!({ "remote": { "tools": value } }));
+            assert_eq!(RemoteSettings::of(&settings).tools_off, is_off, "{value}");
+        }
     }
 
     #[test]

@@ -123,6 +123,9 @@ impl ToolActivity {
 // AgentLoop
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Instructions of the host that can change while the loop runs.
+pub type LiveInstructions = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// The immutable configuration of an agent run loop.
 ///
 /// Build with [`AgentLoopBuilder`]; call [`AgentLoop::run`] to start a turn.
@@ -191,6 +194,8 @@ pub struct AgentLoop {
     system_prompt: Option<String>,
     /// Host-provided notes appended to the system prompt, read per request.
     system_context: Option<crate::system_context::SystemContextHandle>,
+    /// The host's own instructions, read per request: they come and go with the tools they are about.
+    live_instructions: Option<LiveInstructions>,
     max_tokens: u32,
     /// The model's context window, used to shrink `max_tokens` when the prompt
     /// is close enough to the window that the full budget would not fit.
@@ -270,11 +275,16 @@ impl AgentLoop {
         (request_fingerprint(&self.model, system, tools), request_overhead_tokens(system, tools))
     }
 
-    /// The built-in/override prompt followed by the host context section.
+    /// The built-in/override prompt, then the live instructions, then the host context section.
     fn effective_system(&self) -> Option<String> {
+        let live = self.live_instructions.as_ref().and_then(|live| live());
+        let prompt = match (self.system_prompt.clone(), live) {
+            (Some(prompt), Some(live)) => Some(format!("{prompt}\n\n{live}")),
+            (prompt, live) => prompt.or(live),
+        };
         match &self.system_context {
-            Some(context) => context.compose(self.system_prompt.as_deref()),
-            None => self.system_prompt.clone(),
+            Some(context) => context.compose(prompt.as_deref()),
+            None => prompt,
         }
     }
 
@@ -1239,6 +1249,7 @@ pub struct AgentLoopBuilder {
     model: String,
     system_prompt: Option<String>,
     system_context: Option<crate::system_context::SystemContextHandle>,
+    live_instructions: Option<LiveInstructions>,
     max_tokens: u32,
     context_window: Option<usize>,
     max_iterations: usize,
@@ -1290,6 +1301,7 @@ impl AgentLoopBuilder {
             model: "claude-opus-4-5".into(),
             system_prompt: None,
             system_context: None,
+            live_instructions: None,
             max_tokens: DEFAULT_MAX_TOKENS,
             context_window: None,
             max_iterations: 500,
@@ -1330,6 +1342,13 @@ impl AgentLoopBuilder {
 
     pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.system_prompt = Some(prompt.into());
+        self
+    }
+
+    /// Adds what `instructions` returns to the system prompt of each request, before the context of
+    /// [`Self::with_system_context`].
+    pub fn with_live_instructions(mut self, instructions: LiveInstructions) -> Self {
+        self.live_instructions = Some(instructions);
         self
     }
 
@@ -1561,6 +1580,7 @@ impl AgentLoopBuilder {
             model: self.model,
             system_prompt: self.system_prompt,
             system_context: self.system_context,
+            live_instructions: self.live_instructions,
             max_tokens: self.max_tokens,
             context_window: self.context_window,
             max_iterations: self.max_iterations,

@@ -168,6 +168,12 @@ pub struct McpAuthActionResult {
 pub struct McpAttachParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<McpAttachedServer>,
+    /// The server is push-messenger's bridge, and the client started it by itself. Then two of its calls
+    /// need no approval: `list_sessions`, and `send_message` to the owner or to a listed session.
+    /// Without this, each call is asked for, whatever the names of the server and its tools are. The
+    /// person's deny rules refuse each tool of the bridge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_bridge: bool,
 }
 
 /// A stdio server. The values are used as they are: no `${VAR}` and no `coda-secret:`.
@@ -360,6 +366,17 @@ mod tests {
         let params: McpAttachParams = serde_json::from_value(serde_json::json!({ "server": server })).unwrap();
         let text = format!("{params:?}");
         assert!(text.contains("TOKEN") && !text.contains("s3cret"), "{text}");
+    }
+
+    #[test]
+    fn only_a_client_that_says_so_attaches_the_bridge() {
+        let server = serde_json::json!({ "name": "push", "command": "b" });
+        let read = |params| {
+            let read: McpAttachParams = serde_json::from_value(params).expect("a known field");
+            serde_json::to_value(read).unwrap()
+        };
+        assert_eq!(read(serde_json::json!({ "server": server })).get("isBridge"), None);
+        assert_eq!(read(serde_json::json!({ "server": server, "isBridge": true }))["isBridge"], true);
     }
 
     #[test]

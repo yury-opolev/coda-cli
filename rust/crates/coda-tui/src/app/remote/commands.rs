@@ -35,6 +35,7 @@ struct Ready {
     server: String,
     bridge: PathBuf,
     reference: String,
+    takes_tools: bool,
 }
 
 /// Reads the settings, and keeps the random value of the first start.
@@ -45,7 +46,7 @@ fn ready(paths: &Paths, session: &str) -> Result<Ready, String> {
     let bridge = find(&remote)?;
     let reference = remote.reference(&mut settings, session);
     settings.save().map_err(unreadable)?;
-    Ok(Ready { server, bridge, reference })
+    Ok(Ready { server, bridge, reference, takes_tools: !remote.tools_off })
 }
 
 fn unreadable(error: ConfigError) -> String {
@@ -251,7 +252,7 @@ impl App {
             images: self.view.steering_images_capable(),
         };
         match Link::start(&ready.bridge, &ready.server, &hello) {
-            Ok((link, events)) => self.remote_begins(link, events),
+            Ok((link, events)) => self.remote_begins(link, events, ready.takes_tools),
             Err(_) => self.notice(bridge::explain("cannot_start"), NoticeLevel::Warning),
         }
     }
@@ -328,6 +329,23 @@ mod tests {
             assert!(harness.app.remote_status().is_none());
             harness.app.cmd_remote_control("yes").await;
             assert_eq!(harness.app.remote_status(), Some("remote: connecting"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_user_turns_the_tools_off_and_a_project_cannot() {
+        for (is_users, takes_tools) in [(true, false), (false, true)] {
+            let mut settings = with_program(Some("https://chat.example.com"));
+            let off = json!({ "remote": { "tools": false } });
+            if is_users {
+                settings["remote"]["tools"] = json!(false);
+            }
+            let (_dir, mut harness) = session(settings, "default");
+            let project = harness.app.paths.project_root.join(".coda");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("settings.json"), if is_users { json!({}) } else { off }.to_string()).unwrap();
+            harness.app.cmd_remote_control("").await;
+            assert_eq!(harness.app.remote.active.as_ref().unwrap().takes_tools, takes_tools);
         }
     }
 

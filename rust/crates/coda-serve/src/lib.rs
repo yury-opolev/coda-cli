@@ -12,6 +12,7 @@
 //! - `history`    — UI-safe projection of `coda_llm::Message` (Stage D)
 //! - `config_api` — `config/describe` / `config/set` (Stage D)
 //! - `mcp_list`   — read-only, secret-free `mcp/list` (Stage D)
+//! - `talk`       — messages to the person's other sessions, and when they need no approval
 //! - `turn_scope` — which API turn a unit of execution belongs to
 //! - `transport`  — stdio read/write loop
 //! - `session`    — per-session state
@@ -47,6 +48,7 @@ pub mod skills;
 mod startup_progress;
 pub mod state;
 pub mod state_sink;
+mod talk;
 pub mod task_events;
 pub mod transport;
 pub mod turn_scope;

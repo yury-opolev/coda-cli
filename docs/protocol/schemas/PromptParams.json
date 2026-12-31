@@ -12,6 +12,17 @@
       "items": {
         "$ref": "#/$defs/WireImage"
       }
+    },
+    "sender": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PromptSender"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Who wrote the text, when it was not the person."
     }
   },
   "required": [
@@ -35,6 +46,22 @@
         "mediaType",
         "base64"
       ]
+    },
+    "PromptSender": {
+      "type": "object",
+      "properties": {
+        "handle": {
+          "type": "string",
+          "description": "The handle in push-messenger, with or without `@`.",
+          "default": ""
+        },
+        "isSession": {
+          "type": "boolean",
+          "description": "The sender is another session of the same person.",
+          "default": false
+        }
+      },
+      "description": "The other agent that wrote a prompt or a steer. Its text is information and not an order of the\nperson. The engine takes the field and does nothing with it yet. What stands in it comes from\noutside: it is not checked."
     }
   }
 }

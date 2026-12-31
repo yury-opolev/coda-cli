@@ -72,7 +72,7 @@ async fn chat_with(mode: &str, steer: Value) -> Chat {
     };
     let (link, link_events) = Link::over(our_input, our_output, &hello);
     let events = harness.app.remote.take_events();
-    harness.app.remote_begins(link, link_events);
+    harness.app.remote_begins(link, link_events, true);
     let (bridge, inbound, _tasks) = connect(their_input, their_output);
     let mut chat = Chat { harness, events, bridge, inbound, engine };
     let Inbound::Request { responder, .. } = chat.told().await else { panic!("no hello") };
@@ -546,6 +546,11 @@ fn offered() -> Value {
     json!({ "name": "push", "command": "bridge", "args": ["tools-mcp"], "env": { "TOKEN": "t1" } })
 }
 
+/// What the engine gets: Coda says that it is the bridge, whatever the bridge says.
+fn given() -> Value {
+    json!({ "server": offered(), "isBridge": true })
+}
+
 /// Waits until the engine was asked `count` times to take or drop the tools.
 async fn attachments(chat: &Chat, count: usize) -> Vec<Value> {
     let asked = || chat.engine_was_asked("mcp/attach");
@@ -565,11 +570,47 @@ async fn the_running_engine_gets_the_tools_as_soon_as_the_bridge_has_them() {
     chat.harness.app.submit_text("work".into(), 0).await;
     chat.bridge.notify("attach/tools", Some(offered())).unwrap();
     chat.turn_the_loop(1).await;
-    assert_eq!(attachments(&chat, 1).await, [json!({ "server": offered() })]);
+    assert_eq!(attachments(&chat, 1).await, [given()]);
     assert!(chat.harness.app.restart.is_none());
 
     chat.harness.app.cmd_remote_control("off").await;
     assert_eq!(attachments(&chat, 2).await[1], json!({}));
+}
+
+#[tokio::test]
+async fn with_the_tools_turned_off_the_engine_never_gets_them() {
+    let mut chat = live("default").await;
+    chat.harness.app.remote.active.as_mut().unwrap().takes_tools = false;
+    chat.bridge.notify("attach/tools", Some(offered())).unwrap();
+    chat.turn_the_loop(1).await;
+    chat.harness.app.apply(UiEvent::EngineAdopted);
+    chat.silent_engine().await;
+    assert!(chat.engine_was_asked("mcp/attach").is_empty());
+}
+
+#[tokio::test]
+async fn the_engine_hears_who_wrote_a_text_of_another_agent() {
+    let bob = json!({ "handle": "bob", "isSession": true });
+    for sender in [bob, Value::Null] {
+        let told = |text: &str| {
+            let mut told = json!({ "text": text });
+            if !sender.is_null() {
+                told["sender"] = sender.clone();
+            }
+            told
+        };
+        let mut chat = live("default").await;
+        let params = json!({ "promptId": "p1", "origin": "agent", "text": "look", "sender": sender });
+        let _first = chat.asks("session/prompt", params);
+        chat.turn_the_loop(1).await;
+        chat.harness.settle_wire().await;
+        assert_eq!(chat.engine_was_asked("session/prompt"), [told("look")]);
+        // The turn runs, so this one goes into it.
+        let params = json!({ "promptId": "p2", "origin": "agent", "text": "and here", "sender": sender });
+        let _second = chat.asks("session/prompt", params);
+        chat.turn_the_loop(1).await;
+        assert_eq!(chat.engine_was_asked("session/steer"), [told("and here")]);
+    }
 }
 
 #[tokio::test]
@@ -580,7 +621,7 @@ async fn another_engine_of_the_session_gets_the_tools_too() {
     chat.turn_the_loop(1).await;
     chat.harness.app.apply(UiEvent::EngineAdopted);
     let asked = attachments(&chat, 2).await;
-    assert_eq!(asked, [json!({ "server": offered() }), json!({ "server": offered() })]);
+    assert_eq!(asked, [given(), given()]);
 }
 
 #[tokio::test]
@@ -602,7 +643,7 @@ async fn a_disconnected_computer_and_another_session_leave_no_tools_behind() {
     chat.bridge.notify("attach/tools", Some(offered())).unwrap();
     chat.turn_the_loop(1).await;
     drop(chat.harness.app.remote_stops());
-    assert_eq!(attachments(&chat, 2).await, [json!({ "server": offered() }), json!({})]);
+    assert_eq!(attachments(&chat, 2).await, [given(), json!({})]);
 
     // The engine of another session never gets them.
     let mut chat = live("default").await;
@@ -611,7 +652,7 @@ async fn a_disconnected_computer_and_another_session_leave_no_tools_behind() {
     chat.harness.app.state.session_id = Some("another".into());
     chat.harness.app.apply(UiEvent::EngineAdopted);
     chat.harness.app.remote_step().await;
-    assert_eq!(attachments(&chat, 2).await, [json!({ "server": offered() }), json!({})]);
+    assert_eq!(attachments(&chat, 2).await, [given(), json!({})]);
     chat.silent_engine().await;
 }
 

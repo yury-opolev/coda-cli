@@ -123,6 +123,7 @@ impl App {
         let params = match serde_json::to_value(messages::PromptParams {
             text: Some(text.clone()),
             images,
+            sender: None,
         }) {
             Ok(params) => params,
             Err(error) => {

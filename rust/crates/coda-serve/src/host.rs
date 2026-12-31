@@ -72,6 +72,7 @@ use crate::dispatch::{
     SetSystemPromptParams, SteerParams,
 };
 use crate::dispatch::{AdjustEffortParams, McpAttachParams, McpAuthParams};
+use crate::talk::TalkPermission;
 use crate::prompts::{ImageAwareQuestion, PromptChannel, WirePermissionPrompt, WirePlanApprover, WireUserQuestion};
 use crate::mcp::McpBundle;
 use crate::session::Session;
@@ -1113,6 +1114,8 @@ pub struct ServeHost {
     runtime: Arc<Mutex<RuntimeConfig>>,
     tools: Arc<ToolRegistry>,
     permission_prompt: Arc<dyn PermissionPrompt>,
+    /// The person's own deny rules, for the tools of the attached bridge.
+    deny_rules: Arc<coda_agent::PermissionRuleStore>,
     /// The live permission mode, shared with the prompt above so a change here
     /// is observed by the next tool decision without restarting the engine.
     permission_mode: Arc<PermissionModeState>,
@@ -1548,6 +1551,9 @@ impl ServeHost {
         let permission_prompt: Arc<dyn PermissionPrompt> = Arc::new(
             ModePermissionPrompt::new_with_state(Arc::clone(&permission_mode), Some(wire_perm)),
         );
+        // Subagents and scheduled runs have this one: the deny rules hold for them too.
+        let deny_rules = crate::talk::deny_rules(&load_settings_value());
+        let permission_prompt = TalkPermission::for_all(&permission_mode, &deny_rules, permission_prompt);
         let user_question = Arc::new(WireUserQuestion { channel: Arc::clone(&prompt_channel) });
         let plan_approver = Arc::new(WirePlanApprover { channel: Arc::clone(&prompt_channel) });
 
@@ -1772,6 +1778,7 @@ impl ServeHost {
             runtime: Arc::new(Mutex::new(startup_runtime)),
             tools,
             permission_prompt,
+            deny_rules,
             permission_mode,
             user_question,
             plan_approver,
@@ -2843,6 +2850,11 @@ impl ServeHost {
         if let Some(svc) = self.session_services.lock().await.as_ref() {
             svc.schedule_runtime.pause_launches(paused);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deny_rules(&self) -> &Arc<coda_agent::PermissionRuleStore> {
+        &self.deny_rules
     }
 
     fn turn_is_active(&self) -> bool {
@@ -5855,7 +5867,7 @@ impl ServeBackend for ServeHost {
     }
 
     async fn mcp_attach(&self, p: McpAttachParams) -> Result<Value, RpcError> {
-        serde_json::to_value(self.attached.replace(p.server).await).map_err(|e| RpcError::internal(e.to_string()))
+        serde_json::to_value(self.attached.replace(p).await).map_err(|e| RpcError::internal(e.to_string()))
     }
 
     /// `/mcp login|logout`. An unknown server or a failed sign-in is
@@ -6948,6 +6960,8 @@ impl ServeHost {
             }
             None => Arc::clone(&self.permission_prompt),
         };
+        let permission_prompt = TalkPermission::for_main(&self.permission_mode, &self.deny_rules, permission_prompt);
+        let attached = Arc::clone(&self.attached);
 
         // A requested tier (saved or resumed) can only apply once the model's
         // tiers are known. Headless runs never list models, so discover them
@@ -7022,6 +7036,7 @@ impl ServeHost {
         .with_outage_policy(Arc::clone(&self.outage_policy))
         .with_main_context()
         .with_system_context(self.system_context.clone())
+        .with_live_instructions(Arc::new(move || attached.instructions()))
         .with_hook_runner(Arc::clone(&services.hook_runner))
         // Auto-compaction. Without these two the service is `None` for the
         // whole life of the process, so *no* compaction ever fired — not
