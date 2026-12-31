@@ -62,6 +62,14 @@
       ],
       "description": "Present when the client asked for `restore`.",
       "default": null
+    },
+    "sessionName": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The name of the resumed session, when it has one.",
+      "default": null
     }
   },
   "required": [

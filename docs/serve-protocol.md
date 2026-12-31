@@ -317,12 +317,37 @@ prompt. Each note is a block under a key.
   of effective prompts (`systemPrompt` in the session audit) does contain it, as it records
   the prompt actually sent.
 
+### The name of a session (Rust) — `session.name` capability
+
+A person can give the session a name.
+
+```jsonc
+// request (requires `initialize`)
+{ "method": "session/setName", "params": { "sessionId": "<active session id>", "name": "Release notes" } }
+// result: the name as it is kept
+{ "ok": true, "name": "Release notes" }
+```
+
+- **Capability:** `initialize` → `capabilities["session.name"]` is `{ "supported": true }`. An older engine omits it.
+- **Rules:** 1 to 60 characters. The name is trimmed, and there is one space between its words. Control characters,
+  line breaks, and characters that change the direction or are invisible are refused (`-32602`, one line), and
+  nothing changes. `sessionId` must be the engine's active session id, otherwise `-32002`. Names need not be unique.
+- **Who names a session:** only the person. No tool of the model does it and no setting. A client must not send a
+  text of the model, of a project or of another session here.
+- **Where it is kept:** in the session file (`name` in `.coda/sessions/<id>.json`). Before the first prompt there is
+  no file: the first save writes the name, also after a [planned restart](#planned-restart-rust). When the file is
+  there and cannot be written, the answer is an error (`-32603`), and the old name stays.
+  `session/fork` does not copy it. An exported bundle has it (`name`), and `session/import` keeps it. A name from
+  a file or a bundle is checked by the same rules. A wrong one is left out.
+- **Where to read it:** `sessionName` in the answer of `initialize`, when the resumed session has a name, and `name`
+  in `session/listSessions`. Without a name the field is missing.
+
 ### Rich history, interaction and configuration (Rust)
 
 | Method | Params | Result |
 |---|---|---|
 | `session/getHistory` | `{ sessionId?, historyEpoch?, expectedHistoryLength?, engineInstanceId?, sinceIndex?, limit?, includeLive? }` | `{ sessionId, engineInstanceId, isLiveSession, historyEpoch?, cursor?, historyLength, entries[], nextIndex, totalKnown, truncated, liveEntries?, liveTruncated?, liveOmittedBytes? }` |
-| `session/listSessions` | `{ limit? }` | `{ sessions: [{ sessionId, createdUtc, messageCount, preview, previewTruncated, isCurrent }], totalKnown, truncated }` |
+| `session/listSessions` | `{ limit? }` | `{ sessions: [{ sessionId, createdUtc, messageCount, preview, previewTruncated, isCurrent, name? }], totalKnown, truncated }` |
 | `session/listTasks` | `{ statusFilter? }` | `{ sessionId, tasks: [{ id, parentId, kind, title?, description, status, mode, outputTail, report, suspendRequested? }] }` |
 | `session/getPendingRequests` | `{}` | `{ requests: PendingRequest[], engineInstanceId }` |
 | `session/resolveRequest` | `{ requestId, outcome }` | `{ ok, state, requestId, outcome }` |

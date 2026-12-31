@@ -428,6 +428,7 @@ impl App {
         if !session_id.is_empty() {
             self.state.session_id = Some(session_id);
         }
+        self.state.named = super::remote::named_by(&initialize);
         self.engine_log_path = initialize.telemetry_log_path;
         self.header_id_selected = false;
         self.selection.clear();

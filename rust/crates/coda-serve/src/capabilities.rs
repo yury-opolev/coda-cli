@@ -43,6 +43,8 @@ pub fn capability_catalog() -> HashMap<String, CapabilityEntry> {
     // `session/setSystemContext` and `initialize.systemContext`: keyed,
     // host-provided blocks appended to the system prompt.
     m.insert(coda_proto::messages::SYSTEM_CONTEXT_CAPABILITY.into(), CapabilityEntry::supported());
+    // `session/setName`, and `sessionName` and `name` in what the engine answers.
+    m.insert(coda_proto::messages::SESSION_NAME_CAPABILITY.into(), CapabilityEntry::supported());
     m.insert("tools.stableIds".into(), CapabilityEntry::supported());
 
     // ── Stage D: wired and tested in this pass ────────────────────────────

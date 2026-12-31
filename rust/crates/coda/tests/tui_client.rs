@@ -276,6 +276,39 @@ async fn the_handshake_negotiates_the_state_contract_and_seeds_the_fence() {
 }
 
 #[tokio::test]
+async fn a_name_stays_with_its_session_and_a_fork_starts_without_one() {
+    let provider = scripted_provider(vec![text_turn("hi")]).await;
+    let sandbox = Sandbox::new();
+    let open = async |intent: SessionIntent, name: Option<&str>| {
+        let command = serve_command(&sandbox, &provider.endpoint);
+        let access = coda_tui::local::AccessMode::ApiOnly;
+        let theme = coda_render::Theme::default();
+        let (mut app, engine, inbound) =
+            coda_tui::app::App::boot(command, theme, &intent, access).await.expect("the engine starts");
+        if let Some(name) = name {
+            app.apply_cli_name(name).await;
+        }
+        (app.state().session_name().map(str::to_owned), engine, inbound)
+    };
+    // In a new session nothing is saved before the first prompt.
+    let (name, engine, mut inbound) = open(SessionIntent::New, Some("Release notes")).await;
+    assert_eq!(name.as_deref(), Some("Release notes"));
+    run_turn(&engine.connection(), &mut inbound, "hello").await;
+    let _ = engine.shutdown(Duration::from_secs(5)).await;
+
+    for (intent, given, expected) in [
+        (SessionIntent::Latest, None, Some("Release notes")),
+        (SessionIntent::Latest, Some("Shop"), Some("Shop")),
+        (SessionIntent::Latest, Some("a\nb"), Some("Shop")),
+        (SessionIntent::Fork(None), None, None),
+    ] {
+        let (name, engine, _inbound) = open(intent, given).await;
+        assert_eq!(name.as_deref(), expected);
+        let _ = engine.shutdown(Duration::from_secs(5)).await;
+    }
+}
+
+#[tokio::test]
 async fn a_resumed_session_renders_the_old_conversation_not_a_count() {
     // The failure this exists to prevent: a resume that reports "restored 4
     // messages" above an empty screen.

@@ -3096,6 +3096,7 @@ impl ServeHost {
             working_dir: self.working_dir.clone(),
             prepared_at: Utc::now(),
             reason: p.reason,
+            name: self.presentation.unsaved_name(&session_id),
             schedules: self
                 .schedule_store
                 .items()
@@ -4196,6 +4197,7 @@ impl ServeBackend for ServeHost {
         }
 
         let mut resumed = false;
+        let mut session_name = None;
         let mut restored_summary: Option<RestoredSummary> = None;
         let mut restart_to_apply = None;
         // The session is loaded (read only) before anything fallible runs,
@@ -4213,6 +4215,7 @@ impl ServeBackend for ServeHost {
             }
             let store = SessionTranscriptStore::new(&self.working_dir);
             let stored = store.load_session(req_id).await;
+            session_name = stored.as_ref().and_then(|stored| stored.name.clone());
             let valid_restart = matches!(restart, Some((_, RestartFileCheck::Valid(_))));
             // A valid restart file stands in for a missing transcript: the
             // session restarts empty under its id.
@@ -4312,6 +4315,10 @@ impl ServeBackend for ServeHost {
                             &file,
                             coda_boot::version(),
                         )));
+                        if let Some(name) = &file.name {
+                            self.presentation.restore_name(&req_id, name);
+                            session_name = Some(name.clone());
+                        }
                         restart_file = Some(file);
                     }
                     Err(error) => {
@@ -4412,6 +4419,7 @@ impl ServeBackend for ServeHost {
             event_cursor: self.engine_state.bus_ref().cursor(),
             capabilities: capability_catalog(),
             restored: restored_summary,
+            session_name,
         };
 
         // Surface any MCP connection/config failures now that a client is
@@ -4874,6 +4882,22 @@ impl ServeBackend for ServeHost {
             tracing::warn!(%error, "cannot persist the system context");
         }
         Ok(json!({ "ok": true, "keys": self.system_context.snapshot().keys() }))
+    }
+
+    async fn session_set_name(
+        &self,
+        p: coda_proto::requests::SetSessionNameParams,
+    ) -> Result<Value, RpcError> {
+        if p.session_id != self.active_session_id() {
+            return Err(RpcError::session_not_found());
+        }
+        let name = coda_proto::session_name(&p.name).map_err(RpcError::invalid_params)?;
+        self.presentation
+            .set_name(&p.session_id, &name)
+            .await
+            .map_err(|error| RpcError::internal(format!("cannot write the session file: {error}")))?;
+        serde_json::to_value(coda_proto::requests::SetSessionNameResult { ok: true, name })
+            .map_err(|e| RpcError::internal(e.to_string()))
     }
 
     async fn session_set_model(&self, p: SetModelParams) -> Result<Value, RpcError> {
@@ -20218,6 +20242,7 @@ mod tests {
                 working_dir: dir.display().to_string(),
                 prepared_at,
                 reason: None,
+                name: None,
                 schedules: Vec::new(),
                 messages: Vec::new(),
                 settings: Default::default(),
@@ -21032,6 +21057,170 @@ mod tests {
             );
             let snapshot = crate::restart::snapshot_messages(&host.message_bus, 0);
             assert_eq!(snapshot[0].presentation_item_id.as_deref(), Some("task:old-engine:task-00000001"));
+        }
+    }
+
+    mod session_name_tests {
+        use super::*;
+        use crate::dispatch::dispatch;
+        use coda_llm::anthropic::StreamEvent;
+
+        fn host_in(dir: &std::path::Path) -> Arc<ServeHost> {
+            let done = StreamEvent::Done { stop_reason: Some("end_turn".into()), usage: coda_llm::Usage::ZERO };
+            make_host_in_dir(dir.to_str().unwrap(), CapturingClient::new(vec![done]) as Arc<dyn LlmClient>)
+        }
+
+        async fn init(host: &Arc<ServeHost>, params: Value) -> Value {
+            dispatch("initialize", Some(params), host.as_ref()).await.unwrap()
+        }
+
+        async fn set(host: &Arc<ServeHost>, name: &str) -> Result<Value, RpcError> {
+            let params = json!({ "sessionId": host.active_session_id(), "name": name });
+            dispatch("session/setName", Some(params), host.as_ref()).await
+        }
+
+        async fn prompt(host: &Arc<ServeHost>) {
+            host.session_prompt(PromptParams { text: Some("hello".into()), images: None }).await.unwrap();
+        }
+
+        async fn stored(dir: &std::path::Path, id: &str) -> Option<String> {
+            SessionTranscriptStore::new(dir).load_session(id).await.expect("a transcript").name
+        }
+
+        #[tokio::test]
+        async fn a_name_before_the_first_prompt_is_saved_with_it_and_a_later_one_at_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let host = host_in(dir.path());
+            let greeting = init(&host, json!({})).await;
+            assert_eq!(greeting["capabilities"]["session.name"]["supported"], true);
+            assert!(greeting.get("sessionName").is_none());
+            let id = host.active_session_id();
+            assert_eq!(set(&host, "  Release   notes ").await.unwrap(), json!({ "ok": true, "name": "Release notes" }));
+            prompt(&host).await;
+            assert_eq!(stored(dir.path(), &id).await.as_deref(), Some("Release notes"));
+            set(&host, "Shop").await.unwrap();
+            assert_eq!(stored(dir.path(), &id).await.as_deref(), Some("Shop"));
+            prompt(&host).await;
+            assert_eq!(stored(dir.path(), &id).await.as_deref(), Some("Shop"));
+
+            let next = host_in(dir.path());
+            assert_eq!(init(&next, json!({ "sessionId": id })).await["sessionName"], "Shop");
+            let listed = next.session_list_sessions(ListSessionsParams::default()).await.unwrap();
+            assert_eq!(listed["sessions"][0]["name"], "Shop");
+        }
+
+        #[tokio::test]
+        async fn a_name_before_the_first_prompt_survives_a_planned_restart() {
+            for (written, read) in [
+                (None, Some("Release notes")), (Some(json!("Shop  two")), Some("Shop two")),
+                (Some(json!("a\u{202e}b")), None), (Some(json!("x".repeat(61))), None), (Some(json!(7)), None),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let host = host_in(dir.path());
+                init(&host, json!({})).await;
+                let id = host.active_session_id();
+                set(&host, "Release notes").await.unwrap();
+                let params = json!({ "drainTimeoutMs": 0 });
+                let ready = dispatch("session/prepareRestart", Some(params), host.as_ref()).await.unwrap();
+                let path = std::path::Path::new(ready["restartFile"].as_str().unwrap());
+                if let Some(written) = &written {
+                    let mut file: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                    file["name"] = written.clone();
+                    std::fs::write(path, file.to_string()).unwrap();
+                }
+                let next = host_in(dir.path());
+                let greeting = init(&next, json!({ "sessionId": id, "restore": true })).await;
+                assert_eq!(greeting["restored"]["applied"], true, "{greeting}");
+                assert_eq!(greeting["sessionName"].as_str(), read, "{written:?}");
+                assert_eq!(stored(dir.path(), &id).await.as_deref(), read);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_restart_file_leaves_a_saved_name_alone() {
+            let dir = tempfile::tempdir().unwrap();
+            let host = host_in(dir.path());
+            init(&host, json!({})).await;
+            let id = host.active_session_id();
+            prompt(&host).await;
+            set(&host, "Shop").await.unwrap();
+            let params = json!({ "drainTimeoutMs": 0 });
+            let ready = dispatch("session/prepareRestart", Some(params), host.as_ref()).await.unwrap();
+            let file = std::fs::read(ready["restartFile"].as_str().unwrap()).unwrap();
+            assert!(serde_json::from_slice::<Value>(&file).unwrap().get("name").is_none());
+            let next = host_in(dir.path());
+            assert_eq!(init(&next, json!({ "sessionId": id, "restore": true })).await["sessionName"], "Shop");
+            assert_eq!(stored(dir.path(), &id).await.as_deref(), Some("Shop"));
+        }
+
+        #[tokio::test]
+        async fn a_name_that_cannot_be_saved_is_an_error_and_the_old_one_stays() {
+            let dir = tempfile::tempdir().unwrap();
+            let host = host_in(dir.path());
+            init(&host, json!({})).await;
+            let id = host.active_session_id();
+            prompt(&host).await;
+            set(&host, "Shop").await.unwrap();
+            let path = SessionTranscriptStore::new(dir.path()).sessions_dir().join(format!("{id}.json"));
+            let aside = dir.path().join("aside");
+            std::fs::rename(&path, &aside).unwrap();
+            // It is there and cannot be read.
+            std::fs::create_dir(&path).unwrap();
+            let error = set(&host, "Lost").await.unwrap_err();
+            assert_eq!((error.code, error.message.lines().count()), (-32603, 1));
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(&aside, &path).unwrap();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // Another program has it open: it can be read and not be replaced.
+                let _open = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+                assert_eq!(set(&host, "Lost").await.unwrap_err().code, -32603);
+            }
+            assert_eq!(stored(dir.path(), &id).await.as_deref(), Some("Shop"));
+            prompt(&host).await;
+            assert_eq!(stored(dir.path(), &id).await.as_deref(), Some("Shop"));
+        }
+
+        #[tokio::test]
+        async fn a_wrong_name_or_session_changes_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let host = host_in(dir.path());
+            init(&host, json!({})).await;
+            set(&host, "Shop").await.unwrap();
+            for bad in ["", " ", "a\nb", "a\u{202e}b", "a\u{200b}b", &"x".repeat(61)] {
+                let error = set(&host, bad).await.unwrap_err();
+                assert_eq!(error.code, -32602, "{bad:?}");
+                assert_eq!(error.message.lines().count(), 1);
+            }
+            let other = json!({ "sessionId": "another", "name": "Mine" });
+            let error = dispatch("session/setName", Some(other), host.as_ref()).await.unwrap_err();
+            assert_eq!(error.code, RpcError::session_not_found().code);
+            prompt(&host).await;
+            assert_eq!(stored(dir.path(), &host.active_session_id()).await.as_deref(), Some("Shop"));
+        }
+
+        #[tokio::test]
+        async fn a_fork_has_no_name_until_it_gets_its_own() {
+            for has_prompt in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let host = host_in(dir.path());
+                init(&host, json!({})).await;
+                let first = host.active_session_id();
+                set(&host, "Shop").await.unwrap();
+                if has_prompt {
+                    prompt(&host).await;
+                }
+                dispatch("session/fork", Some(json!({})), host.as_ref()).await.unwrap();
+                let fork = host.active_session_id();
+                prompt(&host).await;
+                assert_eq!(stored(dir.path(), &fork).await, None);
+                set(&host, "Shop two").await.unwrap();
+                assert_eq!(stored(dir.path(), &fork).await.as_deref(), Some("Shop two"));
+                if has_prompt {
+                    assert_eq!(stored(dir.path(), &first).await.as_deref(), Some("Shop"));
+                }
+            }
         }
     }
 

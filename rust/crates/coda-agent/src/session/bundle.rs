@@ -10,6 +10,7 @@
 //!   "exportedUtc": "2024-01-01T00:00:00Z",
 //!   "id": "abc123456789",
 //!   "createdUtc": "...",
+//!   "name"?: "...",
 //!   "provider": "...",
 //!   "model": "...",
 //!   "auditAvailable": true,
@@ -33,7 +34,7 @@ use super::message_json::{
     deserialize_blocks, deserialize_origin, deserialize_tool_defs, serialize_blocks,
     serialize_origin, serialize_tool_defs,
 };
-use super::store::SessionTranscriptStore;
+use super::store::{name_of, SessionTranscriptStore};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Schema constants
@@ -54,6 +55,8 @@ pub struct SessionBundle {
     pub exported_utc: DateTime<Utc>,
     pub id: String,
     pub created_utc: DateTime<Utc>,
+    /// The name of the session, when it has one.
+    pub name: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub audit_available: bool,
@@ -146,6 +149,7 @@ impl SessionBundleService {
             exported_utc,
             id: session_id.to_owned(),
             created_utc,
+            name: stored.name,
             provider,
             model,
             audit_available,
@@ -237,6 +241,12 @@ impl SessionBundleService {
             .save(&target_id, &messages, bundle.system_prompt_override.as_deref())
             .await
             .map_err(|e| ImportError::Io(e.to_string()))?;
+        if let Some(name) = &bundle.name {
+            transcript_store
+                .save_name(&target_id, name)
+                .await
+                .map_err(|e| ImportError::Io(e.to_string()))?;
+        }
 
         // Replay audit turns verbatim.
         if !bundle.audit_turns.is_empty() {
@@ -324,6 +334,9 @@ fn serialize_bundle(bundle: &SessionBundle) -> Value {
     if let Some(ref sp) = bundle.system_prompt_override {
         root["systemPromptOverride"] = json!(sp);
     }
+    if let Some(name) = &bundle.name {
+        root["name"] = json!(name);
+    }
     root
 }
 
@@ -402,6 +415,7 @@ fn deserialize_bundle(root: &Value, schema: &str) -> Result<SessionBundle, Strin
         exported_utc,
         id,
         created_utc,
+        name: name_of(root),
         provider,
         model,
         audit_available,
@@ -691,5 +705,30 @@ mod tests {
             !sessions_dir.exists(),
             "a rejected bundle must never create the sessions directory"
         );
+    }
+
+    #[tokio::test]
+    async fn a_name_goes_with_the_bundle_and_a_wrong_one_is_left_out() {
+        let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let id = "abc123456789";
+        let store = SessionTranscriptStore::new(from.path());
+        store.save(id, &[Message::user("hi")], None).await.unwrap();
+        store.save_name(id, "Release notes").await.unwrap();
+        let service = SessionBundleService::new(from.path(), "0.1.0");
+        let bundle = service.export(id, Utc::now()).await.unwrap();
+        let path = from.path().join("bundle.json");
+        service.write_bundle(&bundle, &path, false).await.unwrap();
+        let import = SessionBundleService::new(to.path(), "0.1.0");
+        let name = async |id: &str| SessionTranscriptStore::new(to.path()).load_session(id).await.unwrap().name;
+        let first = import.import_bundle(&path).await.unwrap();
+        assert_eq!(name(&first).await.as_deref(), Some("Release notes"));
+
+        let mut root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for wrong in [json!("a\u{202e}b"), json!("a\nb"), json!("x".repeat(61)), json!(["a"])] {
+            root["name"] = wrong.clone();
+            std::fs::write(&path, root.to_string()).unwrap();
+            let id = import.import_bundle(&path).await.unwrap();
+            assert_eq!(name(&id).await, None, "{wrong}");
+        }
     }
 }

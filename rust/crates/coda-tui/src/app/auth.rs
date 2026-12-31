@@ -860,7 +860,16 @@ impl App {
                 self.auth.booting = None;
                 match *result {
                     Ok(booted) => {
+                        let session = self.state.session_id.clone();
+                        let name = self.state.session_name().map(str::to_owned);
                         self.adopt_engine(booted);
+                        // A session without a prompt was never saved: for the person the new one
+                        // is the same.
+                        if let Some(name) = name.filter(|_| self.state.session_id != session) {
+                            if self.state.session_name().is_none() {
+                                self.name_session(name, false).await;
+                            }
+                        }
                         self.notice(
                             "Connected. Reading the provider, model and effort back from the \
                              new engine.",
@@ -1435,6 +1444,7 @@ mod lifecycle {
                 event_cursor: Some(0),
                 capabilities: None,
                 restored: None,
+                session_name: None,
             },
             session_id: "resumed-session".into(),
             forked_from: None,
@@ -2612,6 +2622,23 @@ mod lifecycle {
             "the adopted engine was never asked anything: {:?}",
             asked.lock().expect("wire")
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_adopted_session_has_the_name_of_its_file_and_a_new_one_keeps_what_the_person_gave() {
+        for (from_file, name) in [(Some("Shop"), "Shop"), (Some("a\u{202e}b"), "Mine"), (None, "Mine")] {
+            let mut fixture = Fixture::new(Provider::Models, false).await;
+            let app = &mut fixture.harness.app;
+            app.state.named = app.state.session_id.clone().map(|id| (id, "Mine".to_owned()));
+            let (mut booted, _tasks, asked) = fake_booted().await;
+            booted.initialize.session_name = from_file.map(str::to_owned);
+            let generation = app.auth.flow.generation();
+            app.on_auth_event(AuthEvent::Booted { generation, result: Box::new(Ok(booted)) }).await;
+            assert_eq!(app.state.session_name(), Some(name));
+            let is_set = asked.lock().unwrap().iter().any(|method| method == "session/setName");
+            assert_eq!(is_set, name == "Mine", "{from_file:?}");
+        }
     }
 
     #[cfg(windows)]

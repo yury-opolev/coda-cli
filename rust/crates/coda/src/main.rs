@@ -121,6 +121,11 @@ struct InteractiveArgs {
     #[arg(long, short = 'f', value_name = "ID", num_args = 0..=1)]
     fork: Option<Option<String>>,
 
+    /// Name this session: 1 to 60 characters. A resumed session gets this name, and with --fork the
+    /// new one does. push-messenger shows it when you connect the session.
+    #[arg(long, value_name = "NAME")]
+    name: Option<String>,
+
     /// Initial reasoning-effort level: low, medium, high, xhigh, or max.
     ///
     /// Applied as a session-only override; does not persist to settings. The
@@ -689,6 +694,9 @@ async fn apply_startup_options(
         )
         .await?;
     }
+    if let Some(ref name) = args.name {
+        app.apply_cli_name(name).await;
+    }
     if let Some(ref prompt) = system_prompt {
         app.apply_cli_system_prompt(prompt).await?;
     }
@@ -1121,6 +1129,21 @@ mod tests {
             SessionIntent::from_flags(args.continue_latest, args.resume, args.fork),
             SessionIntent::Resume("abc123".into())
         );
+    }
+
+    #[test]
+    fn a_name_goes_with_each_way_to_open_a_session() {
+        for flags in [&[][..], &["--resume"], &["--resume", "abc123"], &["--continue"], &["--fork"]] {
+            let plain = interactive(flags);
+            let named = interactive(&[flags, &["--name", "Release notes"]].concat());
+            assert_eq!(named.name.as_deref(), Some("Release notes"));
+            assert_eq!(
+                SessionIntent::from_flags(named.continue_latest, named.resume, named.fork),
+                SessionIntent::from_flags(plain.continue_latest, plain.resume, plain.fork),
+            );
+        }
+        // Refused in the session, with one line.
+        assert_eq!(interactive(&["--name", ""]).name.as_deref(), Some(""));
     }
 
     #[test]

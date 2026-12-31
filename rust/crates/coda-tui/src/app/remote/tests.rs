@@ -4,11 +4,12 @@ use coda_client::{connect, Connection, Inbound};
 use tokio::io::duplex;
 
 use super::*;
-use crate::app::serve::tests::{app_with, notices, snapshot_value, Harness};
+use crate::app::serve::tests::{app_answering, notices, snapshot_value, Harness};
 use crate::local::AccessMode;
 use crate::remote::link::Hello;
 
 mod gate;
+mod names;
 
 /// The session, and the bridge at the other end.
 struct Chat {
@@ -30,6 +31,9 @@ pub(super) fn snapshot(mode: &str) -> Value {
     state["config"]["next"]["permissionMode"] = json!(mode);
     state
 }
+
+/// A name that the engine cannot save.
+const UNSAVED: &str = "Unsaved";
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -55,9 +59,12 @@ async fn chat_on(greeting: Value, mode: &str, steer: Value) -> Chat {
     let engine = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&engine);
     let engine_mode = Mutex::new(mode.to_owned());
-    let mut harness = app_with(AccessMode::TrustedLocal, move |method, params| {
+    let mut harness = app_answering(AccessMode::TrustedLocal, move |method, params| {
         seen.lock().unwrap().push((method.to_owned(), params.clone()));
-        match method {
+        if method == "session/setName" && params["name"] == UNSAVED {
+            return Err((-32603, "the disk is full".to_owned()));
+        }
+        Ok(match method {
             "session/getHistory" => history(),
             // Each accepted text has its own number.
             "session/steer" if steer["messageId"].is_string() => {
@@ -80,7 +87,7 @@ async fn chat_on(greeting: Value, mode: &str, steer: Value) -> Chat {
                 json!({ "ok": true })
             }
             _ => json!({ "ok": true }),
-        }
+        })
     });
     let home = tempfile::tempdir().unwrap();
     harness.app.paths = crate::config::Paths::new(home.path().join("shop")).with_user_root(home.path());

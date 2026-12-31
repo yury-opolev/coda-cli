@@ -394,6 +394,7 @@ pub(crate) mod tests {
             preview: "hello".into(),
             preview_truncated: false,
             is_current: false,
+            name: None,
         }
     }
 

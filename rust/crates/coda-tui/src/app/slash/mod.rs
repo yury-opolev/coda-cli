@@ -103,6 +103,7 @@ impl App {
             "import" => self.cmd_import(&invocation).await,
             "remote-setup" => self.cmd_remote_setup(&invocation.args).await,
             "remote-control" => self.cmd_remote_control(&invocation.args).await,
+            "remote-rename" => self.cmd_remote_rename(&invocation.args).await,
             "remote-clean" => self.cmd_remote_clean(&invocation.args).await,
             _ if spec.scope == Scope::Engine => self.run_engine_command(spec, invocation).await,
             _ => self.notice(

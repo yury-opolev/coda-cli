@@ -298,6 +298,9 @@ pub struct SessionSummaryDto {
     pub preview_truncated: bool,
     /// `true` for the session this engine is currently running.
     pub is_current: bool,
+    /// The name that the person gave the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
