@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Bounded, privacy-safe operational diagnostics: a typed JSONL writer and scoped async context. Deliberately dependency-free of coda-auth/coda-agent so it stays a leaf."
 
+[lib]
+# A doc test cannot have the guard of coda-test-home.
+doctest = false
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
@@ -16,5 +20,6 @@ tokio.workspace = true
 fs2.workspace = true
 
 [dev-dependencies]
+coda-test-home.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["rt", "macros", "time"] }

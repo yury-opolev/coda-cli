@@ -6,6 +6,8 @@
 //! whole document, keeps it, and writes it back later: everything anyone else
 //! changed in between is reverted, silently.
 
+coda_test_home::guard!();
+
 use std::sync::Arc;
 
 use coda_auth::service::{AuthSettings, AuthSettingsPatch, AuthSettingsPort};

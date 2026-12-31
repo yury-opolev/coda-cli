@@ -307,14 +307,19 @@ mod tests {
     /// Compatibility check against a real installation.
     ///
     /// **Manual only.** It reads the developer's own credential store, so it
-    /// is never part of an ordinary run; execute it deliberately with
+    /// is never part of an ordinary run. Name your home folder in
+    /// `CODA_TEST_REAL_HOME` and execute it deliberately with
     /// `cargo test -p coda-auth the_real_c_sharp_credential -- --ignored`.
     /// The hermetic version of this guarantee is the known-answer fixture in
     /// `tests/store_behaviour.rs`.
     #[cfg(windows)]
-    #[ignore = "reads the developer's real credential store; run manually"]
+    #[ignore = "reads a real credential store; see CODA_TEST_REAL_HOME in rust/README.md"]
     #[tokio::test]
     async fn the_real_c_sharp_credential_is_readable_when_present() {
+        let test = "store::dpapi::tests::the_real_c_sharp_credential_is_readable_when_present";
+        if !coda_test_home::runs_with_real_home(test) {
+            return;
+        }
         let store = DpapiStore::default_location();
         if !store.contains("llmauth:github-copilot") {
             eprintln!("skipping: no C# Copilot credential on this machine");

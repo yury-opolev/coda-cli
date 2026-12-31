@@ -5,6 +5,8 @@
 //! all, or with a credential for one account and a `defaultProvider` naming
 //! another.
 
+coda_test_home::guard!();
+
 use std::sync::Arc;
 
 use async_trait::async_trait;

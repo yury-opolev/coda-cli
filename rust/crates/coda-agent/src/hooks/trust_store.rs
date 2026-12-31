@@ -85,19 +85,19 @@ pub struct FileTrustStore {
 }
 
 impl FileTrustStore {
-    /// `user_settings_dir` defaults to `$CODA_SETTINGS_DIR` then the home directory.
+    /// `user_settings_dir` defaults to `$CODA_SETTINGS_DIR`, then `$CODA_HOME`, then the home directory.
     pub fn new(user_settings_dir: Option<&str>) -> Self {
         let home = user_settings_dir
-            .map(str::to_owned)
-            .or_else(|| std::env::var("CODA_SETTINGS_DIR").ok())
-            .unwrap_or_else(|| {
-                dirs_next::home_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .to_string_lossy()
-                    .into_owned()
-            });
-        let dir = PathBuf::from(&home).join(".coda");
+            .map(PathBuf::from)
+            .or_else(|| coda_auth::folder_of(coda_auth::home::SETTINGS_DIR_ENV))
+            .unwrap_or_else(coda_auth::coda_home);
+        let dir = home.join(".coda");
         Self { path: dir.join("hook-trust.json"), lock: Mutex::new(()) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
     }
 
     fn load(&self) -> HashMap<String, HashSet<String>> {
@@ -181,23 +181,6 @@ fn project_key(path: &str) -> String {
     hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-// Minimal dirs_next shim — only used in FileTrustStore, which tests don't call.
-mod dirs_next {
-    pub fn home_dir() -> Option<std::path::PathBuf> {
-        #[cfg(windows)]
-        {
-            std::env::var("USERPROFILE")
-                .ok()
-                .map(std::path::PathBuf::from)
-        }
-        #[cfg(not(windows))]
-        {
-            std::env::var("HOME")
-                .ok()
-                .map(std::path::PathBuf::from)
-        }
-    }
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests

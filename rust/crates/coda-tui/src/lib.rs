@@ -36,3 +36,5 @@ pub mod transcript;
 pub mod viewport;
 pub mod widgets;
 
+#[cfg(test)]
+coda_test_home::guard!();

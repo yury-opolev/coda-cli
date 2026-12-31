@@ -2,6 +2,8 @@
 //! catalog and GitHub's Copilot CLI catalog, trimmed; see
 //! `tests/fixtures/compat/README.md`) driven through `PluginService`.
 
+coda_test_home::guard!();
+
 use std::path::{Path, PathBuf};
 
 use coda_serve::plugins::install;
@@ -604,6 +606,9 @@ fn invalid_entries_are_reported_per_entry_and_a_broken_catalog_is_refused() {
 #[ignore = "needs network; set CODA_NETWORK_TESTS=1 and run with --ignored"]
 fn the_real_catalogs_at_pinned_commits() {
     if std::env::var("CODA_NETWORK_TESTS").ok().as_deref() != Some("1") || !has_git() {
+        return;
+    }
+    if !coda_test_home::runs_with_network("the_real_catalogs_at_pinned_commits") {
         return;
     }
     let env = Env::new();

@@ -39,7 +39,9 @@ fn usual_places() -> Vec<PathBuf> {
 
 /// The bridge program, or what the user can do about its absence.
 pub fn find(settings: &RemoteSettings) -> Result<PathBuf, String> {
-    find_in(settings, usual_places())
+    // A test never starts the bridge of the person who runs it: the system names that folder, and no
+    // variable can move it.
+    find_in(settings, if cfg!(test) { Vec::new() } else { usual_places() })
 }
 
 fn find_in(settings: &RemoteSettings, places: Vec<PathBuf>) -> Result<PathBuf, String> {

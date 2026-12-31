@@ -11,6 +11,8 @@
 //! with `CODA_CONPTY_CHILD_OUT` set it is the application under the console.
 #![cfg(windows)]
 
+coda_test_home::guard!();
+
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

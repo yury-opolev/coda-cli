@@ -4,6 +4,8 @@
 //! real surfaces onto a real stack and feed it real key events, so a surface
 //! that is wired at one end only fails here even though its own tests pass.
 
+coda_test_home::guard!();
+
 use coda_tui::config::Settings;
 use coda_tui::state::PendingPrompt;
 use coda_tui::surface::prompt::PromptSurface;

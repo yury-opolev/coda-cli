@@ -64,6 +64,7 @@ async fn linked() -> (Link, Events, Bridge) {
     assert_eq!(greeting["protocolVersion"], 1);
     assert_eq!(greeting["sessionRef"], "0123456789abcdef");
     assert_eq!(greeting["permissionMode"], "default");
+    assert_eq!(greeting["gatesSessions"], true);
     responder.respond(json!({ "protocolVersion": 1 }));
     (link, events, bridge)
 }
@@ -120,9 +121,18 @@ async fn a_prompt_is_taken_once_and_answered_at_the_end_of_its_turn() {
 #[tokio::test]
 async fn a_sender_is_read_when_it_is_there_and_never_loses_the_text() {
     let (_link, mut events, bridge) = linked().await;
-    let bob = PromptSender { handle: "bob".into(), is_session: true };
+    let bob = PromptSender { handle: "bob".into(), is_session: true, ..PromptSender::default() };
     let read = [
         (json!({ "handle": "bob", "isSession": true }), Some(bob)),
+        (
+            json!({ "handle": "bob", "title": "Shop", "isSession": true, "approvalsOff": true }),
+            Some(PromptSender { handle: "bob".into(), title: "Shop".into(), is_session: true, approvals_off: true }),
+        ),
+        // What the bridge does not know is `null`.
+        (
+            json!({ "handle": "bob", "title": null, "isSession": true, "approvalsOff": null }),
+            Some(PromptSender { handle: "bob".into(), is_session: true, ..PromptSender::default() }),
+        ),
         (Value::Null, None),
         (json!("bob"), None),
         (json!({ "handle": 7, "isSession": true }), None),
@@ -224,9 +234,10 @@ async fn dropping_the_link_ends_the_bridge() {
 
 /// Against the real program: set CODA_TEST_PUSH_BRIDGE to its path. It leaves a log in the
 /// bridge's folder, below `computers`.
+#[ignore = "starts the real push-agent-bridge, which writes a log into its own folder"]
 #[tokio::test]
 async fn the_real_bridge_speaks_the_same_protocol() {
-    let Some(bridge) = std::env::var_os("CODA_TEST_PUSH_BRIDGE") else { return };
+    let bridge = std::env::var_os("CODA_TEST_PUSH_BRIDGE").expect("CODA_TEST_PUSH_BRIDGE names the bridge");
     // Nobody connected this computer to that server.
     let server = "https://coda-test.invalid";
     let (_link, mut events) = Link::start(Path::new(&bridge), server, &hello()).unwrap();

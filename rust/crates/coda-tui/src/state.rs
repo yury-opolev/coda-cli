@@ -248,6 +248,8 @@ pub struct QueuedMessage {
     /// local copy or, for a message this client did not send, the engine's
     /// metadata.
     pub image_count: usize,
+    /// Another agent wrote it: it never becomes a draft of the user.
+    pub is_from_another: bool,
 }
 
 /// Where in the conversation a delivered message is being put, relative to
@@ -353,6 +355,8 @@ pub enum UiEvent {
     Connected { session_id: String },
     /// The user submitted text.
     Submitted { text: String },
+    /// The text of another agent went into the turn that runs.
+    QueuedByAnother { text: String, id: Option<String>, images: Vec<coda_proto::messages::WireImage> },
     /// The submission was queued because a turn was already running.
     Queued { text: String, id: Option<String>, images: Vec<coda_proto::messages::WireImage> },
     /// The engine atomically withdrew these entries before delivery.
@@ -602,6 +606,8 @@ pub struct UiState {
     /// still lands as one assistant block, with the delivered message
     /// appended right after in chronological order.
     pending_deliveries: Vec<Block>,
+    /// The queue ids of those among them that another agent wrote.
+    deliveries_of_others: std::collections::HashSet<String>,
     /// `event/agentMessage` notifications parked behind an open block for
     /// the same reason as `pending_deliveries` above — but tracked
     /// separately (see `flush_pending_agent_messages`) because a rehydration
@@ -750,6 +756,7 @@ impl UiState {
             queued: Vec::new(),
             unsent: Vec::new(),
             pending_deliveries: Vec::new(),
+            deliveries_of_others: std::collections::HashSet::new(),
             pending_agent_messages: Vec::new(),
             delivered_local: Vec::new(),
             history_coverage: None,
@@ -831,7 +838,12 @@ impl UiState {
 
     /// [`Self::recall_unsent`], keeping the message's images with its text.
     pub fn recall_unsent_message(&mut self) -> Option<QueuedMessage> {
-        self.unsent.pop().or_else(|| self.delivered_local.pop())
+        let last = self.unsent.iter().rposition(|message| !message.is_from_another);
+        if let Some(last) = last {
+            return Some(self.unsent.remove(last));
+        }
+        let last = self.delivered_local.iter().rposition(|message| !message.is_from_another)?;
+        Some(self.delivered_local.remove(last))
     }
 
     /// Closes whatever block is open, then appends any transcript inserts
@@ -972,6 +984,9 @@ impl UiState {
         } else {
             message.queued_at
         };
+        if let (true, Some(id)) = (message.is_from_another, &message.id) {
+            self.deliveries_of_others.insert(id.clone());
+        }
         self.insert_delivered_user(Block::User {
             text: message.text,
             timestamp,
@@ -1064,6 +1079,7 @@ impl UiState {
     /// second message and never a resend.
     fn retain_parked_deliveries(&mut self) {
         let parked = std::mem::take(&mut self.pending_deliveries);
+        let of_others = std::mem::take(&mut self.deliveries_of_others);
         let truncated = self
             .history_coverage
             .as_ref()
@@ -1080,8 +1096,10 @@ impl UiState {
             if self.shown_delivery_text(&id).is_some_and(|shown| shown.len() >= text.len()) {
                 continue;
             }
-            kept += 1;
+            let is_from_another = of_others.contains(&id);
+            kept += usize::from(!is_from_another);
             self.delivered_local.push(QueuedMessage {
+                is_from_another,
                 id: Some(id),
                 text,
                 queued_at: timestamp,
@@ -1248,6 +1266,7 @@ impl UiState {
                 self.model_labels.clear();
             }
             UiEvent::Submitted { text } => {
+                self.unsent.retain(|message| !message.is_from_another);
                 self.close_open_and_flush();
                 self.transcript.push(Block::User {
                     text,
@@ -1270,6 +1289,10 @@ impl UiState {
                 // would make the next snapshot look like a different turn.
                 self.turn_id = None;
             }
+            UiEvent::QueuedByAnother { text, id, images } => {
+                let (queued_at, image_count) = ((self.clock)(), images.len());
+                self.queued.push(QueuedMessage { id, text, queued_at, images, image_count, is_from_another: true });
+            }
             UiEvent::Queued { text, id, images } => {
                 // Kept only here — never mirrored into the transcript as a
                 // pending bubble. The old behaviour pushed a pending `User`
@@ -1283,6 +1306,7 @@ impl UiState {
                     queued_at: (self.clock)(),
                     image_count: images.len(),
                     images,
+                    is_from_another: false,
                 });
             }
             UiEvent::SteeringRecalled { message_ids }
@@ -1400,6 +1424,7 @@ impl UiState {
                 self.queued.clear();
                 self.unsent.clear();
                 self.pending_deliveries.clear();
+                self.deliveries_of_others.clear();
                 self.pending_agent_messages.clear();
                 self.delivered_local.clear();
                 // The conversation that read described is not on screen any
@@ -2539,6 +2564,7 @@ impl UiState {
                     .unwrap_or_else(|| (self.clock)()),
                 images: local.map(|l| l.images.clone()).unwrap_or_default(),
                 image_count: entry.images.len().max(local.map_or(0, |l| l.images.len())),
+                is_from_another: entry.sender.is_some() || local.is_some_and(|l| l.is_from_another),
             });
         }
 
@@ -2649,6 +2675,9 @@ impl UiState {
         // notice is on) — and a notice here would be describing a problem
         // that does not exist.
 
+        // The text of another agent is not the user's to recover, whatever became of it.
+        let not_delivered = self.keep_unread(not_delivered);
+        let unexplained = self.keep_unread(unexplained);
         if !not_delivered.is_empty() {
             let n = not_delivered.len();
             self.unsent.extend(not_delivered);
@@ -2679,6 +2708,19 @@ impl UiState {
         }
     }
 
+    /// Keeps the texts of other agents among `messages` until the next turn, and says how many the
+    /// model did not get. Returns the user's own.
+    fn keep_unread(&mut self, messages: Vec<QueuedMessage>) -> Vec<QueuedMessage> {
+        let (theirs, own): (Vec<_>, Vec<_>) = messages.into_iter().partition(|message| message.is_from_another);
+        if !theirs.is_empty() {
+            let count = theirs.len();
+            let messages = if count == 1 { "message" } else { "messages" };
+            self.notice(format!("{count} {messages} of another agent did not reach the model."), NoticeLevel::Warning);
+            self.unsent.extend(theirs);
+        }
+        own
+    }
+
     /// Moves anything still queued when a turn ends into the recoverable
     /// `unsent` list, and says so once.
     ///
@@ -2691,8 +2733,12 @@ impl UiState {
             return;
         }
         let stranded = std::mem::take(&mut self.queued);
+        let stranded = self.keep_unread(stranded);
         self.unsent.extend(stranded);
-        let n = self.unsent.len();
+        let n = self.unsent.iter().filter(|message| !message.is_from_another).count();
+        if n == 0 {
+            return;
+        }
         self.notice(
             if n == 1 {
                 "1 message was not sent — press Up on an empty message box to recover it."
@@ -2804,6 +2850,7 @@ pub(crate) fn is_critical_event(event: &UiEvent) -> bool {
         | UiEvent::TaskCardFoldToggled { .. }
         | UiEvent::Submitted { .. }
         | UiEvent::Queued { .. }
+        | UiEvent::QueuedByAnother { .. }
         | UiEvent::SteeringRecalled { .. }
         | UiEvent::SteeringDeliveryReflected { .. }
         | UiEvent::InterruptRequested => true,
@@ -5170,6 +5217,29 @@ mod tests {
         }
 
         #[test]
+        fn a_text_of_another_session_that_ran_out_of_room_stays_one_of_another() {
+            let mut state = state();
+            let read = serde_json::json!({
+                "sessionId": "s1", "engineInstanceId": "e1", "isLiveSession": true, "historyEpoch": 1, "cursor": 1,
+                "historyLength": 0, "entries": [], "nextIndex": 0, "totalKnown": 0, "truncated": false, "liveTruncated": true,
+            });
+            state.history_coverage = Some(HistoryCoverage::of_read(&serde_json::from_value(read).unwrap()));
+            state.apply(UiEvent::Submitted { text: "go".into() });
+            let id = |id: &str| Some(id.to_owned());
+            state.apply(UiEvent::Queued { text: "mine".into(), id: id("m1"), images: Vec::new() });
+            state.apply(UiEvent::QueuedByAnother { text: "theirs".into(), id: id("m2"), images: Vec::new() });
+            state.transcript.push(Block::Assistant { text: "work".into(), complete: false });
+            let message_ids = vec!["m1".into(), "m2".into()];
+            state.apply(UiEvent::Engine(Event::SteeringDelivered { message_ids }));
+            state.retain_parked_deliveries();
+            let kept: Vec<_> = state.delivered_local.iter().map(|m| (m.text.as_str(), m.is_from_another)).collect();
+            assert_eq!(kept, [("mine", false), ("theirs", true)]);
+            // Up gives the person's own text back, and nothing of another session.
+            assert_eq!(state.recall_unsent().as_deref(), Some("mine"));
+            assert_eq!(state.recall_unsent(), None);
+        }
+
+        #[test]
         fn a_finished_turn_does_not_claim_ready_while_the_engine_still_holds_the_slot() {
             // `event/turnComplete` says the turn produced its last output.
             // The engine releases the single-flight slot separately, and
@@ -5508,6 +5578,7 @@ mod tests {
                 text_length: text.len() as i64,
                 text_truncated: false,
                 images,
+                sender: None,
             };
             let mut snapshot = snapshot(EngineLifecycle::Busy);
             snapshot.steering = SteeringQueueState {
@@ -5555,6 +5626,7 @@ mod tests {
                     text_length: 3,
                     text_truncated: false,
                     images: Vec::new(),
+                    sender: None,
                 }],
                 outcomes: Vec::new(),
                 outcomes_truncated: false,
@@ -5586,6 +5658,7 @@ mod tests {
                     text_length: 200,
                     text_truncated: true,
                     images: Vec::new(),
+                    sender: None,
                 }],
                 outcomes: Vec::new(),
                 outcomes_truncated: false,

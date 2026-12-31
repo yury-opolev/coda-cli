@@ -381,7 +381,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "remote-control",
         aliases: &[],
-        args: "[off]",
+        args: "[off] [--session-requests auto|ask|yolo|refuse]",
         summary: "Go on with this session from your phone, in push-messenger.",
         scope: Scope::Local,
     },

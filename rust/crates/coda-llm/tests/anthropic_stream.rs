@@ -5,6 +5,8 @@
 //! channel — because that is where the seams are, and a mock at the decoder
 //! boundary would not exercise them.
 
+coda_test_home::guard!();
+
 use std::sync::Arc;
 use std::time::Duration;
 

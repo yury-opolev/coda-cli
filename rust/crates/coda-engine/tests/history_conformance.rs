@@ -9,6 +9,8 @@
 //! provider material never crosses the wire, and that a legacy client that
 //! knows none of these methods still works exactly as it did.
 
+coda_test_home::guard!();
+
 mod support;
 
 use std::time::Duration;

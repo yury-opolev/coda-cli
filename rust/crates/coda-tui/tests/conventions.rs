@@ -3,6 +3,8 @@
 //! An unenforced convention decays. These two are greppable, so they are
 //! cheap to enforce and expensive to violate by accident.
 
+coda_test_home::guard!();
+
 use std::path::Path;
 
 /// Walks every `.rs` file under `src/`, returning (path, source).

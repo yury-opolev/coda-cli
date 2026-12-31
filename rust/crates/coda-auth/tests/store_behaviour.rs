@@ -8,6 +8,8 @@
 //!
 //! No real credential, keyring entry, or network call is involved.
 
+coda_test_home::guard!();
+
 use coda_auth::error::AuthError;
 use coda_auth::store::{CredentialStore, EncryptedFileStore};
 

@@ -5,6 +5,8 @@
 //! planning stage takes a console port, and the rendering/exit-code stages are
 //! pure functions over the service's own result types.
 
+coda_test_home::guard!();
+
 use std::sync::Mutex;
 
 use clap::Parser;

@@ -174,10 +174,10 @@ the historical goal/startup details are not a promise of identical defaults.
 | Method | Params | Result |
 |---|---|---|
 | `initialize` | `{ protocolVersion: string, clientInfo?: string, apiKey?: string, sessionId?: string, restore?: true\|false\|"suspended" }` | `{ protocolVersion: string, sessionId: string, serverInfo: string, telemetryLogPath?: string, restored?: RestoredSummary }` |
-| `session/prompt` | `{ text?, images?: [{ mediaType, base64 }], sender?: { handle, isSession } }` | `{ ok, stopReason?, interrupted, goalStatus? }` |
+| `session/prompt` | `{ text?, images?: [{ mediaType, base64 }], sender?: { handle, title?, isSession, approvalsOff? } }` | `{ ok, stopReason?, interrupted, goalStatus? }` |
 | `session/interrupt` | `{}` | `{ ok }` |
-| `session/steer` | `{ text, images?: [{ mediaType, base64 }], sender?: { handle, isSession } }` | `{ ok, messageId?, rejectedReason?, rejectedDetail? }` |
-| `session/recallSteering` | `{}` | `{ messages: [{ id, text, enqueuedAt?, images? }] }` |
+| `session/steer` | `{ text, images?: [{ mediaType, base64 }], sender?: { handle, title?, isSession, approvalsOff? } }` | `{ ok, messageId?, rejectedReason?, rejectedDetail? }` |
+| `session/recallSteering` | `{ ofOthers?: bool }` | `{ messages: [{ id, text, enqueuedAt?, images? }] }` |
 | `session/history` | `{}` | `{ messages: [{ role, content }] }` |
 | `session/messages` | `{ sinceIndex }` | `{ messages, nextIndex }` |
 | `session/models` | `{ refresh? }` | `{ source, models: [{ id, displayName?, contextLimit? }] }` |
@@ -243,10 +243,18 @@ of the person:
 | Field | Meaning |
 |---|---|
 | `handle` | the sender's handle in push-messenger, with or without `@` |
+| `title` | the sender's name in push-messenger (default: empty) |
 | `isSession` | the sender is another session of the same person (default `false`) |
+| `approvalsOff` | the sender works without approvals (default `false`) |
 
-The engine takes the field and does nothing with it yet. It does not change the permission mode for such a
-text. The client does that when commands and changes must be asked for.
+The engine does not decide about such a text, and it does not change the permission mode for it. The client does
+both. The engine keeps the sender with a steer that waits:
+
+- `steering.pending[].sender` names it in `session/getState` and `event/steeringQueue`.
+- `session/recallSteering` leaves such texts queued, so the text of another agent never becomes a draft of the
+  person. `{ "ofOthers": true }` withdraws these texts and no others. A client does that when the person ends
+  the connection to the other agents.
+- A planned restart does not carry them over.
 
 While the marked server is attached, the system prompt of the main agent has a short text about the tools. It is
 not in `session.systemContext`, and it is not saved.
@@ -273,7 +281,8 @@ prompt. Each note is a block under a key.
   An older engine omits it (and ignores `initialize.systemContext`), so check it first.
 - **Semantics:** one block per key; setting replaces that key's block, `null` removes it
   (removing an unknown key is a no-op). `sessionId` must be the engine's active session id,
-  otherwise `-32002` (session not found). `initialize.systemContext` replaces the whole set
+  otherwise `-32002` (session not found). With `"transient": true` the block is for this session
+  while this engine runs: it is not saved with the session, and a fork does not get it. `initialize.systemContext` replaces the whole set
   (including one saved with a resumed session) and is validated before anything else happens: a
   refused `initialize` leaves no trace and can be retried.
 - **Where it appears:** the blocks follow the session's system prompt (Coda's own, or the

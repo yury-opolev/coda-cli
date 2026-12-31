@@ -4,6 +4,8 @@
 //! These drive the full path — socket, chunked body, UTF-8 carry buffer,
 //! decoder, channel — because that is where the seams are.
 
+coda_test_home::guard!();
+
 use std::sync::Arc;
 use std::time::Duration;
 

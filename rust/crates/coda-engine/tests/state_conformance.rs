@@ -31,6 +31,8 @@
 //!   (`delta`) is untouched — the semantic (not byte-identical) legacy
 //!   compatibility contract.
 
+coda_test_home::guard!();
+
 mod support;
 
 use std::time::Duration;

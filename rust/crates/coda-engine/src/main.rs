@@ -59,6 +59,7 @@ enum Command {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    coda_boot::check_home()?;
     let args = match cli.command {
         // Runs before diagnostics are opened, and exits without returning: an
         // authorization URL or a device code must never reach a log file.
@@ -157,3 +158,6 @@ mod tests {
         assert!(Cli::try_parse_from(["coda-engine", "--effort", "ludicrous"]).is_err());
     }
 }
+
+#[cfg(test)]
+coda_test_home::guard!();

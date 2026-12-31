@@ -14,6 +14,8 @@
 //! `--endpoint`, and every process runs with a temporary `CODA_HOME`/working
 //! directory and `--no-mcp`.
 
+coda_test_home::guard!();
+
 use std::path::PathBuf;
 use std::time::Duration;
 

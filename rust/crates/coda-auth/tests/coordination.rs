@@ -13,6 +13,8 @@
 //! No real credential, keyring entry, or network call is involved — the
 //! "network" is a channel the test controls.
 
+coda_test_home::guard!();
+
 use std::sync::Arc;
 use std::time::Duration;
 

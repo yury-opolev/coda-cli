@@ -48,6 +48,8 @@
 //! fabricated string, and the suite's proxy containment refuses any request
 //! that escapes to a real host instead of letting it out.
 
+coda_test_home::guard!();
+
 #[path = "support/copilot_fixture.rs"]
 mod copilot_fixture;
 

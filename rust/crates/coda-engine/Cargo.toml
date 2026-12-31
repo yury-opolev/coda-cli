@@ -21,6 +21,7 @@ clap = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+coda-test-home.workspace = true
 coda-client = { workspace = true }
 coda-proto = { workspace = true }
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "macros"] }

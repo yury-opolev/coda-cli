@@ -1263,12 +1263,7 @@ fn outbox_key(owner_task_id: Option<&str>) -> String {
 }
 
 fn default_log_root() -> PathBuf {
-    // Use USERPROFILE on Windows, HOME on Unix. Fall back to "." if neither is set.
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    home.join(".coda").join("task-logs")
+    coda_auth::coda_dir().join("task-logs")
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1277,6 +1272,14 @@ fn default_log_root() -> PathBuf {
 mod tests {
     use super::*;
     use tokio::time::{timeout, Duration as TDuration};
+
+    #[test]
+    fn a_test_never_uses_the_persons_own_files() {
+        let logs = default_log_root();
+        assert!(logs.starts_with(std::env::temp_dir()), "{}", logs.display());
+        let trust = crate::hooks::trust_store::FileTrustStore::new(None);
+        assert!(trust.path().starts_with(std::env::temp_dir()), "{}", trust.path().display());
+    }
 
     fn mgr() -> Arc<TaskManager> {
         TaskManager::new("test-session", Some(std::env::temp_dir().join("coda-mgr-tests")), 4096, 10)

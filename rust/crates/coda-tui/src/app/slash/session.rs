@@ -73,7 +73,9 @@ impl App {
     /// would not spawn, wiped a perfectly healthy conversation and left the
     /// user with an error message and an empty screen.
     pub(in crate::app) async fn resume_to_session(&mut self, session_id: String) {
-        self.start_restart(super::super::restart::RestartKind::Resume, session_id);
+        if self.start_restart(super::super::restart::RestartKind::Resume, session_id) {
+            self.forget_news_of_this_session().await;
+        }
     }
 
     /// `/fork` — branch the live conversation into a new session.
@@ -88,6 +90,7 @@ impl App {
         if !self.require_engine("/fork") {
             return;
         }
+        self.forget_news_of_this_session().await;
         match self.ask::<Value>("session/fork", Some(serde_json::json!({}))).await {
             Ok(value) => {
                 if let Some(new_id) = value.get("newSessionId").and_then(Value::as_str) {

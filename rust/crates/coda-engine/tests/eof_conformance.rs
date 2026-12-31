@@ -25,6 +25,8 @@
 //! use: a temp `CODA_HOME`, a temp working directory, no MCP, no `PATH`
 //! lookup, no real credential and no real provider.
 
+coda_test_home::guard!();
+
 mod support;
 
 use std::process::Stdio;

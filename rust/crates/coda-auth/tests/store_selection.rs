@@ -13,6 +13,8 @@
 //! Every test runs against an isolated temporary profile: no real credential,
 //! keyring entry, or network call is involved.
 
+coda_test_home::guard!();
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -189,6 +191,18 @@ fn an_explicit_profile_never_consults_the_global_keyring() {
         !layout.legacy.contains(&LegacySource::Keyring),
         "an isolated profile must not list the global keyring: {layout:?}"
     );
+}
+
+/// The Windows credential store and a desktop's secret service have no folder that a test could
+/// replace. A test program names its profile, so nothing in it opens them.
+#[test]
+fn the_profile_of_a_test_program_is_an_explicit_one() {
+    let profile = Profile::from_env();
+    assert!(profile.is_explicit());
+    assert!(profile.credentials_dir().starts_with(std::env::temp_dir()));
+    let backend = resolve_backend(None).expect("backend");
+    let layout = resolve_store_layout(&profile, backend, ProfileFacts::default()).expect("layout");
+    assert!(!layout.legacy.contains(&LegacySource::Keyring), "{layout:?}");
 }
 
 /// The default profile, by contrast, must keep the earlier Rust keyring as an

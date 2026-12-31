@@ -8,6 +8,8 @@ use crate::app::serve::tests::{app_with, notices, snapshot_value, Harness};
 use crate::local::AccessMode;
 use crate::remote::link::Hello;
 
+mod gate;
+
 /// The session, and the bridge at the other end.
 struct Chat {
     harness: Harness,
@@ -16,6 +18,8 @@ struct Chat {
     inbound: mpsc::UnboundedReceiver<Inbound>,
     /// What the engine was asked, and the mode that it is in.
     engine: Arc<Mutex<Vec<(String, Value)>>>,
+    /// The user's folder: a test never writes into the real one.
+    _home: tempfile::TempDir,
 }
 
 type Waiting = tokio::sync::oneshot::Receiver<Result<Value, coda_proto::ResponseError>>;
@@ -43,6 +47,11 @@ fn history() -> Value {
 
 /// A connected session in `mode`; `steer` is what the engine answers to a steer.
 async fn chat_with(mode: &str, steer: Value) -> Chat {
+    chat_on(json!({ "protocolVersion": 1, "features": ["title", "sender", "gate", "delivery"] }), mode, steer).await
+}
+
+/// The same with a bridge that greets with `greeting`.
+async fn chat_on(greeting: Value, mode: &str, steer: Value) -> Chat {
     let engine = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&engine);
     let engine_mode = Mutex::new(mode.to_owned());
@@ -50,7 +59,21 @@ async fn chat_with(mode: &str, steer: Value) -> Chat {
         seen.lock().unwrap().push((method.to_owned(), params.clone()));
         match method {
             "session/getHistory" => history(),
+            // Each accepted text has its own number.
+            "session/steer" if steer["messageId"].is_string() => {
+                let seen = seen.lock().unwrap();
+                let count = seen.iter().filter(|(asked, _)| asked == "session/steer").count();
+                json!({ "ok": true, "messageId": format!("m{count}") })
+            }
             "session/steer" => steer.clone(),
+            // Those of other agents; the model has read the ones that say so.
+            "session/recallSteering" => {
+                let seen = seen.lock().unwrap();
+                let steers = seen.iter().filter(|(asked, _)| asked == "session/steer").enumerate();
+                let unread = steers.filter(|(_, (_, params))| !params["sender"].is_null() && params["text"] != "read");
+                let messages = unread.map(|(at, (_, params))| json!({ "id": format!("m{}", at + 1), "text": params["text"] }));
+                json!({ "messages": messages.collect::<Vec<_>>() })
+            }
             "session/getState" => snapshot(&engine_mode.lock().unwrap()),
             "session/setPermissionMode" => {
                 *engine_mode.lock().unwrap() = params["mode"].as_str().unwrap().to_owned();
@@ -59,6 +82,8 @@ async fn chat_with(mode: &str, steer: Value) -> Chat {
             _ => json!({ "ok": true }),
         }
     });
+    let home = tempfile::tempdir().unwrap();
+    harness.app.paths = crate::config::Paths::new(home.path().join("shop")).with_user_root(home.path());
     harness.app.remote.mode = Some(mode.to_owned());
     let (our_input, their_output) = duplex(1 << 16);
     let (our_output, their_input) = duplex(1 << 16);
@@ -74,9 +99,9 @@ async fn chat_with(mode: &str, steer: Value) -> Chat {
     let events = harness.app.remote.take_events();
     harness.app.remote_begins(link, link_events, true);
     let (bridge, inbound, _tasks) = connect(their_input, their_output);
-    let mut chat = Chat { harness, events, bridge, inbound, engine };
+    let mut chat = Chat { harness, events, bridge, inbound, engine, _home: home };
     let Inbound::Request { responder, .. } = chat.told().await else { panic!("no hello") };
-    responder.respond(json!({ "protocolVersion": 1 }));
+    responder.respond(greeting);
     chat
 }
 
@@ -86,7 +111,10 @@ async fn live(mode: &str) -> Chat {
 }
 
 async fn live_with(mode: &str, steer: Value) -> Chat {
-    let mut chat = chat_with(mode, steer).await;
+    caught_up(chat_with(mode, steer).await).await
+}
+
+async fn caught_up(mut chat: Chat) -> Chat {
     let asked = chat.asks("session/getHistory", json!({ "afterId": null, "limit": 10 }));
     chat.turn_the_loop(2).await;
     asked.await.unwrap().unwrap();
@@ -395,7 +423,7 @@ async fn everything_is_asked_for_until_the_tasks_of_the_other_agent_ended() {
     chat.task("event/taskCompleted", "theirs");
     chat.harness.app.remote_step().await;
     assert_eq!(modes(&chat), 1, "the engine may still read the report");
-    let quiet = &mut chat.harness.app.remote.lent.as_mut().unwrap().quiet_since;
+    let quiet = &mut chat.harness.app.remote.visit.as_mut().unwrap().quiet_since;
     *quiet = Instant::now().checked_sub(REPORT_WAIT);
     chat.harness.app.remote_step().await;
     assert_eq!(modes(&chat), 2);

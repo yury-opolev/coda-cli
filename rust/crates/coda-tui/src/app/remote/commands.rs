@@ -8,6 +8,7 @@ use super::*;
 use crate::config::{ConfigError, Paths, Settings};
 use crate::remote::bridge::{computer, find, Computer, ComputerCommand, Refusal};
 use crate::remote::link::Hello;
+use crate::remote::requests::SessionRequests;
 use crate::remote::settings::server_address;
 use crate::remote::RemoteSettings;
 use crate::transcript::Block;
@@ -17,8 +18,11 @@ const SIGN_OUT_WAIT: Duration = Duration::from_secs(15);
 const TITLE_CHARS: usize = 60;
 
 const NO_SERVER: &str = "Remote control needs your push-messenger server once: /remote-setup https://chat.example.com";
-const TRUST: &str = "Approvals are off in this session. Whoever controls your push-messenger account could run commands \
-                     on this computer. To connect it all the same, run /remote-control yes.";
+const WARNING: &str = "Approvals are off in this session. Whoever controls your push-messenger account can run commands \
+                       on this computer.";
+const NOT_BY_ITSELF: &str = "Approvals are off in this session, so it did not connect by itself. Run /remote-control to \
+                             connect it.";
+const CONTROL: &str = "Usage: /remote-control [off] [--session-requests auto|ask|yolo|refuse]";
 const CLEAN: &str = "This disconnects the computer from push-messenger, ends remote control of all its sessions and \
                      deletes its key. The next connection starts with new chats. To do it, run /remote-clean yes.";
 const CODE: &str = "Make a code in push-messenger, then run /remote-setup --code <code>.";
@@ -69,6 +73,26 @@ fn setup_words(args: &str) -> Result<(Option<String>, Option<String>), String> {
     Ok((server, code))
 }
 
+/// The words of `/remote-control`.
+#[derive(Debug, PartialEq, Eq)]
+enum Control {
+    Off,
+    /// Connects, or shows the state. The value is for the requests of other sessions.
+    On(Option<SessionRequests>),
+}
+
+fn control_words(args: &str) -> Option<Control> {
+    let words: Vec<&str> = args.split_whitespace().collect();
+    // Before, `yes` connected a session without approvals. It is still taken.
+    let words = words.strip_prefix(&["yes"]).unwrap_or(&words);
+    match words {
+        [] => Some(Control::On(None)),
+        ["off"] => Some(Control::Off),
+        ["--session-requests", value] => Some(Control::On(Some(SessionRequests::parse(value)?))),
+        _ => None,
+    }
+}
+
 impl App {
     pub(in crate::app) async fn cmd_remote_setup(&mut self, args: &str) {
         let (given, code) = match setup_words(args) {
@@ -97,9 +121,11 @@ impl App {
         let Some(server) = settings.server else {
             return self.notice("This computer was never connected.", NoticeLevel::Info);
         };
+        let not_started = self.remote_takes_back().await;
         // The bridge of this session holds its files until it has signed out.
         let gone = self.remote_stops().and_then(|active| active.link.end());
         self.remote_shows();
+        self.tell_not_started(not_started);
         self.remote_job(Job::Clean, bridge, server, ComputerCommand::Clean, gone);
     }
 
@@ -184,21 +210,67 @@ impl App {
     }
 
     pub(in crate::app) async fn cmd_remote_control(&mut self, args: &str) {
-        match (args.trim(), self.remote_status()) {
-            ("off", None) => self.notice("Remote control is off.", NoticeLevel::Info),
-            ("off", Some(_)) => {
+        let Some(words) = control_words(args) else { return self.notice(CONTROL, NoticeLevel::Warning) };
+        match (words, self.remote_status()) {
+            (Control::Off, None) => self.notice("Remote control is off.", NoticeLevel::Info),
+            (Control::Off, Some(_)) => {
+                let not_started = self.remote_takes_back().await;
                 self.remote_ends();
                 let text = "Remote control is off. This session goes on here; its chat stays in push-messenger.";
                 self.notice(text, NoticeLevel::Info);
+                self.tell_not_started(not_started);
             }
-            ("" | "yes", Some(state)) => {
-                let text = format!("{state}. Run /remote-control off to end it.");
-                self.notice(text, NoticeLevel::Info);
+            (Control::On(value), None) => {
+                self.start_remote(false, value.unwrap_or_default()).await;
+                if value.is_some() && self.remote.active.is_some() {
+                    self.tell_session_requests();
+                }
             }
-            ("", None) => self.start_remote(false).await,
-            ("yes", None) => self.start_remote(true).await,
-            _ => self.notice("Usage: /remote-control [off]", NoticeLevel::Warning),
+            (Control::On(Some(value)), Some(_)) => {
+                self.set_session_requests(value).await;
+                self.tell_session_requests();
+            }
+            (Control::On(None), Some(state)) => self.show_remote_state(state).await,
         }
+    }
+
+    fn tell_not_started(&mut self, line: Option<String>) {
+        if let Some(line) = line {
+            self.notice(line, NoticeLevel::Warning);
+        }
+    }
+
+    fn tell_session_requests(&mut self) {
+        let asks = if self.remote.approvals_are_off() || self.remote.gate.value == SessionRequests::Refuse {
+            ""
+        } else {
+            " Approvals are on here, so each command is still asked for."
+        };
+        let text = format!("Session requests: {}.{asks}", self.remote.gate.value.name());
+        self.notice(text, NoticeLevel::Info);
+    }
+
+    async fn show_remote_state(&mut self, state: &str) {
+        self.learn_the_mode().await;
+        let mode = match self.remote.users_mode() {
+            _ if self.remote.has_goal => "yolo (a goal is set)",
+            "default" => "ask",
+            "acceptEdits" => "accept edits",
+            "plan" => "plan",
+            _ => "yolo",
+        };
+        let name = self.remote.active.as_ref().map(|active| active.link.name.clone()).unwrap_or_default();
+        let mut text = format!(
+            "{state}\nName: {name}\nYour requests: {mode}\nSession requests: {}",
+            self.remote.gate.value.name(),
+        );
+        match self.requests_come_back() {
+            0 => {}
+            1 => text.push_str("\n1 request waits for your answer."),
+            count => text.push_str(&format!("\n{count} requests wait for your answer.")),
+        }
+        text.push_str("\nRun /remote-control off to end it.");
+        self.notice(text, NoticeLevel::Info);
     }
 
     /// For a new session, when the user's settings ask for it.
@@ -206,31 +278,36 @@ impl App {
         let paths = self.paths.clone();
         let read = move || Settings::load(&paths).is_ok_and(|settings| RemoteSettings::of(&settings).auto_connect);
         if self.engine_connected && tokio::task::spawn_blocking(read).await.unwrap_or(false) {
-            self.start_remote(false).await;
+            self.start_remote(true, SessionRequests::default()).await;
         }
     }
 
-    async fn start_remote(&mut self, is_confirmed: bool) {
+    async fn start_remote(&mut self, by_itself: bool, value: SessionRequests) {
         if !self.require_engine("/remote-control") {
             return;
         }
         // The engine says what holds now; what was seen last can be old.
         match self.ask::<StateSnapshot>(method::GET_STATE, Some(json!({}))).await {
-            Ok(state) if self.remote.lent.is_none() => self.remote.mode = Some(state.config.next.permission_mode),
+            Ok(state) if self.remote.lent().is_none() => self.remote.mode = Some(state.config.next.permission_mode),
             Ok(_) => {}
             Err(error) => {
                 let text = format!("The engine did not say how approvals are set, so nothing was connected: {error}");
                 return self.notice(text, NoticeLevel::Warning);
             }
         }
-        if self.remote.approvals_are_off() && !is_confirmed {
-            return self.notice(TRUST, NoticeLevel::Warning);
+        let is_off = self.remote.approvals_are_off();
+        if is_off && by_itself {
+            return self.notice(NOT_BY_ITSELF, NoticeLevel::Warning);
         }
         let Some(session) = self.state.session_id.clone().filter(|id| !id.is_empty()) else {
             return self.notice("This session has no id yet. Try again in a moment.", NoticeLevel::Warning);
         };
         self.remote.restarts = 1;
+        self.remote.gate = Gate::of(value);
         self.link_session(session).await;
+        if is_off && self.remote.active.is_some() {
+            self.notice(WARNING, NoticeLevel::Warning);
+        }
     }
 
     /// Starts the bridge for this session.
@@ -272,7 +349,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::serve::tests::{app_with, notices, Harness};
+    use crate::app::serve::tests::{app_with, notices, warnings, Harness};
     use crate::local::AccessMode;
 
     /// A session whose user has these settings.
@@ -311,7 +388,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nothing_starts_without_a_server_a_bridge_or_a_yes() {
+    async fn nothing_starts_without_a_server_or_a_bridge() {
         let (_dir, mut harness) = session(json!({}), "default");
         harness.app.cmd_remote_control("").await;
         assert!(last(&harness.app).contains("/remote-setup https://"));
@@ -320,16 +397,100 @@ mod tests {
         let (_dir, mut harness) = session(missing, "default");
         harness.app.cmd_remote_control("").await;
         assert!(last(&harness.app).contains("There is no program at"), "{}", last(&harness.app));
+    }
 
+    #[tokio::test]
+    async fn without_approvals_it_connects_at_once_with_one_warning() {
         for (mode, has_goal) in [("bypassPermissions", false), ("default", true)] {
-            let (_dir, mut harness) = session(with_program(Some("https://chat.example.com")), mode);
-            harness.app.remote.has_goal = has_goal;
-            harness.app.cmd_remote_control("").await;
-            assert!(last(&harness.app).contains("/remote-control yes"), "{mode}");
-            assert!(harness.app.remote_status().is_none());
-            harness.app.cmd_remote_control("yes").await;
-            assert_eq!(harness.app.remote_status(), Some("remote: connecting"));
+            for args in ["", "yes", "--session-requests yolo"] {
+                let (_dir, mut harness) = session(with_program(Some("https://chat.example.com")), mode);
+                harness.app.remote.has_goal = has_goal;
+                harness.app.cmd_remote_control(args).await;
+                assert_eq!(harness.app.remote_status(), Some("remote: connecting"), "{mode} {args}");
+                let warned = warnings(&harness.app);
+                assert_eq!(warned.len(), 1, "{warned:?}");
+                assert!(warned[0].starts_with("Approvals are off in this session."), "{warned:?}");
+                assert!(!warned[0].contains('\n'));
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn the_state_names_the_session_its_own_mode_and_the_requests() {
+        for (mode, own) in [
+            ("default", "ask"), ("acceptEdits", "accept edits"), ("plan", "plan"), ("bypassPermissions", "yolo"),
+        ] {
+            let (_dir, mut harness) = session(with_program(Some("https://chat.example.com")), mode);
+            harness.app.cmd_remote_control("").await;
+            harness.app.cmd_remote_control("").await;
+            let state = last(&harness.app);
+            let lines: Vec<&str> = state.lines().collect();
+            let own = format!("Your requests: {own}");
+            assert_eq!(lines[..4], ["remote: connecting", "Name: shop", &own, "Session requests: automatic"], "{state}");
+        }
+        let (_dir, mut harness) = session(with_program(Some("https://chat.example.com")), "default");
+        harness.app.remote.has_goal = true;
+        harness.app.cmd_remote_control("").await;
+        harness.app.cmd_remote_control("").await;
+        assert!(last(&harness.app).contains("Your requests: yolo (a goal is set)"));
+    }
+
+    #[tokio::test]
+    async fn the_value_changes_live_and_ends_with_the_connection() {
+        let (_dir, mut harness) = session(with_program(Some("https://chat.example.com")), "default");
+        let app = &mut harness.app;
+        app.cmd_remote_control("--session-requests refuse").await;
+        let run = app.remote.active.as_ref().unwrap().run;
+        for (args, value) in [("", "refuse"), ("--session-requests yolo", "yolo"), ("--session-requests auto", "automatic"), ("yes --session-requests ask", "ask")] {
+            app.cmd_remote_control(args).await;
+            app.cmd_remote_control("").await;
+            assert!(last(app).contains(&format!("Session requests: {value}")), "{}", last(app));
+        }
+        assert_eq!(app.remote.active.as_ref().unwrap().run, run, "it was not connected again");
+        // A bridge that is started again belongs to the same connection.
+        app.on_link_event(LinkEvent::Ended { code: None });
+        app.remote_step().await;
+        app.cmd_remote_control("").await;
+        assert!(last(app).contains("Session requests: ask"));
+        app.cmd_remote_control("off").await;
+        app.cmd_remote_control("").await;
+        app.cmd_remote_control("").await;
+        assert!(last(app).contains("Session requests: automatic"), "{}", last(app));
+        // And with another session.
+        app.cmd_remote_control("--session-requests yolo").await;
+        app.state.session_id = Some("s2".into());
+        app.remote_step().await;
+        app.cmd_remote_control("").await;
+        app.cmd_remote_control("").await;
+        assert!(last(app).contains("Session requests: automatic"), "{}", last(app));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_word_changes_nothing() {
+        for args in [
+            "--session-requests", "--session-requests all", "--session-requests automatic", "on", "off --session-requests yolo",
+            "--session-requests yolo --session-requests ask", "--session-request yolo",
+        ] {
+            let (_dir, mut harness) = session(with_program(Some("https://chat.example.com")), "default");
+            harness.app.cmd_remote_control(args).await;
+            assert_eq!(last(&harness.app), "Usage: /remote-control [off] [--session-requests auto|ask|yolo|refuse]", "{args}");
+            assert!(harness.app.remote_status().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn no_file_sets_the_value() {
+        let mut settings = with_program(Some("https://chat.example.com"));
+        for key in ["sessionRequests", "runSessionRequests", "session-requests"] {
+            settings["remote"][key] = json!("yolo");
+        }
+        let (_dir, mut harness) = session(settings.clone(), "default");
+        let project = harness.app.paths.project_root.join(".coda");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("settings.json"), settings.to_string()).unwrap();
+        harness.app.cmd_remote_control("").await;
+        harness.app.cmd_remote_control("").await;
+        assert!(last(&harness.app).contains("Session requests: automatic"));
     }
 
     #[tokio::test]
@@ -355,7 +516,7 @@ mod tests {
         harness.app.cmd_remote_control("").await;
         assert_eq!(harness.app.state.remote, Some("remote: connecting"));
         harness.app.cmd_remote_control("").await;
-        assert!(last(&harness.app).starts_with("remote: connecting."));
+        assert!(last(&harness.app).starts_with("remote: connecting\n"));
         harness.app.cmd_remote_control("off").await;
         assert_eq!(harness.app.state.remote, None);
         assert!(last(&harness.app).starts_with("Remote control is off."));
@@ -405,6 +566,7 @@ mod tests {
         let (_dir, mut harness) = session(settings, "bypassPermissions");
         harness.app.remote_connects_by_itself().await;
         assert!(harness.app.remote_status().is_none());
+        assert!(last(&harness.app).contains("did not connect by itself. Run /remote-control"), "{}", last(&harness.app));
     }
 
     #[tokio::test]

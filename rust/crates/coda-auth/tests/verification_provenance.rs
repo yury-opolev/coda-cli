@@ -10,6 +10,8 @@
 //! These tests contrast the two readings deliberately: the source-less probe
 //! is the old behaviour, and the source-aware probe is the corrected one.
 
+coda_test_home::guard!();
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 

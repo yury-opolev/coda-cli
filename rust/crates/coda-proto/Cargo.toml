@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Wire types and Content-Length framing for the Coda `serve` JSON-RPC 2.0 protocol."
 
+[lib]
+# A doc test cannot have the guard of coda-test-home.
+doctest = false
+
 [features]
 schema = ["dep:schemars"]
 
@@ -14,6 +18,7 @@ schema = ["dep:schemars"]
 name = "emit_schemas"
 path = "src/bin/emit_schemas.rs"
 required-features = ["schema"]
+test = false
 
 [dependencies]
 serde.workspace = true
@@ -23,4 +28,5 @@ bytes.workspace = true
 schemars = { workspace = true, optional = true }
 
 [dev-dependencies]
+coda-test-home.workspace = true
 pretty_assertions.workspace = true

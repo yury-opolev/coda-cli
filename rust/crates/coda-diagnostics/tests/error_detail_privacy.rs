@@ -1,3 +1,5 @@
+coda_test_home::guard!();
+
 use std::sync::Arc;
 
 use coda_diagnostics::detail::{ErrorBodyDetail, ErrorBodyKind, FieldState};

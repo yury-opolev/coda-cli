@@ -77,6 +77,28 @@ at a specific build with `CODA_ENGINE`:
 $env:CODA_ENGINE = "C:\path\to\coda.exe"; cargo test -p coda-tui --test engine_contract
 ```
 
+### Tests never use your own profile
+
+No test may read or write your own files, or use your login. So each test program has one line. It gives the
+program, and all that it starts, an empty home, no login and no way to another computer:
+
+```rust
+coda_test_home::guard!();
+```
+
+- Put it into `lib.rs` and `main.rs` below `#[cfg(test)]`, and into each file of `tests/` without that.
+- A new crate needs `coda-test-home.workspace = true` below `[dev-dependencies]`, and `doctest = false` below
+  `[lib]`: a doc test cannot have the guard.
+- `cargo test -p coda-test-home` names each test program without it. Run it before you commit. It is part of
+  `cargo test` for the whole workspace too.
+- A test that needs a real login is `#[ignore]` and says why. It begins with
+  `coda_test_home::runs_with_real_home`, so it alone gets the profile. To run one, name the folder that has the
+  `.coda`:
+
+```powershell
+$env:CODA_TEST_REAL_HOME = $HOME; cargo test -p coda-tui --test engine_contract -- --ignored
+```
+
 ### Build disk usage
 
 Development builds keep only line-table debug information and disable the

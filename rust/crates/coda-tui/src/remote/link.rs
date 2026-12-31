@@ -8,7 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use coda_client::{connect, Connection, Inbound, Responder};
 use coda_proto::jsonrpc::{error_codes, RequestId};
@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::bridge::without_window;
+use super::requests::{own_session, Standing};
 
 /// The version of the attach protocol.
 const PROTOCOL: u32 = 1;
@@ -81,8 +82,16 @@ pub struct RemotePrompt {
     pub sender: Option<PromptSender>,
     /// The bridge saw a turn running.
     pub is_steer: bool,
+    pub standing: Standing,
     /// Answered when the prompt's turn ends.
     pub responder: Responder,
+}
+
+impl RemotePrompt {
+    /// The handle of the person's other session that wrote it.
+    pub fn session(&self) -> Option<String> {
+        own_session(self.sender.as_ref()).filter(|_| self.origin == Origin::Agent)
+    }
 }
 
 /// What comes from the bridge.
@@ -97,6 +106,10 @@ pub enum LinkEvent {
     History { after: Option<String>, limit: usize, responder: Responder },
     /// The chat answered the request `key`.
     Answer { key: String, answer: Value },
+    /// What became of the last message to another session.
+    Delivery { handle: String, title: String, state: String },
+    /// The bridge did not pass on a text of another session.
+    Refused { handle: String, title: String },
     /// The bridge is gone, or cannot go on; `None`: it gave no reason.
     Ended { code: Option<String> },
 }
@@ -132,6 +145,11 @@ pub struct Link {
     connection: Connection,
     events: mpsc::UnboundedSender<LinkEvent>,
     open: Open,
+    /// The name that the session has in push-messenger.
+    pub name: String,
+    /// Whether the bridge leaves the requests of other sessions to this session; known after its
+    /// greeting.
+    gates: Arc<OnceLock<bool>>,
     /// Ends when the program has ended.
     gone: Option<JoinHandle<()>>,
 }
@@ -184,9 +202,24 @@ impl Link {
             "permissionMode": hello.permission_mode,
             "hasGoal": hello.has_goal,
             "images": hello.images,
+            "gatesSessions": true,
         });
-        tokio::spawn(read(connection.clone(), params, inbound, events.clone()));
-        (Self { connection, events, open: Open::default(), gone: None }, received)
+        let gates = Arc::default();
+        tokio::spawn(read(connection.clone(), params, inbound, events.clone(), Arc::clone(&gates)));
+        let name = hello.title.clone();
+        (Self { connection, events, open: Open::default(), name, gates, gone: None }, received)
+    }
+
+    /// `false`: a bridge of before. `None`: it did not greet yet.
+    pub fn gates(&self) -> Option<bool> {
+        self.gates.get().copied()
+    }
+
+    /// Tells what becomes of the prompt `id` of another session. A bridge of before gets nothing.
+    pub fn prompt_state(&self, id: &str, state: &str) {
+        if self.gates() == Some(true) {
+            self.tell("attach/promptState", json!({ "promptId": id, "state": state }));
+        }
     }
 
     /// Ends the bridge. The answer ends when the program has signed out and is gone.
@@ -258,12 +291,15 @@ async fn read(
     hello: Value,
     mut inbound: mpsc::UnboundedReceiver<Inbound>,
     events: mpsc::UnboundedSender<LinkEvent>,
+    gates: Arc<OnceLock<bool>>,
 ) {
-    if connection.request("attach/hello", Some(hello)).await.is_err() {
+    let Ok(greeting) = connection.request("attach/hello", Some(hello)).await else {
         // A bridge without `attach` ends at once; one with another protocol refuses.
         let _ = events.send(LinkEvent::Ended { code: Some("too_old".to_owned()) });
         return connection.close();
-    }
+    };
+    let features = greeting.get("features").and_then(Value::as_array);
+    let _ = gates.set(features.is_some_and(|features| features.iter().any(|feature| feature == "gate")));
     let mut taken = VecDeque::new();
     let mut code = None;
     while let Some(message) = inbound.recv().await {
@@ -302,6 +338,14 @@ fn notified(method: &str, params: Value) -> Option<LinkEvent> {
             Some(LinkEvent::State { state, code })
         }
         "attach/tools" => Some(LinkEvent::Tools(params)),
+        "attach/delivery" | "attach/refused" => {
+            let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+            let (handle, title) = (text("handle"), text("title"));
+            Some(match method {
+                "attach/delivery" => LinkEvent::Delivery { handle, title, state: text("state") },
+                _ => LinkEvent::Refused { handle, title },
+            })
+        }
         _ => None,
     }
 }
@@ -329,9 +373,14 @@ fn asked(
                 taken.pop_front();
             }
             taken.push_back(params.prompt_id.clone());
-            let PromptParams { text, prompt_id: id, images, sender, .. } = params;
+            let PromptParams { text, prompt_id: id, images, mut sender, .. } = params;
+            // What the bridge does not know is `null`: it counts as missing.
+            if let Some(sender) = sender.as_object_mut() {
+                sender.retain(|_, value| !value.is_null());
+            }
             let sender = serde_json::from_value(sender).ok();
-            Some(LinkEvent::Prompt(RemotePrompt { id, text, images, origin, sender, is_steer, responder }))
+            let standing = Standing::default();
+            Some(LinkEvent::Prompt(RemotePrompt { id, text, images, origin, sender, is_steer, standing, responder }))
         }
         method::INTERRUPT => Some(LinkEvent::Interrupt(responder)),
         method::GET_STATE => Some(LinkEvent::GetState(responder)),

@@ -335,6 +335,7 @@ fn forward_diagnostics_env(command: EngineCommand, ctx: &coda_diagnostics::Diagn
 
 fn main() -> Result<()> {
     let mut cli = Cli::parse();
+    coda_boot::check_home()?;
 
     // Host-local credential maintenance runs before diagnostics are opened and
     // exits without returning: an authorization URL or a device code belongs in
@@ -1379,3 +1380,6 @@ mod tests {
     // new home; this crate's `interactive_accepts_model_and_system_prompt`
     // above already covers it wired through `Cli`.
 }}
+
+#[cfg(test)]
+coda_test_home::guard!();

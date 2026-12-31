@@ -30,6 +30,8 @@
 
 #![cfg(windows)]
 
+coda_test_home::guard!();
+
 use std::process::{Command, Stdio};
 
 /// The environment variable that turns this test binary into the child that

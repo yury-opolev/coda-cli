@@ -12,6 +12,8 @@
 //! `--no-mcp`, and a fake credential pointing at a loopback SSE fixture. No
 //! real profile, provider or key is touched.
 
+coda_test_home::guard!();
+
 mod support;
 
 use std::time::Duration;

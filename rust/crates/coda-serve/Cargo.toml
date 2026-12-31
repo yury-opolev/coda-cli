@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lib]
+# A doc test cannot have the guard of coda-test-home.
+doctest = false
+
 [dependencies]
 coda-proto = { workspace = true }
 coda-agent = { workspace = true }
@@ -36,6 +40,7 @@ clap = { workspace = true }
 futures = { workspace = true }
 
 [dev-dependencies]
+coda-test-home.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "time", "test-util"] }
 tempfile = "3"
 coda-mcp = { workspace = true, features = ["test-support"] }

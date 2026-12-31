@@ -16,6 +16,8 @@
 //! process runs with a temporary `CODA_HOME`/working directory and
 //! `--no-mcp`.
 
+coda_test_home::guard!();
+
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;

@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "properties": {
+    "ofOthers": {
+      "type": "boolean",
+      "description": "`true` withdraws the texts of other agents, those with a `sender`. Without it only the\nperson's own are withdrawn, and the others stay queued.",
+      "default": false
+    }
+  },
+  "title": "RecallSteeringParams",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

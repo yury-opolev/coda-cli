@@ -118,3 +118,6 @@ pub use tool::{
         ToolSource, UserQuestion,
 };
 pub use tools::{built_in_file_tools, built_in_tools};
+
+#[cfg(test)]
+coda_test_home::guard!();

@@ -1420,6 +1420,7 @@ impl App {
     /// Bounded, because a client that hangs on exit is worse than one that
     /// gives up on a graceful stop.
     pub(crate) async fn close_out(&mut self, deadline: tokio::time::Instant) -> Result<()> {
+        self.remote_loses_requests();
         // The authentication flow first: a preparation has written nothing and
         // is dropped, but a commit in flight is awaited, because a transaction
         // abandoned half-written would leave a profile this process then
@@ -1437,6 +1438,7 @@ impl App {
             // the way to the exit.
             return Ok(());
         }
+        self.forget_news(deadline).await;
         let instance = self.view.engine_instance_id().map(str::to_string);
         self.pending.decline_live(instance.as_deref());
         let started = std::time::Instant::now();

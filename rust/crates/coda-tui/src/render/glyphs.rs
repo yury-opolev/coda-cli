@@ -114,6 +114,8 @@ pub const OPTION_BLANK: &str = "  ";
 
 /// A chosen radio option. Filled, so the choice survives a monochrome
 /// terminal rather than depending on colour.
+/// Each of them can stand for the double quote.
+pub const DOUBLE_QUOTES: [char; 7] = ['"', '\u{201C}', '\u{201D}', '\u{201E}', '\u{201F}', '\u{2033}', '\u{FF02}'];
 pub const RADIO_ON: &str = "(\u{25CF})"; // "(●)"
 /// An unchosen radio option.
 pub const RADIO_OFF: &str = "( )";

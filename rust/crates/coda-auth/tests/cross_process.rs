@@ -9,6 +9,8 @@
 //! blocks its refresh on a barrier until the child has *exited*, so the race
 //! is decided by ordering, not by timing.
 
+coda_test_home::guard!();
+
 use std::sync::Arc;
 
 use coda_auth::provider::AuthProvider;
@@ -145,7 +147,7 @@ async fn a_login_in_another_process_survives_a_refresh_in_this_one() {
 
 /// Logs out of the profile named by `CODA_TEST_CHILD_PROFILE`.
 /// Ignored so it only runs when the parent invokes it explicitly.
-#[ignore]
+#[ignore = "a child process of the tests above"]
 #[tokio::test]
 async fn the_child_process_logs_out() {
     let manager = child_manager();
@@ -154,7 +156,7 @@ async fn the_child_process_logs_out() {
 
 /// Stores a fresh credential for the profile named by
 /// `CODA_TEST_CHILD_PROFILE`, as a login in another process would.
-#[ignore]
+#[ignore = "a child process of the tests above"]
 #[tokio::test]
 async fn the_child_process_signs_a_new_account_in() {
     let manager = child_manager();

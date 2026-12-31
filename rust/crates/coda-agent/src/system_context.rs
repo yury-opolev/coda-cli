@@ -7,7 +7,7 @@
 //! section itself. The notes are informational only: they never change the
 //! tool set or permissions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
 pub const MAX_KEY_CHARS: usize = 64;
@@ -71,6 +71,8 @@ pub fn validate_key(key: &str) -> Result<(), SystemContextError> {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct SystemContext {
     blocks: BTreeMap<String, String>,
+    /// Keys that hold for this process and this session only.
+    transient: BTreeSet<String>,
 }
 
 // The text is deliberately absent from debug output.
@@ -99,6 +101,29 @@ impl SystemContext {
 
     /// Sets (`Some`) or removes (`None`) a key.
     pub fn apply(&mut self, key: &str, text: Option<&str>) -> Result<(), SystemContextError> {
+        self.set(key, text)?;
+        self.transient.remove(key);
+        Ok(())
+    }
+
+    /// [`Self::apply`] for a block that no file and no fork gets.
+    pub fn apply_transient(&mut self, key: &str, text: Option<&str>) -> Result<(), SystemContextError> {
+        self.apply(key, text)?;
+        if text.is_some() {
+            self.transient.insert(key.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Without the transient blocks: what is saved, and what a fork starts with.
+    pub fn lasting(mut self) -> Self {
+        for key in std::mem::take(&mut self.transient) {
+            self.blocks.remove(&key);
+        }
+        self
+    }
+
+    fn set(&mut self, key: &str, text: Option<&str>) -> Result<(), SystemContextError> {
         match text {
             None => {
                 validate_key(key)?;
@@ -176,6 +201,15 @@ impl SystemContextHandle {
 
     pub fn apply(&self, key: &str, text: Option<&str>) -> Result<(), SystemContextError> {
         self.0.write().expect("system context poisoned").apply(key, text)
+    }
+
+    pub fn apply_transient(&self, key: &str, text: Option<&str>) -> Result<(), SystemContextError> {
+        self.0.write().expect("system context poisoned").apply_transient(key, text)
+    }
+
+    /// See [`SystemContext::lasting`].
+    pub fn lasting(&self) -> SystemContext {
+        self.snapshot().lasting()
     }
 
     pub fn replace(&self, context: SystemContext) {

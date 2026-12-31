@@ -71,7 +71,7 @@ use crate::dispatch::{
     ServeBackend, SetEffortParams, SetGoalParams, SetModelParams, SetPermissionModeParams,
     SetSystemPromptParams, SteerParams,
 };
-use crate::dispatch::{AdjustEffortParams, McpAttachParams, McpAuthParams};
+use crate::dispatch::{AdjustEffortParams, McpAttachParams, McpAuthParams, RecallSteeringParams};
 use crate::talk::TalkPermission;
 use crate::prompts::{ImageAwareQuestion, PromptChannel, WirePermissionPrompt, WirePlanApprover, WireUserQuestion};
 use crate::mcp::McpBundle;
@@ -2921,11 +2921,12 @@ impl ServeHost {
     }
 
     /// The operator's queued steering, withdrawn so it is saved instead of
-    /// dropped when the turn ends.
+    /// dropped when the turn ends. The text of another agent is dropped: after the restart it
+    /// would read as the operator's own.
     fn recall_restart_steering(&self) -> Vec<String> {
         self.session
             .steering
-            .recall_all()
+            .recall_if(|entry| entry.sender.is_none())
             .into_iter()
             .filter(|e| e.kind == coda_agent::steering::InboxItemKind::Message)
             .map(|e| restart_steering_text(&e))
@@ -4570,7 +4571,7 @@ impl ServeBackend for ServeHost {
                 // the turn end, or the message may be empty — each reported
                 // with its exact reason rather than a mute `ok:false` (§2.7).
                 use coda_agent::steering::SteerRejectReason as Reject;
-                match self.session.steering.enqueue_message(p.text.as_str(), images) {
+                match self.session.steering.enqueue_message_of(p.sender, p.text.as_str(), images) {
                     Ok(entry) => SteerResponse::accepted(entry.id),
                     Err(Reject::Sealed) => SteerResponse::refused("turnEnding", None),
                     Err(Reject::EmptyText) => SteerResponse::refused("emptyText", None),
@@ -4611,12 +4612,12 @@ impl ServeBackend for ServeHost {
         steer_reply(resp)
     }
 
-    async fn session_recall_steering(&self) -> Result<Value, RpcError> {
-        // Snapshot `enqueuedAt` before recalling: `recall_all` synchronously
+    async fn session_recall_steering(&self, p: RecallSteeringParams) -> Result<Value, RpcError> {
+        // Snapshot `enqueuedAt` before recalling: the recall synchronously
         // drives the steering observer, which removes these entries from
         // `EngineState`'s pending projection.
         let pending_before = self.engine_state.steering_pending_snapshot();
-        let recalled = self.session.steering.recall_all();
+        let recalled = self.session.steering.recall_if(|entry| entry.sender.is_some() == p.of_others);
         let messages: Vec<RecalledMessage> = recalled
             .iter()
             .map(|entry| RecalledMessage {
@@ -4860,8 +4861,13 @@ impl ServeBackend for ServeHost {
         if p.session_id != self.active_session_id() {
             return Err(RpcError::session_not_found());
         }
-        self.system_context
-            .apply(&p.key, p.text.as_deref())
+        let text = p.text.as_deref();
+        let applied = if p.transient {
+            self.system_context.apply_transient(&p.key, text)
+        } else {
+            self.system_context.apply(&p.key, text)
+        };
+        applied
             .map_err(|error| RpcError::invalid_params(error.to_string()))?;
         let session_id = self.active_session_id();
         if let Err(error) = self.presentation.persist_system_context(&session_id).await {
@@ -6418,6 +6424,7 @@ impl ServeHost {
             let _writer = self.presentation.lock_writer().await;
             let store = SessionTranscriptStore::new(&self.working_dir);
             let _ = store.save_usage(&new_id, &self.engine_state.stored_usage()).await;
+            self.system_context.replace(self.system_context.lasting());
             let _ = store.save_system_context(&new_id, &self.system_context.snapshot()).await;
         }
 
@@ -9932,7 +9939,7 @@ mod tests {
 
         // The steering inbox must not have been opened for a turn that never
         // started.
-        let steer = host.session_steer(SteerParams { text: "late".into(), images: None }).await.unwrap();
+        let steer = host.session_steer(SteerParams { text: "late".into(), images: None, sender: None }).await.unwrap();
         assert_eq!(steer["ok"], false);
         assert_eq!(steer["rejectedReason"], "noActiveTurn");
 
@@ -10803,7 +10810,7 @@ mod tests {
         assert_eq!(state["turn"]["phase"], "preparing");
 
         let resp = host
-            .session_steer(SteerParams { text: "steer the new turn".into(), images: None })
+            .session_steer(SteerParams { text: "steer the new turn".into(), images: None, sender: None })
             .await
             .unwrap();
         assert_eq!(
@@ -10927,7 +10934,7 @@ mod tests {
 
         host.begin_draining(None, drain_deadline()).await.unwrap();
         let resp = host
-            .session_steer(SteerParams { text: "finish up".into(), images: None })
+            .session_steer(SteerParams { text: "finish up".into(), images: None, sender: None })
             .await
             .unwrap();
         assert_eq!(resp["ok"], true, "the running turn still takes steering: {resp}");
@@ -11053,7 +11060,7 @@ mod tests {
         // operator would type the follow-up.
         tokio::time::timeout(Duration::from_secs(5), client.paused[0].notified()).await.unwrap();
         let steer = host
-            .session_steer(SteerParams { text: "operator correction".into(), images: None })
+            .session_steer(SteerParams { text: "operator correction".into(), images: None, sender: None })
             .await
             .unwrap();
         assert_eq!(steer["ok"], true, "{steer}");
@@ -11162,7 +11169,7 @@ mod tests {
         let (host, _rx) = host_with_events(dir.path());
         let _compaction =
             host.try_claim_turn("c1", "", TurnKind::Compaction).expect("claim succeeds");
-        let resp = host.session_steer(SteerParams { text: "steer".into(), images: None }).await.unwrap();
+        let resp = host.session_steer(SteerParams { text: "steer".into(), images: None, sender: None }).await.unwrap();
         assert_eq!(resp["ok"], false);
         assert_eq!(
             resp["rejectedReason"], "turnEnding",
@@ -11400,11 +11407,14 @@ mod tests {
     /// Diagnostic: does the engine find a usable provider on this machine?
     ///
     /// Touches the credential store and may perform a token exchange, so it is
-    /// ignored by default. Run explicitly with:
+    /// ignored by default. Name your home folder in `CODA_TEST_REAL_HOME` and run it with:
     /// `cargo test -p coda-serve credential_diagnostic -- --ignored --nocapture`
-    #[ignore]
+    #[ignore = "uses a real login; see CODA_TEST_REAL_HOME in rust/README.md"]
     #[tokio::test]
     async fn credential_diagnostic() {
+        if !coda_test_home::runs_with_real_home("host::tests::credential_diagnostic") {
+            return;
+        }
         let storage = match credential_storage() {
             Ok(storage) => storage,
             Err(e) => {
@@ -11527,7 +11537,7 @@ mod tests {
         let state = host.session_get_state(GetStateParams::default()).await.unwrap();
         assert_eq!(state["lifecycle"], "initializing");
         assert!(state.get("turn").is_none());
-        let steering = host.session_steer(SteerParams { text: "not a future prompt".into(), images: None }).await.unwrap();
+        let steering = host.session_steer(SteerParams { text: "not a future prompt".into(), images: None, sender: None }).await.unwrap();
         assert_eq!(steering["ok"], false, "handshakes cannot consume steering");
         assert_eq!(steering["rejectedReason"], "noActiveTurn");
         drop(client);
@@ -11736,7 +11746,7 @@ mod tests {
             })
         };
         tokio::time::timeout(Duration::from_secs(2), client.started.notified()).await.unwrap();
-        assert_eq!(host.session_steer(SteerParams { text: "stranded-original".into(), images: None }).await.unwrap()["ok"], true);
+        assert_eq!(host.session_steer(SteerParams { text: "stranded-original".into(), images: None, sender: None }).await.unwrap()["ok"], true);
         host.session_interrupt().await.unwrap();
         let result = tokio::time::timeout(Duration::from_secs(2), first).await.unwrap().unwrap().unwrap();
         assert_eq!(result["interrupted"], true);
@@ -11781,7 +11791,7 @@ mod tests {
         // A steering message queued just before the interrupt races the turn
         // end — it must surface as a `cancelledTurnEnded` outcome, not vanish
         // silently (§2.7 F1 gap this closes).
-        assert_eq!(host.session_steer(SteerParams { text: "never delivered".into(), images: None }).await.unwrap()["ok"], true);
+        assert_eq!(host.session_steer(SteerParams { text: "never delivered".into(), images: None, sender: None }).await.unwrap()["ok"], true);
         host.session_interrupt().await.unwrap();
 
         let result = tokio::time::timeout(Duration::from_secs(2), run).await.unwrap().unwrap().unwrap();
@@ -11805,7 +11815,7 @@ mod tests {
     async fn pending_steering_is_withdrawn_when_the_turn_guard_exits_early() {
         let host = make_host();
         let turn = host.try_claim_turn("test-turn", "", TurnKind::Prompt).unwrap();
-        assert_eq!(host.session_steer(SteerParams { text: "not delivered".into(), images: None }).await.unwrap()["ok"], true);
+        assert_eq!(host.session_steer(SteerParams { text: "not delivered".into(), images: None, sender: None }).await.unwrap()["ok"], true);
         drop(turn);
         assert!(!host.session.steering.has_pending());
         assert!(host.session.steering.enqueue("late").is_none());
@@ -11815,17 +11825,53 @@ mod tests {
     async fn pending_recall_withdraws_only_undelivered_messages() {
         let host = make_host();
         let _turn = host.try_claim_turn("test-turn", "", TurnKind::Prompt).unwrap();
-        let delivered = host.session_steer(SteerParams { text: "already delivered".into(), images: None }).await.unwrap();
+        let delivered = host.session_steer(SteerParams { text: "already delivered".into(), images: None, sender: None }).await.unwrap();
         let taken = host.session.steering.take_all_for_delivery();
         assert_eq!(taken[0].id, delivered["messageId"]);
-        let pending = host.session_steer(SteerParams { text: "edit me".into(), images: None }).await.unwrap();
-        let recalled = host.session_recall_steering().await.unwrap();
+        let pending = host.session_steer(SteerParams { text: "edit me".into(), images: None, sender: None }).await.unwrap();
+        let recalled = host.session_recall_steering(Default::default()).await.unwrap();
         assert_eq!(recalled["messages"].as_array().unwrap().len(), 1);
         assert_eq!(recalled["messages"][0]["id"], pending["messageId"]);
         assert_eq!(recalled["messages"][0]["text"], "edit me");
         assert!(!host.session.steering.has_pending(), "recalled text must no longer be deliverable");
-        assert!(host.session_recall_steering().await.unwrap()["messages"].as_array().unwrap().is_empty());
+        assert!(host.session_recall_steering(Default::default()).await.unwrap()["messages"].as_array().unwrap().is_empty());
         assert!(host.session.steering.take_all_for_delivery().is_empty());
+    }
+
+    /// A text of the person and one of another session wait in the running turn.
+    async fn queue_of_two(host: &ServeHost) {
+        let theirs = json!({ "text": "theirs", "sender": { "handle": "bob", "title": "Shop", "isSession": true } });
+        for steer in [json!({ "text": "mine" }), theirs] {
+            assert_eq!(crate::dispatch::dispatch("session/steer", Some(steer), host).await.unwrap()["ok"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recall_leaves_the_texts_of_other_agents_queued() {
+        let host = make_host();
+        let _turn = host.try_claim_turn("test-turn", "", TurnKind::Prompt).unwrap();
+        queue_of_two(&host).await;
+        let recall = |params| crate::dispatch::dispatch("session/recallSteering", params, &*host);
+        let texts = |answer: Value| -> Vec<String> {
+            let messages = answer["messages"].as_array().unwrap();
+            messages.iter().map(|message| message["text"].as_str().unwrap().to_owned()).collect()
+        };
+        assert_eq!(texts(recall(None).await.unwrap()), ["mine"]);
+        let state = host.session_get_state(GetStateParams::default()).await.unwrap();
+        let pending = state["steering"]["pending"].as_array().unwrap();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(pending[0]["sender"], json!({ "handle": "bob", "title": "Shop", "isSession": true }));
+        // The client takes them back when it does not want them any more.
+        assert_eq!(texts(recall(Some(json!({ "ofOthers": true }))).await.unwrap()), ["theirs"]);
+        assert!(!host.session.steering.has_pending());
+    }
+
+    #[tokio::test]
+    async fn a_restart_does_not_keep_the_text_of_another_agent_as_the_persons_own() {
+        let host = make_host();
+        let _turn = host.try_claim_turn("test-turn", "", TurnKind::Prompt).unwrap();
+        queue_of_two(&host).await;
+        assert_eq!(host.recall_restart_steering(), ["mine"]);
     }
 
     mod image_steering {
@@ -11838,7 +11884,7 @@ mod tests {
         }
 
         fn steer(text: &str, images: Vec<Value>) -> SteerParams {
-            SteerParams { text: text.into(), images: Some(images) }
+            SteerParams { text: text.into(), images: Some(images), sender: None }
         }
 
         #[tokio::test]
@@ -11927,7 +11973,7 @@ mod tests {
             let state = host.session_get_state(GetStateParams::default()).await.unwrap();
             assert_eq!(state["steering"]["pendingCount"], 2);
 
-            host.session_recall_steering().await.unwrap();
+            host.session_recall_steering(Default::default()).await.unwrap();
             let whole = "A".repeat(coda_agent::steering::MAX_QUEUED_IMAGE_BYTES + 4);
             let resp = host.session_steer(steer("too big", vec![image("image/png", &whole)])).await.unwrap();
             assert_eq!(resp["rejectedReason"], "attachmentCapacity");
@@ -11943,7 +11989,7 @@ mod tests {
                 .await
                 .unwrap();
             host.session_steer(steer("second", Vec::new())).await.unwrap();
-            let recalled = host.session_recall_steering().await.unwrap();
+            let recalled = host.session_recall_steering(Default::default()).await.unwrap();
             let messages = recalled["messages"].as_array().unwrap();
             assert_eq!(messages.len(), 2);
             assert_eq!(
@@ -12880,7 +12926,7 @@ mod tests {
         let host = make_host();
         // Steering inbox is sealed when no turn is running.
         let r = host
-            .session_steer(SteerParams { text: "steer without a turn".into(), images: None })
+            .session_steer(SteerParams { text: "steer without a turn".into(), images: None, sender: None })
             .await
             .unwrap();
         assert_eq!(r["ok"], false, "steer with no turn running must return ok:false");
@@ -19667,7 +19713,7 @@ mod tests {
                 host.task_manager.list().into_iter().find(|t| t.kind == TaskKind::Shell)
             };
             wait_for("the command to start", || shell(&host).is_some()).await;
-            let steer = host.session_steer(SteerParams { text: "also check X".into(), images: None }).await.unwrap();
+            let steer = host.session_steer(SteerParams { text: "also check X".into(), images: None, sender: None }).await.unwrap();
             assert_eq!(steer["ok"], true, "{steer}");
 
             let started = std::time::Instant::now();
@@ -20242,7 +20288,7 @@ mod tests {
                 a.task_manager.list().iter().any(|t| t.kind == TaskKind::Shell)
             })
             .await;
-            let steer = a.session_steer(SteerParams { text: "also check X".into(), images: None }).await.unwrap();
+            let steer = a.session_steer(SteerParams { text: "also check X".into(), images: None, sender: None }).await.unwrap();
             assert_eq!(steer["ok"], true, "{steer}");
             let r = dispatch("session/prepareRestart", Some(json!({ "drainTimeoutMs": 300 })), a.as_ref())
                 .await
@@ -21222,6 +21268,29 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn transient_context_is_read_and_never_saved_or_forked() {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, client) = host_in(dir.path());
+            let started = init(&host, json!({ "systemContext": [{ "key": "audit", "text": "KEPT" }] })).await.unwrap();
+            let id = started["sessionId"].as_str().unwrap();
+            let store = SessionTranscriptStore::new(dir.path());
+            let keys = |context: Option<coda_agent::system_context::SystemContext>| context.unwrap_or_default().keys();
+            let note = json!({ "sessionId": id, "key": "news", "text": "NEWS", "transient": true });
+            prompt(&host, "hello").await;
+            dispatch("session/setSystemContext", Some(note), host.as_ref()).await.unwrap();
+            assert_eq!(keys(store.load_session(id).await.unwrap().system_context), ["audit"]);
+            prompt(&host, "again").await;
+            assert!(system(&client).contains("NEWS"));
+            assert_eq!(keys(store.load_session(id).await.unwrap().system_context), ["audit"]);
+
+            let forked = dispatch("session/fork", Some(json!({})), host.as_ref()).await.unwrap();
+            let new_id = forked["newSessionId"].as_str().unwrap();
+            prompt(&host, "in the fork").await;
+            assert!(system(&client).contains("KEPT") && !system(&client).contains("NEWS"));
+            assert_eq!(keys(store.load_session(new_id).await.unwrap().system_context), ["audit"]);
+        }
+
+        #[tokio::test]
         async fn a_steered_turn_sees_the_context_and_later_changes() {
             use std::collections::VecDeque;
 
@@ -21281,7 +21350,7 @@ mod tests {
             };
             tokio::time::timeout(Duration::from_secs(5), client.paused.notified()).await.unwrap();
             let steer = host
-                .session_steer(SteerParams { text: "correction".into(), images: None })
+                .session_steer(SteerParams { text: "correction".into(), images: None, sender: None })
                 .await
                 .unwrap();
             assert_eq!(steer["ok"], true, "{steer}");

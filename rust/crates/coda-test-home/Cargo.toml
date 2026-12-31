@@ -1,0 +1,19 @@
+[package]
+name = "coda-test-home"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tests only: a home folder of its own for each test program."
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+ctor = "1"
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"

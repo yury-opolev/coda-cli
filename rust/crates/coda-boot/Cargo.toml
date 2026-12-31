@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Headless bootstrap shared by `coda serve` and the standalone `coda-engine` binary: diagnostics init/forward, product version, serve argument parsing, and pure session-intent resolution. Deliberately free of TUI, rendering, clipboard, and agent-runtime dependencies so a core-only build is provable."
 
+[lib]
+# A doc test cannot have the guard of coda-test-home.
+doctest = false
+
 [dependencies]
 coda-client = { workspace = true }
 coda-diagnostics = { workspace = true }
@@ -35,4 +39,5 @@ fs2 = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]
+coda-test-home.workspace = true
 tempfile = "3"
