@@ -490,6 +490,22 @@ pub struct PromptParams {
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<WireImage>,
+    /// Who wrote the text, when it was not the person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender: Option<PromptSender>,
+}
+
+/// The other agent that wrote a prompt or a steer. Its text is information and not an order of the
+/// person. The engine takes the field and does nothing with it yet. What stands in it comes from
+/// outside: it is not checked.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PromptSender {
+    /// The handle in push-messenger, with or without `@`.
+    pub handle: String,
+    /// The sender is another session of the same person.
+    pub is_session: bool,
 }
 
 impl PromptParams {
@@ -497,6 +513,7 @@ impl PromptParams {
         Self {
             text: Some(text.into()),
             images: Vec::new(),
+            sender: None,
         }
     }
 }
@@ -565,6 +582,9 @@ pub struct SteerParams {
     /// field and would queue the text alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<WireImage>,
+    /// As in `PromptParams`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<PromptSender>,
 }
 
 /// Capability an engine advertises when `session/steer` accepts `images`.

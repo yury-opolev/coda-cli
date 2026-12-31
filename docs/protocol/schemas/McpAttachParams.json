@@ -11,6 +11,10 @@
           "type": "null"
         }
       ]
+    },
+    "isBridge": {
+      "type": "boolean",
+      "description": "The server is push-messenger's bridge, and the client started it by itself. Then two of its calls\nneed no approval: `list_sessions`, and `send_message` to the owner or to a listed session.\nWithout this, each call is asked for, whatever the names of the server and its tools are. The\nperson's deny rules refuse each tool of the bridge."
     }
   },
   "description": "`mcp/attach`: the server that the client gives to the running engine. There is one at a time: a new\none takes the place of the last, and without `server` the last one goes. It is in no `.mcp.json`\nand not in `mcp/list`, and it goes with the engine.",

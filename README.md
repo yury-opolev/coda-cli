@@ -552,10 +552,19 @@ You need a push-messenger server that has computers turned on, and its program `
   can run commands on this computer. `/remote-control` then connects only after
   `/remote-control yes`. A goal counts until you clear it with `/goal`, also when it was reached.
 - **Messages of your other sessions** come as information. While the engine works on one, each command
-  and each change is asked for, except what your own allow rules permit. With approvals off they are
-  refused.
+  and each change is asked for. With approvals off they are refused.
 - **Your connected sessions see each other** and can write to each other. Nothing is restarted. Your sessions
   without `/remote-control` stay out of it.
+- **Two things need no approval:** the list of your sessions, and a message to you or to a session of that
+  list. This holds also while the engine works on a message of another session. The session that gets a
+  message still asks you before it runs a command or changes a file. Everything else is asked for: a message
+  to somebody else, a picture, a file, a note to you. Subagents and scheduled runs are always asked for. Plan
+  mode refuses all of it.
+- **Each message can start work** in the other session, and that costs usage. To forbid
+  these messages, put `"permissions": { "deny": ["mcp__push_send_message"] }` into `~/.coda/settings.json`. Then
+  they are refused without a question, with approvals off and for subagents too. It works for each tool of
+  push-messenger, and it counts from the next start of the engine. To take the tools away from all your
+  sessions, set `remote.tools` to `false`.
 - **After `--code`,** Coda shows the key of this computer. Approve it in push-messenger within ten minutes,
   and only when the same key is there.
 - After `coda --resume <id>`, `/remote-control` gives the same chat again, with what it missed. A fork
@@ -565,10 +574,12 @@ Coda keeps the server's address and a random value in `~/.coda/settings.json`. T
 storage. A project file can set none of this:
 
 ```json
-{ "remote": { "server": "https://chat.example.com", "bridgePath": "C:\\tools\\push-agent-bridge.exe", "autoConnect": false } }
+{ "remote": { "server": "https://chat.example.com", "bridgePath": "C:\\tools\\push-agent-bridge.exe", "autoConnect": false, "tools": true } }
 ```
 
-`autoConnect` connects each new session by itself, except while approvals are off.
+`autoConnect` connects each new session by itself, except while approvals are off. `"tools": false` counts from
+the next `/remote-control`. The session is then still a chat, but it does not see your other sessions.
+
 ### Model, effort & context
 
 - **`/model [id]`** shows or sets the chat model. With no argument it lists the

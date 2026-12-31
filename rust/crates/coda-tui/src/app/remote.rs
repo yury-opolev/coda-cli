@@ -104,6 +104,8 @@ struct Active {
     unsent: HashSet<String>,
     /// Prompts of the chat whose turn runs.
     waiting: Vec<Responder>,
+    /// The user did not turn the tools off.
+    takes_tools: bool,
     /// The bridge's tools for the engine: with them the session sees the user's other sessions.
     tools: Option<McpAttachedServer>,
 }
@@ -279,7 +281,7 @@ fn decision(prompt: &PendingPrompt, answer: &Value) -> Option<(bool, Option<Stri
 
 impl App {
     /// This session is a chat from now on.
-    fn remote_begins(&mut self, link: Link, mut events: mpsc::UnboundedReceiver<LinkEvent>) {
+    fn remote_begins(&mut self, link: Link, mut events: mpsc::UnboundedReceiver<LinkEvent>, takes_tools: bool) {
         self.remote.runs += 1;
         let (run, tx) = (self.remote.runs, self.remote.tx.clone());
         tokio::spawn(async move {
@@ -303,6 +305,7 @@ impl App {
             last_seen: -1,
             unsent: HashSet::new(),
             waiting: Vec::new(),
+            takes_tools,
             tools: None,
         });
         self.remote_shows();
@@ -546,6 +549,7 @@ impl App {
             }
             LinkEvent::GetState(responder) => responder.respond(json!({ "model": self.state.model })),
             LinkEvent::History { after, limit, responder } => self.remote_reads(after, limit, responder),
+            LinkEvent::Tools(_) if !active.takes_tools => {}
             LinkEvent::Tools(tools) => {
                 active.tools = serde_json::from_value(tools).ok();
                 self.remote_gives_tools();
@@ -750,10 +754,10 @@ impl App {
     }
 
     fn start_remote_prompt(&mut self, prompt: RemotePrompt) {
-        let RemotePrompt { text, images, origin, is_steer, responder, .. } = prompt;
+        let RemotePrompt { text, images, origin, sender, is_steer, responder, .. } = prompt;
         let shown = shown_text(&text, images.len());
         let key = text_key(&text);
-        let params = serde_json::to_value(PromptParams { text: Some(text), images }).unwrap_or_default();
+        let params = serde_json::to_value(PromptParams { text: Some(text), images, sender }).unwrap_or_default();
         match self.connection.send_request(method::PROMPT, Some(params)) {
             Ok(turn) => {
                 self.remote_writes(origin, key, &shown);
@@ -772,6 +776,9 @@ impl App {
         let mut params = json!({ "text": prompt.text });
         if !prompt.images.is_empty() {
             params["images"] = json!(prompt.images);
+        }
+        if let Some(sender) = &prompt.sender {
+            params["sender"] = json!(sender);
         }
         let answer = self.ask::<Value>(method::STEER, Some(params)).await.ok();
         let read = answer.and_then(|answer| Some((serde_json::from_value::<SteerResult>(answer.clone()).ok()?, answer)));

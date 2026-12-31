@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use coda_client::{connect, Connection, Inbound, Responder};
 use coda_proto::jsonrpc::{error_codes, RequestId};
-use coda_proto::messages::{method, WireImage};
+use coda_proto::messages::{method, PromptSender, WireImage};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -77,6 +77,8 @@ pub struct RemotePrompt {
     pub text: String,
     pub images: Vec<WireImage>,
     pub origin: Origin,
+    /// Who wrote it, when the bridge says so.
+    pub sender: Option<PromptSender>,
     /// The bridge saw a turn running.
     pub is_steer: bool,
     /// Answered when the prompt's turn ends.
@@ -108,6 +110,9 @@ struct PromptParams {
     origin: String,
     #[serde(default)]
     images: Vec<WireImage>,
+    /// Read apart: one that cannot be read must not lose the text.
+    #[serde(default)]
+    sender: Value,
 }
 
 #[derive(Deserialize)]
@@ -324,8 +329,9 @@ fn asked(
                 taken.pop_front();
             }
             taken.push_back(params.prompt_id.clone());
-            let PromptParams { text, prompt_id: id, images, .. } = params;
-            Some(LinkEvent::Prompt(RemotePrompt { id, text, images, origin, is_steer, responder }))
+            let PromptParams { text, prompt_id: id, images, sender, .. } = params;
+            let sender = serde_json::from_value(sender).ok();
+            Some(LinkEvent::Prompt(RemotePrompt { id, text, images, origin, sender, is_steer, responder }))
         }
         method::INTERRUPT => Some(LinkEvent::Interrupt(responder)),
         method::GET_STATE => Some(LinkEvent::GetState(responder)),

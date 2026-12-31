@@ -174,9 +174,9 @@ the historical goal/startup details are not a promise of identical defaults.
 | Method | Params | Result |
 |---|---|---|
 | `initialize` | `{ protocolVersion: string, clientInfo?: string, apiKey?: string, sessionId?: string, restore?: true\|false\|"suspended" }` | `{ protocolVersion: string, sessionId: string, serverInfo: string, telemetryLogPath?: string, restored?: RestoredSummary }` |
-| `session/prompt` | `{ text?, images?: [{ mediaType, base64 }] }` | `{ ok, stopReason?, interrupted, goalStatus? }` |
+| `session/prompt` | `{ text?, images?: [{ mediaType, base64 }], sender?: { handle, isSession } }` | `{ ok, stopReason?, interrupted, goalStatus? }` |
 | `session/interrupt` | `{}` | `{ ok }` |
-| `session/steer` | `{ text, images?: [{ mediaType, base64 }] }` | `{ ok, messageId?, rejectedReason?, rejectedDetail? }` |
+| `session/steer` | `{ text, images?: [{ mediaType, base64 }], sender?: { handle, isSession } }` | `{ ok, messageId?, rejectedReason?, rejectedDetail? }` |
 | `session/recallSteering` | `{}` | `{ messages: [{ id, text, enqueuedAt?, images? }] }` |
 | `session/history` | `{}` | `{ messages: [{ role, content }] }` |
 | `session/messages` | `{ sinceIndex }` | `{ messages, nextIndex }` |
@@ -216,6 +216,40 @@ message, as recalled steering is reported `recalled`.
 
 An engine without `steering.images` ignores unknown fields, so a client must not send
 `images` to it: keep the draft and explain instead.
+
+### Messages between sessions (Rust) — `isBridge` and `sender`
+
+A client can give the engine the tools of push-messenger's bridge with `mcp/attach`. With `isBridge: true`
+it says that it started this bridge by itself. The default is `false`. Then two calls need no approval:
+
+- `list_sessions`
+- `send_message` to `owner`, or to a handle that `list_sessions` returned since the engine started. The
+  engine reads the result `{"code":"done","detail":"@bob \"Shop\" on desk: online\n…"}`. The handle stands at the
+  start of each line of `detail`. Another `code` or another format gives no handles.
+
+This does not depend on who wrote the text of the turn. The session that gets the message decides what it does
+with it. Every other call is asked for with `request/permission`, as each MCP call is. The names decide nothing:
+a server of an `.mcp.json` with the same names, or an attached one without the mark, gets no waiver. Set the
+mark only for a program that you trust as much as the engine. Plan mode refuses both calls. Subagents and
+scheduled runs have no waiver.
+
+`permissions.deny` of the user's own `settings.json` wins for each tool of the marked server. The call is refused
+and not asked for, in each permission mode, with a goal, in subagents and in scheduled runs. The engine reads
+these rules when it starts. For other tools it does not use them.
+
+`sender` of `session/prompt` and `session/steer` says that another agent wrote the text. Leave it out for a text
+of the person:
+
+| Field | Meaning |
+|---|---|
+| `handle` | the sender's handle in push-messenger, with or without `@` |
+| `isSession` | the sender is another session of the same person (default `false`) |
+
+The engine takes the field and does nothing with it yet. It does not change the permission mode for such a
+text. The client does that when commands and changes must be asked for.
+
+While the marked server is attached, the system prompt of the main agent has a short text about the tools. It is
+not in `session.systemContext`, and it is not saved.
 
 ### Host system context (Rust) — `session.systemContext` capability
 
@@ -288,7 +322,7 @@ prompt. Each note is a block under a key.
 | `config/set` | `{ key, value }` | `{ ok, key, appliedAt, effective?, error? }` |
 | `mcp/list` | `{}` | `{ servers: McpServer[], enabled, managerAvailable }` |
 | `mcp/auth` | `{ server, action: "login" \| "logout" }` | `{ ok, message }` |
-| `mcp/attach` | `{ server?: { name, command, args?, env? } }` | `{ ok, tools: string[], error? }` |
+| `mcp/attach` | `{ server?: { name, command, args?, env? }, isBridge?: bool }` | `{ ok, tools: string[], error? }` |
 | `session/import` | `{ path }` | `{ ok, sessionId }` |
 | `session/backgroundAll` | `{}` | `{ ok, count }` |
 | `session/stopAllTasks` | `{}` | `{ ok, count }` |
