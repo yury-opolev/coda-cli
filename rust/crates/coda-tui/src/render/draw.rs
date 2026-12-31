@@ -1040,6 +1040,9 @@ pub fn running_tasks_label(count: usize) -> Option<String> {
     }
 }
 
+/// The widest that the name of a session is in the status line.
+const SESSION_NAME_WIDTH: usize = 30;
+
 /// Builds the status line's spans.
 ///
 /// Pure and terminal-free so what the status bar *claims* — connected or not,
@@ -1128,6 +1131,11 @@ pub fn status_spans(
 
     if let Some(remote) = state.remote {
         spans.push(Span::styled(format!("{} {remote} ", glyphs::RULE_VERTICAL), theme.style(Role::Notification)));
+    }
+
+    if let Some(name) = state.session_name() {
+        let name = coda_render::text::truncate_with_ellipsis(name, SESSION_NAME_WIDTH);
+        spans.push(Span::styled(format!("{} {name} ", glyphs::RULE_VERTICAL), theme.style(Role::Notification)));
     }
 
     if let Some(text) = running_tasks_label(state.running_tasks.len()) {
@@ -1834,6 +1842,17 @@ mod tests {
         assert!(!status_text(&state).contains("remote"));
         state.remote = Some("remote: online");
         assert!(status_text(&state).contains("remote: online"));
+    }
+
+    #[test]
+    fn the_status_row_shows_the_name_of_the_session() {
+        let mut state = UiState::new();
+        state.session_id = Some("s1".into());
+        state.named = Some(("s1".into(), "Release notes".into()));
+        assert!(status_text(&state).contains(" Release notes "), "{}", status_text(&state));
+        state.named = Some(("s1".into(), "x".repeat(60)));
+        let shown = status_text(&state);
+        assert!(shown.contains("xxx…") && !shown.contains(&"x".repeat(40)), "{shown}");
     }
 
     #[test]

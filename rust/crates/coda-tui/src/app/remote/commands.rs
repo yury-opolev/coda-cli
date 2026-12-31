@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use tokio::task::JoinHandle;
 
+use super::names::{take_name, take_word};
 use super::*;
 use crate::config::{ConfigError, Paths, Settings};
 use crate::remote::bridge::{computer, find, Computer, ComputerCommand, Refusal};
@@ -22,7 +23,8 @@ const WARNING: &str = "Approvals are off in this session. Whoever controls your 
                        on this computer.";
 const NOT_BY_ITSELF: &str = "Approvals are off in this session, so it did not connect by itself. Run /remote-control to \
                              connect it.";
-const CONTROL: &str = "Usage: /remote-control [off] [--session-requests auto|ask|yolo|refuse]";
+const CONTROL: &str = "Usage: /remote-control [off] [--name \"Name\"] [--session-requests auto|ask|yolo|refuse]";
+const CONNECTED: &str = "This session is connected already. Nothing was changed. Run /remote-rename \"New name\".";
 const CLEAN: &str = "This disconnects the computer from push-messenger, ends remote control of all its sessions and \
                      deletes its key. The next connection starts with new chats. To do it, run /remote-clean yes.";
 const CODE: &str = "Make a code in push-messenger, then run /remote-setup --code <code>.";
@@ -78,18 +80,36 @@ fn setup_words(args: &str) -> Result<(Option<String>, Option<String>), String> {
 enum Control {
     Off,
     /// Connects, or shows the state. The value is for the requests of other sessions.
-    On(Option<SessionRequests>),
+    On { name: Option<String>, value: Option<SessionRequests> },
 }
 
-fn control_words(args: &str) -> Option<Control> {
-    let words: Vec<&str> = args.split_whitespace().collect();
+/// The error is one line for the person.
+fn control_words(args: &str) -> Result<Control, &'static str> {
     // Before, `yes` connected a session without approvals. It is still taken.
-    let words = words.strip_prefix(&["yes"]).unwrap_or(&words);
-    match words {
-        [] => Some(Control::On(None)),
-        ["off"] => Some(Control::Off),
-        ["--session-requests", value] => Some(Control::On(Some(SessionRequests::parse(value)?))),
-        _ => None,
+    let mut rest = match take_word(args) {
+        ("yes", rest) => rest,
+        _ => args,
+    };
+    if rest.trim() == "off" {
+        return Ok(Control::Off);
+    }
+    let (mut name, mut value) = (None, None);
+    loop {
+        let (word, after) = take_word(rest);
+        rest = match word {
+            "" => return Ok(Control::On { name, value }),
+            "--name" if name.is_none() => {
+                let (text, after) = take_name(after).ok_or(CONTROL)?;
+                name = Some(coda_proto::session_name(text)?);
+                after
+            }
+            "--session-requests" if value.is_none() => {
+                let (word, after) = take_word(after);
+                value = Some(SessionRequests::parse(word).ok_or(CONTROL)?);
+                after
+            }
+            _ => return Err(CONTROL),
+        };
     }
 }
 
@@ -184,6 +204,7 @@ impl App {
         match (job, result) {
             (_, Err(Refusal(code))) => self.notice(bridge::explain(&code), NoticeLevel::Warning),
             (Job::Clean, Ok(_)) => {
+                self.remote_was_cleaned();
                 let text = "This computer is disconnected and its key is deleted.";
                 self.notice(text, NoticeLevel::Info);
             }
@@ -210,7 +231,10 @@ impl App {
     }
 
     pub(in crate::app) async fn cmd_remote_control(&mut self, args: &str) {
-        let Some(words) = control_words(args) else { return self.notice(CONTROL, NoticeLevel::Warning) };
+        let words = match control_words(args) {
+            Ok(words) => words,
+            Err(why) => return self.notice(why, NoticeLevel::Warning),
+        };
         match (words, self.remote_status()) {
             (Control::Off, None) => self.notice("Remote control is off.", NoticeLevel::Info),
             (Control::Off, Some(_)) => {
@@ -220,17 +244,18 @@ impl App {
                 self.notice(text, NoticeLevel::Info);
                 self.tell_not_started(not_started);
             }
-            (Control::On(value), None) => {
-                self.start_remote(false, value.unwrap_or_default()).await;
+            (Control::On { name: Some(_), .. }, Some(_)) => self.notice(CONNECTED, NoticeLevel::Warning),
+            (Control::On { name, value }, None) => {
+                self.start_remote(false, value.unwrap_or_default(), name).await;
                 if value.is_some() && self.remote.active.is_some() {
                     self.tell_session_requests();
                 }
             }
-            (Control::On(Some(value)), Some(_)) => {
+            (Control::On { value: Some(value), .. }, Some(_)) => {
                 self.set_session_requests(value).await;
                 self.tell_session_requests();
             }
-            (Control::On(None), Some(state)) => self.show_remote_state(state).await,
+            (Control::On { .. }, Some(state)) => self.show_remote_state(state).await,
         }
     }
 
@@ -259,7 +284,8 @@ impl App {
             "plan" => "plan",
             _ => "yolo",
         };
-        let name = self.remote.active.as_ref().map(|active| active.link.name.clone()).unwrap_or_default();
+        let title = self.remote.active.as_ref().map(|active| active.link.name.as_str());
+        let name = self.state.session_name().or(title).unwrap_or_default();
         let mut text = format!(
             "{state}\nName: {name}\nYour requests: {mode}\nSession requests: {}",
             self.remote.gate.value.name(),
@@ -278,11 +304,11 @@ impl App {
         let paths = self.paths.clone();
         let read = move || Settings::load(&paths).is_ok_and(|settings| RemoteSettings::of(&settings).auto_connect);
         if self.engine_connected && tokio::task::spawn_blocking(read).await.unwrap_or(false) {
-            self.start_remote(true, SessionRequests::default()).await;
+            self.start_remote(true, SessionRequests::default(), None).await;
         }
     }
 
-    async fn start_remote(&mut self, by_itself: bool, value: SessionRequests) {
+    async fn start_remote(&mut self, by_itself: bool, value: SessionRequests, name: Option<String>) {
         if !self.require_engine("/remote-control") {
             return;
         }
@@ -304,14 +330,14 @@ impl App {
         };
         self.remote.restarts = 1;
         self.remote.gate = Gate::of(value);
-        self.link_session(session).await;
+        self.link_session(session, name).await;
         if is_off && self.remote.active.is_some() {
             self.notice(WARNING, NoticeLevel::Warning);
         }
     }
 
-    /// Starts the bridge for this session.
-    pub(super) async fn link_session(&mut self, session: String) {
+    /// Starts the bridge for this session. `name`: the one that the person gives it now.
+    pub(super) async fn link_session(&mut self, session: String, name: Option<String>) {
         let paths = self.paths.clone();
         let read = tokio::task::spawn_blocking(move || ready(&paths, &session)).await;
         let ready = match read {
@@ -319,23 +345,34 @@ impl App {
             Ok(Err(why)) => return self.notice(why, NoticeLevel::Warning),
             Err(_) => return,
         };
-        let folder = self.paths.project_root.clone();
-        let hello = Hello {
-            reference: ready.reference,
-            title: self.remote_title(&folder),
-            folder,
-            permission_mode: self.remote.users_mode().to_owned(),
-            has_goal: self.remote.has_goal,
-            images: self.view.steering_images_capable(),
-        };
+        if let Some(name) = name {
+            self.name_session(name, false).await;
+        }
+        let hello = self.remote_hello(ready.reference);
         match Link::start(&ready.bridge, &ready.server, &hello) {
             Ok((link, events)) => self.remote_begins(link, events, ready.takes_tools),
             Err(_) => self.notice(bridge::explain("cannot_start"), NoticeLevel::Warning),
         }
     }
 
-    /// The folder and how the session began: several sessions can have the same folder.
+    pub(super) fn remote_hello(&self, reference: String) -> Hello {
+        let folder = self.paths.project_root.clone();
+        Hello {
+            reference,
+            title: self.remote_title(&folder),
+            folder,
+            permission_mode: self.remote.users_mode().to_owned(),
+            has_goal: self.remote.has_goal,
+            images: self.view.steering_images_capable(),
+        }
+    }
+
+    /// The name of the session. Without one, the folder and how the session began: several sessions can
+    /// have the same folder.
     fn remote_title(&self, folder: &std::path::Path) -> String {
+        if let Some(name) = self.state.session_name() {
+            return name.to_owned();
+        }
         let folder = folder.file_name().unwrap_or_default().to_string_lossy();
         let first = self.state.transcript.blocks().iter().find_map(|block| match block {
             Block::User { text, .. } => text.lines().find(|line| !line.trim().is_empty()),
@@ -469,21 +506,53 @@ mod tests {
     async fn a_wrong_word_changes_nothing() {
         for args in [
             "--session-requests", "--session-requests all", "--session-requests automatic", "on", "off --session-requests yolo",
-            "--session-requests yolo --session-requests ask", "--session-request yolo",
+            "--session-requests yolo --session-requests ask", "--session-request yolo", "off --name Shop",
+            "--name \"Shop", "--name \"Shop\" two", "--name Shop --name Two", "--name Shop --session-request yolo",
         ] {
             let (_dir, mut harness) = session(with_program(Some("https://chat.example.com")), "default");
             harness.app.cmd_remote_control(args).await;
-            assert_eq!(last(&harness.app), "Usage: /remote-control [off] [--session-requests auto|ask|yolo|refuse]", "{args}");
+            let usage = "Usage: /remote-control [off] [--name \"Name\"] [--session-requests auto|ask|yolo|refuse]";
+            assert_eq!(last(&harness.app), usage, "{args}");
             assert!(harness.app.remote_status().is_none());
         }
     }
 
     #[tokio::test]
+    async fn a_name_goes_with_the_other_words_in_each_order() {
+        for (args, name, value) in [
+            ("--name \"Release notes\"", "Release notes", "automatic"),
+            ("--name Release   notes", "Release notes", "automatic"),
+            ("--name \"Fix --now\" --session-requests yolo", "Fix --now", "yolo"),
+            ("--session-requests ask --name Fix - the -- cart", "Fix - the -- cart", "ask"),
+            ("yes --name Release notes --session-requests refuse", "Release notes", "refuse"),
+        ] {
+            let (_dir, mut harness) = session(with_program(Some("https://chat.example.com")), "default");
+            harness.app.state.named = Some(("s1".into(), "Old".into()));
+            harness.app.cmd_remote_control(args).await;
+            assert_eq!(harness.app.state.session_name(), Some(name), "{args}");
+            harness.app.cmd_remote_control("").await;
+            let state = last(&harness.app);
+            assert!(state.contains(&format!("\nName: {name}\n")), "{state}");
+            assert!(state.contains(&format!("Session requests: {value}")), "{state}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_that_does_not_connect_gets_no_name() {
+        let (_dir, mut harness) = session(json!({}), "default");
+        harness.app.cmd_remote_control("--name Shop").await;
+        assert!(last(&harness.app).contains("/remote-setup https://"));
+        assert_eq!(harness.app.state.session_name(), None);
+        assert!(!harness.calls.lock().unwrap().contains(&"session/setName".to_owned()));
+    }
+
+    #[tokio::test]
     async fn no_file_sets_the_value() {
         let mut settings = with_program(Some("https://chat.example.com"));
-        for key in ["sessionRequests", "runSessionRequests", "session-requests"] {
+        for key in ["sessionRequests", "runSessionRequests", "session-requests", "name", "sessionName", "title"] {
             settings["remote"][key] = json!("yolo");
         }
+        settings["name"] = json!("yolo");
         let (_dir, mut harness) = session(settings.clone(), "default");
         let project = harness.app.paths.project_root.join(".coda");
         std::fs::create_dir_all(&project).unwrap();
@@ -491,6 +560,7 @@ mod tests {
         harness.app.cmd_remote_control("").await;
         harness.app.cmd_remote_control("").await;
         assert!(last(&harness.app).contains("Session requests: automatic"));
+        assert_eq!(harness.app.state.session_name(), None);
     }
 
     #[tokio::test]

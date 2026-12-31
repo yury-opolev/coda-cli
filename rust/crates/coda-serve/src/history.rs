@@ -181,6 +181,7 @@ pub fn project_summary(
         preview,
         preview_truncated: full.is_some(),
         is_current,
+        name: summary.name.clone(),
     }
 }
 

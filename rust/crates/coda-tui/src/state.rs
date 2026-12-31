@@ -578,6 +578,8 @@ pub struct UiState {
     pub activity: Activity,
     pub usage: Usage,
     pub session_id: Option<String>,
+    /// A session and the name that the person gave it. See [`UiState::session_name`].
+    pub named: Option<(String, String)>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub display_mode: ToolDisplayMode,
@@ -742,12 +744,19 @@ impl Default for UiState {
 }
 
 impl UiState {
+    /// The name of this session. One of another session does not count: a fork has none.
+    pub fn session_name(&self) -> Option<&str> {
+        let (session, name) = self.named.as_ref()?;
+        (self.session_id.as_ref() == Some(session)).then_some(name.as_str())
+    }
+
     pub fn new() -> Self {
         Self {
             transcript: Transcript::new(),
             activity: Activity::Initializing,
             usage: Usage::default(),
             session_id: None,
+            named: None,
             model: None,
             effort: None,
             display_mode: ToolDisplayMode::default(),

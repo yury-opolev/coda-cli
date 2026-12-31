@@ -47,6 +47,13 @@
         "isCurrent": {
           "type": "boolean",
           "description": "`true` for the session this engine is currently running."
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The name that the person gave the session."
         }
       },
       "required": [

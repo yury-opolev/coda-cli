@@ -457,9 +457,11 @@ restores the outside-directory restriction for subsequent tool calls.
 Explicit tool restrictions remain in force.
 
 All startup overrides are session-only and never written to `settings.json`.
+`--name` names the session. The name is kept in the session file, so a later
+`--resume` has it too. See [The name of a session](../README.md#the-name-of-a-session).
 
 ```
-coda [--model <ID>] [--provider <ID>] [--effort <LEVEL>]
+coda [--name <NAME>] [--model <ID>] [--provider <ID>] [--effort <LEVEL>]
      [--permission-mode <MODE>] [--yolo]
      [--goal <TEXT>] [--goal-timeout <DUR>] [--max-continuations <N>]
      [--system-prompt <TEXT>] [--system-prompt-file <FILE>]

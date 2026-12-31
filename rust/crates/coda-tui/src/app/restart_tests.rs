@@ -195,6 +195,7 @@ async fn fake_booted(command: coda_client::EngineCommand, effort: bool) -> (crat
             event_cursor: Some(0),
             capabilities: None,
             restored: None,
+            session_name: None,
         },
         session_id: "s1".into(),
         forked_from: None,

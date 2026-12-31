@@ -726,18 +726,18 @@ pub fn tasks(result: &TaskListResult, view: TaskView) -> Browser {
 /// preview of the first user message. Enter fires `Intent::Activate(id)`.
 ///
 /// A preview the engine already capped is marked, so a shortened line is
-/// distinguishable from a short message.
+/// distinguishable from a short message. The names have a column when a session has one.
 pub fn sessions(summaries: &[SessionSummaryDto]) -> Browser {
-    let mut browser = Browser::new(
-        format!("Sessions — {}", summaries.len()),
-        vec![
-            Column::new("#", 3),
-            Column::new("id", 14),
-            Column::new("msgs", 4),
-            Column::new("age", 8),
-            Column::new("preview", 60),
-        ],
-    )
+    // Checked here too: another engine can answer.
+    let name_of = |s: &SessionSummaryDto| coda_proto::session_name(s.name.as_deref()?).ok();
+    let has_names = summaries.iter().any(|s| name_of(s).is_some());
+    let mut columns =
+        vec![Column::new("#", 3), Column::new("id", 14), Column::new("msgs", 4), Column::new("age", 8)];
+    if has_names {
+        columns.push(Column::new("name", 24));
+    }
+    columns.push(Column::new("preview", 60));
+    let mut browser = Browser::new(format!("Sessions — {}", summaries.len()), columns)
     .with_footer("↑/↓ k/j move · Enter resume · / filter · Esc q close")
     .without_detail();
 
@@ -760,16 +760,13 @@ pub fn sessions(summaries: &[SessionSummaryDto]) -> Browser {
                     // Nothing was cut here, but the engine already capped it.
                     preview.push('…');
                 }
-                Item::new(
-                    &s.session_id,
-                    vec![
-                        (i + 1).to_string(),
-                        s.session_id.clone(),
-                        s.message_count.to_string(),
-                        age,
-                        preview,
-                    ],
-                )
+                let mut cells =
+                    vec![(i + 1).to_string(), s.session_id.clone(), s.message_count.to_string(), age];
+                if has_names {
+                    cells.push(name_of(s).unwrap_or_default());
+                }
+                cells.push(preview);
+                Item::new(&s.session_id, cells)
             })
             .collect(),
     );
@@ -838,6 +835,7 @@ mod tests {
                 preview: preview.clone(),
                 preview_truncated: false,
                 is_current: false,
+                name: None,
             })
             .collect();
 
@@ -863,12 +861,26 @@ mod tests {
             preview: "коротко".into(),
             preview_truncated: true,
             is_current: false,
+            name: None,
         }];
 
         let browser = sessions(&summaries);
         let preview = browser.items()[0].cells.last().expect("the preview column");
         assert!(preview.ends_with('…'), "an engine-truncated preview must say so: {preview:?}");
         assert!(preview.starts_with("коротко"), "{preview:?}");
+    }
+
+    #[test]
+    fn the_session_picker_shows_a_name_when_a_session_has_one() {
+        let mut summaries = vec![session_summary("s1", 2, "Fix the cart"), session_summary("s2", 2, "Hello")];
+        let cells = |summaries: &[SessionSummaryDto]| sessions(summaries).items()[1].cells.clone();
+        assert_eq!(cells(&summaries).len(), 5);
+        summaries[0].name = Some("Release notes".into());
+        assert_eq!(cells(&summaries)[4..], [String::new(), "Hello".into()]);
+        summaries[1].name = Some("a\u{202e}b".into());
+        assert_eq!(cells(&summaries)[4], "", "an engine's name is checked too");
+        summaries[1].name = Some("Shop".into());
+        assert_eq!(cells(&summaries)[4..], ["Shop".to_owned(), "Hello".into()]);
     }
 
     #[test]
@@ -1465,6 +1477,7 @@ mod tests {
             preview: preview.into(),
             preview_truncated: false,
             is_current: false,
+            name: None,
         }
     }
 

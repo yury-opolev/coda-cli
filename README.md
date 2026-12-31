@@ -540,6 +540,8 @@ You need a push-messenger server that has computers turned on, and its program `
 /remote-setup https://chat.example.com   connect this computer, once: click Connect in the browser
 /remote-setup --code <code>              the same with a code from push-messenger; then approve it there
 /remote-control                          connect this session; again: show the state
+/remote-control --name "Release notes"   connect this session and name it
+/remote-rename "New name"                rename a connected session, here and in push-messenger
 /remote-control --session-requests ask   what your other sessions may ask for: auto, ask, yolo or refuse
 /remote-control off                      disconnect this session; it goes on in the terminal
 /remote-clean                            disconnect this computer and delete its key
@@ -570,6 +572,35 @@ You need a push-messenger server that has computers turned on, and its program `
   and only when the same key is there.
 - After `coda --resume <id>`, `/remote-control` gives the same chat again, with what it missed. A fork
   is a new session with a new chat.
+
+#### The name of a session
+
+Give a session a name, so that you know it again: in the status line, in the `/resume` list and as the title of its
+chat. Without a name the chat is called after the folder and the first prompt.
+
+```
+coda --name "Release notes"              name the session; it connects nothing
+coda --resume <id> --name "Shop"         also with --continue; with --fork the new session gets the name
+/remote-control --name "Release notes"   name the session when it connects; the name that it had is replaced
+/remote-rename "New name"                rename the session while it is connected
+```
+
+- **A name has 1 to 60 characters.** Spaces are joined. Line breaks, control characters, and characters that change
+  the direction or are invisible are refused. So an emoji that is made of several characters can be refused too.
+  Two sessions can have the same name.
+- **Quotes** hold a name with spaces together. Without them the rest of the line counts for `/remote-rename`, and
+  for `/remote-control --name` the text up to the next option.
+- **The name stays with the session**, also in an exported bundle and after `/import`. A fork has no name until you
+  give it one.
+- **Only you name a session.** The model cannot, a project cannot, and no text from push-messenger or from another
+  session can.
+- **Renaming in push-messenger stays.** Coda tells a chat its new name once, after you gave it. It never does so
+  again at a later connection. With an older `push-agent-bridge` a chat that is there keeps its name: rename it in
+  push-messenger.
+- **If Coda closes before the chat has the name, the chat keeps its old one.** Run `/remote-rename` again. While the
+  connection is away the name waits, and the chat gets it when it is online again.
+
+#### What Coda keeps
 
 Coda keeps the server's address and a random value in `~/.coda/settings.json`. The key is in Windows key
 storage. A project file can set none of this:

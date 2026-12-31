@@ -147,9 +147,8 @@ pub struct Link {
     open: Open,
     /// The name that the session has in push-messenger.
     pub name: String,
-    /// Whether the bridge leaves the requests of other sessions to this session; known after its
-    /// greeting.
-    gates: Arc<OnceLock<bool>>,
+    /// What the bridge knows; there after its greeting.
+    features: Arc<OnceLock<Vec<String>>>,
     /// Ends when the program has ended.
     gone: Option<JoinHandle<()>>,
 }
@@ -204,15 +203,26 @@ impl Link {
             "images": hello.images,
             "gatesSessions": true,
         });
-        let gates = Arc::default();
-        tokio::spawn(read(connection.clone(), params, inbound, events.clone(), Arc::clone(&gates)));
+        let features = Arc::default();
+        tokio::spawn(read(connection.clone(), params, inbound, events.clone(), Arc::clone(&features)));
         let name = hello.title.clone();
-        (Self { connection, events, open: Open::default(), name, gates, gone: None }, received)
+        (Self { connection, events, open: Open::default(), name, features, gone: None }, received)
     }
 
-    /// `false`: a bridge of before. `None`: it did not greet yet.
+    /// Whether the bridge knows `feature`. `None`: it did not greet yet.
+    pub fn offers(&self, feature: &str) -> Option<bool> {
+        self.features.get().map(|features| features.iter().any(|known| known == feature))
+    }
+
+    /// The person gave the session another name. Without a connection the bridge keeps it.
+    pub fn title(&self, title: &str) {
+        self.tell("attach/title", json!({ "title": title }));
+    }
+
+    /// Whether the bridge leaves the requests of other sessions to this session. `false`: a bridge
+    /// of before. `None`: it did not greet yet.
     pub fn gates(&self) -> Option<bool> {
-        self.gates.get().copied()
+        self.offers("gate")
     }
 
     /// Tells what becomes of the prompt `id` of another session. A bridge of before gets nothing.
@@ -291,15 +301,16 @@ async fn read(
     hello: Value,
     mut inbound: mpsc::UnboundedReceiver<Inbound>,
     events: mpsc::UnboundedSender<LinkEvent>,
-    gates: Arc<OnceLock<bool>>,
+    features: Arc<OnceLock<Vec<String>>>,
 ) {
     let Ok(greeting) = connection.request("attach/hello", Some(hello)).await else {
         // A bridge without `attach` ends at once; one with another protocol refuses.
         let _ = events.send(LinkEvent::Ended { code: Some("too_old".to_owned()) });
         return connection.close();
     };
-    let features = greeting.get("features").and_then(Value::as_array);
-    let _ = gates.set(features.is_some_and(|features| features.iter().any(|feature| feature == "gate")));
+    let known = greeting.get("features").and_then(Value::as_array);
+    let known = known.into_iter().flatten().filter_map(Value::as_str).map(str::to_owned);
+    let _ = features.set(known.collect());
     let mut taken = VecDeque::new();
     let mut code = None;
     while let Some(message) = inbound.recv().await {

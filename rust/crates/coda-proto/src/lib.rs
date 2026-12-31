@@ -16,6 +16,7 @@ pub mod messages;
 pub mod plugins;
 pub mod requests;
 pub mod responses;
+pub mod session_name;
 #[cfg(feature = "schema")]
 pub mod schema;
 pub mod startup;
@@ -31,6 +32,7 @@ pub use jsonrpc::{
     error_codes, Message, Notification, Request, RequestId, Response, ResponseError, Version,
 };
 pub use messages::{Correlation, PROTOCOL_VERSION};
+pub use session_name::session_name;
 
 #[cfg(test)]
 coda_test_home::guard!();

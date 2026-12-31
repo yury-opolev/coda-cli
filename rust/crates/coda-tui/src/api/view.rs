@@ -633,6 +633,7 @@ mod tests {
             event_cursor: Some(cursor),
             capabilities: None,
             restored: None,
+            session_name: None,
         }
     }
 

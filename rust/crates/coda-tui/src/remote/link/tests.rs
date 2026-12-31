@@ -87,7 +87,7 @@ fn prompt(id: &str, origin: &str) -> Option<Value> {
 async fn only_the_listed_methods_are_allowed() {
     let (_link, mut events, bridge) = linked().await;
     for method in [
-        "session/setPermissionMode", "session/setGoal", "session/setModel", "session/rewind", "session/fork",
+        "session/setPermissionMode", "session/setGoal", "session/setModel", "session/rewind", "session/fork", "session/setName",
         "session/resolveRequest", "config/set", "shutdown", "initialize", "mcp/auth", "plugins/install",
     ] {
         let refused = bridge.connection.request(method, Some(json!({}))).await.unwrap_err();

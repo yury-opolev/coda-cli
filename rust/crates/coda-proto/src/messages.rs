@@ -40,6 +40,8 @@ pub mod method {
     /// Sets or removes one keyed, host-provided block appended to the
     /// system prompt (advertised as [`super::SYSTEM_CONTEXT_CAPABILITY`]).
     pub const SET_SYSTEM_CONTEXT: &str = "session/setSystemContext";
+    /// Names the session (advertised as [`super::SESSION_NAME_CAPABILITY`]).
+    pub const SET_NAME: &str = "session/setName";
     pub const REASONING_CAPABILITY: &str = "model/reasoningCapability";
     /// The active model's context tiers and the requested/effective tier.
     pub const CONTEXT_CAPABILITY: &str = "model/contextCapability";
@@ -333,6 +335,9 @@ pub struct InitializeResult {
     /// Present when the client asked for `restore`.
     #[serde(default)]
     pub restored: Option<RestoredSummary>,
+    /// The name of the resumed session, when it has one.
+    #[serde(default)]
+    pub session_name: Option<String>,
 }
 
 /// `initialize.restore`: `true` (restore and let suspended subagents
@@ -468,6 +473,9 @@ pub struct InitializeResponse {
     /// Present exactly when the client asked for `restore`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored: Option<RestoredSummary>,
+    /// The name of the resumed session, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
 }
 
 /// Shared `{ "ok": true }` shape used by interrupt and shutdown.
@@ -599,6 +607,9 @@ pub const STEERING_IMAGES_CAPABILITY: &str = "steering.images";
 /// Capability key (in `initialize`'s `capabilities`) for
 /// `session/setSystemContext` and `initialize.systemContext`.
 pub const SYSTEM_CONTEXT_CAPABILITY: &str = "session.systemContext";
+
+/// Capability key (in `initialize`'s `capabilities`) for `session/setName`.
+pub const SESSION_NAME_CAPABILITY: &str = "session.name";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1558,6 +1569,7 @@ mod tests {
             event_cursor: 0,
             capabilities: Default::default(),
             restored: Some(restored),
+            session_name: None,
         };
         let value = serde_json::to_value(&response).unwrap();
         let restored = &value["restored"];

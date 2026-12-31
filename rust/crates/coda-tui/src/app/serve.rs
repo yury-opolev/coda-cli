@@ -1690,6 +1690,7 @@ impl App {
 
         let mut state = UiState::new();
         state.apply(UiEvent::Connected { session_id });
+        state.named = super::remote::named_by(initialized);
 
         let project_root = command
             .working_dir
@@ -1872,6 +1873,7 @@ pub(in crate::app) mod tests {
             event_cursor: Some(cursor),
             capabilities: None,
             restored: None,
+            session_name: None,
         }
     }
 

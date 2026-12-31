@@ -6,7 +6,8 @@
 //!   optional `usage` accounting record ([`StoredUsage`]) that older readers
 //!   ignore and whose absence means "historical usage unknown", and an
 //!   optional `presentation` member (the engine's presentation timeline),
-//!   preserved by every save that does not pass one
+//!   preserved by every save that does not pass one, and an optional `name`
+//!   that the person gave the session, kept by every save
 //! - atomic write (temp-then-rename; stray `.tmp` removed on failure)
 //! - corrupt-tolerant load (returns `None`, never panics)
 //! - `createdUtc` is preserved across incremental saves
@@ -46,6 +47,8 @@ pub struct StoredSession {
     /// Host-provided system context saved with the session. None when the
     /// transcript has none (or an unreadable one).
     pub system_context: Option<SystemContext>,
+    /// The name that the person gave the session. A wrong one in the file counts as none.
+    pub name: Option<String>,
 }
 
 /// Usage accounting persisted with a session (the transcript's `usage` key),
@@ -84,6 +87,7 @@ pub struct SessionSummary {
     pub created_utc: DateTime<Utc>,
     pub message_count: usize,
     pub preview: String,
+    pub name: Option<String>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -288,6 +292,10 @@ impl SessionTranscriptStore {
             root["systemContext"] = system_context;
         }
 
+        if let Some(name) = existing.as_ref().and_then(name_of) {
+            root["name"] = json!(name);
+        }
+
         let text = serde_json::to_string(&root)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
@@ -369,6 +377,29 @@ impl SessionTranscriptStore {
                 object.remove("systemContext");
             }
         }
+        let text = serde_json::to_string(&root)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        write_atomic(&path, &text).await?;
+        Ok(true)
+    }
+
+    /// Names an **existing** transcript, leaving everything else as it is. `false`: the session has
+    /// no transcript yet. One that cannot be read or written is an error.
+    pub async fn save_name(&self, session_id: &str, name: &str) -> std::io::Result<bool> {
+        if !ids::is_valid(session_id) {
+            return Ok(false);
+        }
+        let path = self.file_path(session_id);
+        let text = match tokio::fs::read_to_string(&path).await {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let mut root: Value = serde_json::from_str(&text)?;
+        if root.get("messages").is_none() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a transcript"));
+        }
+        root["name"] = json!(name);
         let text = serde_json::to_string(&root)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         write_atomic(&path, &text).await?;
@@ -473,6 +504,12 @@ async fn read_root(path: &Path) -> Option<Value> {
     serde_json::from_str::<Value>(&text).ok()
 }
 
+/// The name in a transcript or a bundle, checked as one that the person types. A wrong one counts as
+/// none.
+pub(super) fn name_of(root: &Value) -> Option<String> {
+    coda_proto::session_name(root.get("name")?.as_str()?).ok()
+}
+
 /// Load a stored session from an arbitrary path (used by load_session and bundle import).
 pub(super) async fn load_session_from_path(path: &Path) -> Option<StoredSession> {
     let text = tokio::fs::read_to_string(path).await.ok()?;
@@ -488,7 +525,7 @@ pub(super) async fn load_session_from_path(path: &Path) -> Option<StoredSession>
         .and_then(|v| serde_json::from_value::<StoredUsage>(v.clone()).ok());
     let presentation = root.get("presentation").cloned();
     let system_context = root.get("systemContext").and_then(context_from_json);
-    Some(StoredSession { messages, system_prompt_override, usage, presentation, system_context })
+    Some(StoredSession { messages, system_prompt_override, usage, presentation, system_context, name: name_of(&root) })
 }
 
 /// [{key, text}, ...], or None for an empty context.
@@ -541,7 +578,7 @@ fn read_summary_from_path(path: &Path) -> Option<SessionSummary> {
     let message_count = messages_arr.map(|a| a.len()).unwrap_or(0);
     let preview = extract_preview(messages_arr);
 
-    Some(SessionSummary { id, created_utc, message_count, preview })
+    Some(SessionSummary { id, created_utc, message_count, preview, name: name_of(&root) })
 }
 
 /// Byte budget for the one-line session preview shown in listings.
@@ -742,6 +779,46 @@ mod tests {
         store.save("abc123456789", &msgs, Some("custom prompt")).await.unwrap();
         let stored = store.load_session("abc123456789").await.unwrap();
         assert_eq!(stored.system_prompt_override.as_deref(), Some("custom prompt"));
+    }
+
+    const ID: &str = "abc123456789";
+
+    #[tokio::test]
+    async fn a_name_is_kept_by_each_later_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = make_store(&dir);
+        assert!(!store.save_name(ID, "Early").await.unwrap(), "no transcript is invented");
+        assert!(store.load_session(ID).await.is_none());
+        store.save(ID, &[Message::user("hi")], None).await.unwrap();
+        assert_eq!(store.load_session(ID).await.unwrap().name, None);
+        assert_eq!(store.list()[0].name, None);
+        assert!(store.save_name(ID, "Release notes").await.unwrap());
+        store.save(ID, &[Message::user("hi"), Message::assistant("yo")], None).await.unwrap();
+        store.save_usage(ID, &accounting()).await.unwrap();
+        let stored = store.load_session(ID).await.unwrap();
+        assert_eq!((stored.name.as_deref(), stored.messages.len()), (Some("Release notes"), 2));
+        assert_eq!(store.list()[0].name.as_deref(), Some("Release notes"));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_name_in_a_file_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = make_store(&dir);
+        store.save(ID, &[Message::user("hi")], None).await.unwrap();
+        let path = store.file_path(ID);
+        let mut root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for (written, read) in [
+            (json!("  Shop   two "), Some("Shop two")), (json!("a\nb"), None), (json!("a\u{202e}b"), None),
+            (json!("x".repeat(61)), None), (json!(""), None), (json!(7), None), (json!(null), None),
+        ] {
+            root["name"] = written.clone();
+            std::fs::write(&path, root.to_string()).unwrap();
+            assert_eq!(store.load_session(ID).await.unwrap().name.as_deref(), read, "{written}");
+            assert_eq!(store.list()[0].name.as_deref(), read, "{written}");
+            store.save(ID, &[Message::user("hi")], None).await.unwrap();
+            let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved.get("name").and_then(Value::as_str), read, "{written}");
+        }
     }
 
     fn accounting() -> StoredUsage {

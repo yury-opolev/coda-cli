@@ -1,0 +1,18 @@
+{
+  "type": "object",
+  "properties": {
+    "sessionId": {
+      "type": "string",
+      "description": "Must be the engine's active session id.",
+      "default": ""
+    },
+    "name": {
+      "type": "string",
+      "description": "1 to 60 characters, without control, direction and invisible characters.",
+      "default": ""
+    }
+  },
+  "description": "`session/setName`. Only the person names a session: a client never sends a text of the model, of a\nproject or of another session here.",
+  "title": "SetSessionNameParams",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

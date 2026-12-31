@@ -1,0 +1,18 @@
+{
+  "type": "object",
+  "properties": {
+    "ok": {
+      "type": "boolean"
+    },
+    "name": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "ok",
+    "name"
+  ],
+  "description": "The name as it is kept: trimmed, with one space between its words.",
+  "title": "SetSessionNameResult",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

@@ -8,6 +8,7 @@
 
 mod commands;
 mod gate;
+mod names;
 mod news;
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
@@ -23,6 +24,8 @@ use tokio::sync::mpsc;
 
 use super::{image, App};
 use gate::Gate;
+pub(in crate::app) use names::named_by;
+use names::Untold;
 use news::News;
 use crate::api::view::{parse_state_frame, Frame};
 use crate::remote::history::{missed, newest, text_key, FromChat, Missed};
@@ -117,6 +120,8 @@ struct Active {
     waiting: Vec<Responder>,
     /// The user did not turn the tools off.
     takes_tools: bool,
+    /// Whether the chat was there before this connection. `None`: the bridge did not say yet.
+    is_known: Option<bool>,
     /// The bridge's tools for the engine: with them the session sees the user's other sessions.
     tools: Option<McpAttachedServer>,
 }
@@ -187,6 +192,10 @@ pub(in crate::app) struct Remote {
     /// The texts of other agents that went into the running turn, by their number in the engine's
     /// queue, and the session that wrote each.
     steered: Vec<(String, Option<String>)>,
+    /// The person gave a name that the chat may not have yet.
+    untold: Option<Untold>,
+    /// The sessions that were a chat since the start of Coda.
+    chats: HashSet<String>,
     /// The user read that the bridge is too old for the requests of other sessions.
     is_update_told: bool,
     /// The running tasks, from each event of the engine. The terminal's own list can miss one that
@@ -231,6 +240,8 @@ impl Default for Remote {
             is_called: false,
             looks_at: None,
             steered: Vec::new(),
+            untold: None,
+            chats: HashSet::new(),
             is_update_told: false,
             tasks: BTreeSet::new(),
             job: None,
@@ -350,9 +361,11 @@ impl App {
                 let _ = tx.send(RemoteEvent { run, what: Happened::Link(event) });
             }
         });
+        let session = self.state.session_id.clone().unwrap_or_default();
         self.remote.active = Some(Active {
             run,
-            session: self.state.session_id.clone().unwrap_or_default(),
+            is_known: self.remote.chats.contains(&session).then_some(true),
+            session,
             link,
             state: State::Connecting,
             phase: Phase::Before,
@@ -372,6 +385,7 @@ impl App {
             takes_tools,
             tools: None,
         });
+        self.remote_greets_with_the_name();
         self.clear_old_news();
         self.remote_shows();
     }
@@ -609,6 +623,9 @@ impl App {
         match event {
             LinkEvent::State { state, .. } => {
                 active.state = state;
+                if state == State::Online {
+                    self.remote.chats.insert(active.session.clone());
+                }
                 self.remote_shows();
             }
             LinkEvent::Prompt(prompt) => self.remote_gets(prompt),
@@ -662,6 +679,8 @@ impl App {
 
     fn remote_reads(&mut self, after: Option<String>, limit: usize, responder: Responder) {
         let Some(active) = &mut self.remote.active else { return };
+        // Of a new chat the bridge names no entry.
+        active.is_known.get_or_insert(after.is_some());
         if !matches!(active.phase, Phase::Reading(_)) {
             active.phase = Phase::Reading(Vec::new());
         }
@@ -733,7 +752,7 @@ impl App {
         }
         self.keep_remote_server().await;
         if let Some(session) = self.remote.again.take() {
-            self.link_session(session).await;
+            self.link_session(session, None).await;
         }
         let Some(active) = &self.remote.active else { return self.remote_shows_question() };
         if self.state.session_id.as_deref() != Some(active.session.as_str()) {
@@ -761,6 +780,7 @@ impl App {
         }
         self.remote_compares();
         self.remote_shows_question();
+        self.remote_tells_name();
         self.remote_tells_of_an_old_bridge();
     }
 

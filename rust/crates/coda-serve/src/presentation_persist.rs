@@ -25,6 +25,9 @@ pub struct PresentationPersister {
     state: Weak<EngineState>,
     system_context: SystemContextHandle,
     writer: Mutex<()>,
+    /// A session and its name that is not in the transcript yet: there is none before the first
+    /// prompt. The next save writes it.
+    unsaved_name: std::sync::Mutex<Option<(String, String)>>,
     wake: Arc<Notify>,
     started: OnceLock<()>,
     self_ref: OnceLock<Weak<PresentationPersister>>,
@@ -42,6 +45,7 @@ impl PresentationPersister {
             state: Arc::downgrade(state),
             system_context,
             writer: Mutex::new(()),
+            unsaved_name: Default::default(),
             wake: Arc::new(Notify::new()),
             started: OnceLock::new(),
             self_ref: OnceLock::new(),
@@ -138,7 +142,43 @@ impl PresentationPersister {
                 Err(_) => state.mark_presentation_persist_failed(&checkpoint),
             }
         }
+        if result.is_ok() {
+            self.write_name(&store, session_id).await;
+        }
         result
+    }
+
+    /// Names the session `session_id`. Without a transcript the name waits for the first save. After
+    /// an error the session has the name that it had.
+    pub async fn set_name(&self, session_id: &str, name: &str) -> std::io::Result<()> {
+        let _writer = self.writer.lock().await;
+        let is_saved = SessionTranscriptStore::new(&self.working_dir).save_name(session_id, name).await?;
+        *self.unsaved() = (!is_saved).then(|| (session_id.to_owned(), name.to_owned()));
+        Ok(())
+    }
+
+    /// The name of `session_id` that its transcript does not have yet.
+    pub fn unsaved_name(&self, session_id: &str) -> Option<String> {
+        self.unsaved().clone().filter(|(session, _)| session == session_id).map(|(_, name)| name)
+    }
+
+    /// Takes over the unsaved name of an engine that was restarted: the next save writes it.
+    pub fn restore_name(&self, session_id: &str, name: &str) {
+        *self.unsaved() = Some((session_id.to_owned(), name.to_owned()));
+    }
+
+    /// Under the writer lock.
+    async fn write_name(&self, store: &SessionTranscriptStore, session_id: &str) {
+        let Some(name) = self.unsaved_name(session_id) else { return };
+        match store.save_name(session_id, &name).await {
+            Ok(true) => *self.unsaved() = None,
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, "cannot persist the name of the session"),
+        }
+    }
+
+    fn unsaved(&self) -> std::sync::MutexGuard<'_, Option<(String, String)>> {
+        self.unsaved_name.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Writes the current system context into the existing transcript of

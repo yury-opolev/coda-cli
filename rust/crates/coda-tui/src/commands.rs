@@ -381,8 +381,15 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "remote-control",
         aliases: &[],
-        args: "[off] [--session-requests auto|ask|yolo|refuse]",
-        summary: "Go on with this session from your phone, in push-messenger.",
+        args: "[off] [--name \"Name\"] [--session-requests auto|ask|yolo|refuse]",
+        summary: "Go on with this session from your phone, in push-messenger. --name names it.",
+        scope: Scope::Local,
+    },
+    CommandSpec {
+        name: "remote-rename",
+        aliases: &[],
+        args: "\"New name\"",
+        summary: "Rename this connected session, here and in push-messenger.",
         scope: Scope::Local,
     },
     CommandSpec {
@@ -787,8 +794,9 @@ mod tests {
         let new_names = [
             "init", "memory", "output-style", "permissions", "yolo", "provider", "login", "logout",
             "headers", "log", "marketplace", "plugin", "skill", "export", "diff", "image",
-            "compact", "resume", "fork", "rewind", "import",
+            "compact", "resume", "fork", "rewind", "import", "remote-rename",
         ];
+        assert!(lookup("name").is_none());
         for name in new_names {
             assert!(text.contains(name), "/{name} missing from help output");
         }

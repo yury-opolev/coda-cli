@@ -31,6 +31,7 @@ pub const INITIALIZATION_GATED_METHODS: &[&str] = &[
     crate::messages::method::MCP_AUTH,
     crate::messages::method::MCP_ATTACH,
     crate::messages::method::SET_SYSTEM_CONTEXT,
+    crate::messages::method::SET_NAME,
 ];
 
 /// Which tasks `session/listTasks` (and the model's `task_list`) return.
@@ -171,6 +172,29 @@ pub struct SetSystemContextParams {
 pub struct SetSystemContextResult {
     pub ok: bool,
     pub keys: Vec<String>,
+}
+
+/// `session/setName`. Only the person names a session: a client never sends a text of the model, of a
+/// project or of another session here.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SetSessionNameParams {
+    /// Must be the engine's active session id.
+    #[serde(default)]
+    pub session_id: String,
+    /// 1 to 60 characters, without control, direction and invisible characters.
+    #[serde(default)]
+    pub name: String,
+}
+
+/// The name as it is kept: trimmed, with one space between its words.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SetSessionNameResult {
+    pub ok: bool,
+    pub name: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]

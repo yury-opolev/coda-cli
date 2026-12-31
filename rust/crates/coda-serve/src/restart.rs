@@ -33,6 +33,9 @@ pub struct RestartFile {
     pub prepared_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The name of the session, when its transcript does not have it yet. A wrong one counts as none.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "checked_name")]
+    pub name: Option<String>,
     /// Full `ScheduledTask` JSON, one per definition.
     #[serde(default)]
     pub schedules: Vec<serde_json::Value>,
@@ -48,6 +51,12 @@ pub struct RestartFile {
     /// Ids of the subagents saved suspended (files in the tasks dir).
     #[serde(default)]
     pub tasks: Vec<String>,
+}
+
+/// A name that breaks the rules must not lose the rest of the file.
+fn checked_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let name = serde_json::Value::deserialize(deserializer)?;
+    Ok(name.as_str().and_then(|name| coda_proto::session_name(name).ok()))
 }
 
 /// One undelivered message: a `notify_user` notification (`channel: "user"`)
@@ -373,6 +382,7 @@ mod tests {
             working_dir: r"C:\Work\Repo".into(),
             prepared_at,
             reason: None,
+            name: None,
             schedules: Vec::new(),
             messages: Vec::new(),
             settings: SavedSettings::default(),
