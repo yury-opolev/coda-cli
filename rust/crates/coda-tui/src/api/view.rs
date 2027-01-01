@@ -67,6 +67,13 @@ impl Frame {
         Self { method: method.into(), params, seq }
     }
 
+    /// A line for the person. Neither a snapshot nor the history has it, so a cursor that is past it says
+    /// nothing about whether it was shown.
+    fn is_in_no_snapshot(&self) -> bool {
+        use coda_proto::events::event_method as m;
+        [m::NOTICE, m::ERROR, m::LIMIT_REACHED].contains(&self.method.as_str())
+    }
+
     fn instance(&self) -> Option<&str> {
         self.params.get("engineInstanceId").and_then(Value::as_str)
     }
@@ -145,6 +152,8 @@ pub struct ServeView {
     instance: Option<String>,
     /// Highest seq already reflected in what the UI shows. `-1` = unknown.
     cursor: i64,
+    /// Highest seq that arrived. A snapshot can move `cursor` past frames that are still on their way.
+    received: i64,
     /// Highest seq whose *conversation content* is already on screen because
     /// a `session/getHistory` read that covered it was applied.
     ///
@@ -191,6 +200,7 @@ impl ServeView {
         Self {
             instance: None,
             cursor: -1,
+            received: -1,
             content_cursor: -1,
             history_epoch: 0,
             history_length: 0,
@@ -303,6 +313,7 @@ impl ServeView {
         let changed = self.instance.is_some() && self.instance != instance;
         if changed {
             self.resets += 1;
+            self.received = -1;
         }
         self.instance = instance;
         self.cursor = result.event_cursor.unwrap_or(-1);
@@ -348,7 +359,8 @@ impl ServeView {
     /// already reflected in it, in seq order.
     ///
     /// A frame with `seq <= snapshot.cursor` is dropped: the snapshot already
-    /// contains whatever it carried. Everything above the cursor is handed
+    /// contains whatever it carried, unless it is a line for the person (see
+    /// [`Frame::is_in_no_snapshot`]). Everything above the cursor is handed
     /// back to be applied in order, so the reconnect protocol
     /// (buffer -> snapshot -> discard -> apply) is exactly what happens.
     ///
@@ -362,6 +374,7 @@ impl ServeView {
             if self.instance.is_some() {
                 self.resets += 1;
             }
+            self.received = -1;
             self.instance = Some(snapshot.engine_instance_id.clone());
             self.buffered.clear();
             // Another process's seqs are its own, so nothing this client has
@@ -392,6 +405,9 @@ impl ServeView {
         let mut iter = held.into_iter();
         for frame in iter.by_ref() {
             if frame.seq >= 0 && frame.seq <= self.cursor {
+                if frame.is_in_no_snapshot() {
+                    replay.frames.push(frame);
+                }
                 continue;
             }
             if frame.seq > self.cursor + 1 && self.cursor >= 0 {
@@ -423,6 +439,7 @@ impl ServeView {
             if known != seen {
                 self.instance = Some(seen.to_string());
                 self.cursor = -1;
+                self.received = frame.seq;
                 self.content_cursor = -1;
                 self.history_epoch = 0;
                 self.history_length = 0;
@@ -441,12 +458,16 @@ impl ServeView {
             return Reception::Unfenced;
         }
 
+        let is_first_time = frame.seq > self.received;
+        self.received = self.received.max(frame.seq);
+
         if self.resyncing {
             return self.hold(frame);
         }
 
         if frame.seq <= self.cursor {
-            return Reception::Duplicate;
+            let is_missing = is_first_time && frame.is_in_no_snapshot();
+            return if is_missing { Reception::Apply } else { Reception::Duplicate };
         }
 
         if self.cursor >= 0 && frame.seq > self.cursor + 1 {
@@ -685,6 +706,35 @@ mod tests {
             "event/assistantText",
             Some(json!({ "delta": delta, "seq": seq, "engineInstanceId": instance })),
         )
+    }
+
+    /// The engine says this between the cursor of its handshake and the first snapshot, and no snapshot has it.
+    #[test]
+    fn a_line_for_the_person_is_applied_once_although_the_snapshot_covers_it() {
+        let line = |method: &str, seq: i64| {
+            Frame::new(method, Some(json!({ "message": "m", "seq": seq, "engineInstanceId": "e1" })))
+        };
+        for method in ["event/notice", "event/error", "event/limitReached"] {
+            // It was held while the snapshot was read.
+            let mut view = ServeView::new();
+            view.on_initialize(&initialize("e1", 4));
+            view.begin_resync();
+            assert_eq!(view.receive(line(method, 5)), Reception::Buffered);
+            assert_eq!(view.receive(text_frame("e1", 6, "x")), Reception::Buffered);
+            let replay = view.apply_snapshot(&snapshot("e1", 6));
+            assert_eq!(replay.frames.iter().map(|frame| frame.seq).collect::<Vec<_>>(), [5], "{method}");
+            assert_eq!(view.receive(line(method, 5)), Reception::Duplicate, "{method}");
+
+            // It is read after the snapshot.
+            let mut view = ServeView::new();
+            view.on_initialize(&initialize("e1", 4));
+            view.begin_resync();
+            view.apply_snapshot(&snapshot("e1", 6));
+            assert_eq!(view.receive(line(method, 5)), Reception::Apply, "{method}");
+            assert_eq!(view.receive(line(method, 5)), Reception::Duplicate, "{method}");
+            assert_eq!(view.receive(text_frame("e1", 6, "x")), Reception::Duplicate);
+            assert_eq!(view.receive(text_frame("e1", 7, "y")), Reception::Apply);
+        }
     }
 
     #[test]

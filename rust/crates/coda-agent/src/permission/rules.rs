@@ -90,15 +90,55 @@ impl fmt::Display for PermissionRule {
 
 /// Is `text` what `glob` says? `*` stands for any text, also for none.
 fn covers(glob: &str, text: &str) -> bool {
-    let mut pieces = glob.split('*');
-    let first = pieces.next().unwrap_or_default();
-    let Some(mut rest) = text.strip_prefix(first) else { return false };
-    let Some(last) = pieces.next_back() else { return rest.is_empty() };
-    for piece in pieces {
-        let Some(at) = rest.find(piece) else { return false };
-        rest = &rest[at + piece.len()..];
+    place(glob, text).is_some()
+}
+
+/// Where the first and the last fixed part of `glob` stand in `text`, and where the last one ends.
+fn place(glob: &str, text: &str) -> Option<(usize, usize, usize)> {
+    let pieces: Vec<&str> = glob.split('*').collect();
+    let (first, last) = (pieces[0], pieces[pieces.len() - 1]);
+    if pieces.len() == 1 {
+        return (glob == text).then_some((0, 0, text.len()));
     }
-    rest.ends_with(last)
+    let mut at = text.starts_with(first).then_some(first.len())?;
+    let mut found = vec![(0, first)];
+    for piece in &pieces[1..pieces.len() - 1] {
+        let start = at + text[at..].find(piece)?;
+        at = start + piece.len();
+        found.push((start, piece));
+    }
+    if !text[at..].ends_with(last) {
+        return None;
+    }
+    found.push((text.len() - last.len(), last));
+    let mut found = found.into_iter().filter(|(_, piece)| !piece.is_empty());
+    let (start, piece) = found.next().unwrap_or_default();
+    let (last_start, last) = found.next_back().unwrap_or((start, piece));
+    Some((start, last_start, last_start + last.len()))
+}
+
+/// What of `text` the person is shown: the place that matched. `lower` is the same text in lower case.
+fn excerpt(text: &str, lower: &str, place: (usize, usize, usize)) -> String {
+    const WIDTH: usize = 100;
+    const BEFORE: usize = 20;
+    const HALF: usize = WIDTH / 2 - 2;
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= WIDTH {
+        return text.to_owned();
+    }
+    let index = |at: usize| lower[..at].chars().count().min(chars.len());
+    let (start, last_start, end) = (index(place.0), index(place.1), index(place.2));
+    let cut = |from: usize, width: usize| -> String {
+        let to = (from + width).min(chars.len());
+        let shown: String = chars[from..to].iter().collect();
+        shown + if to < chars.len() { "…" } else { "" }
+    };
+    let from = start.saturating_sub(BEFORE);
+    let before = if from > 0 { "…" } else { "" };
+    if end - from <= WIDTH {
+        return format!("{before}{}", cut(from, WIDTH));
+    }
+    format!("{before}{}{}", cut(from, HALF), cut(last_start.saturating_sub(1), HALF))
 }
 
 /// The globs for what a pattern says.
@@ -133,6 +173,14 @@ fn command_of(input_json: &str) -> Option<String> {
     Some(input.get("command")?.as_str()?.to_owned())
 }
 
+/// What a deny rule says about a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub rule: String,
+    /// What of a command line the rule matched, when it has a pattern.
+    pub part: Option<String>,
+}
+
 /// The rules that hold in a session. Rules can come, but none can go.
 #[derive(Default)]
 pub struct PermissionRuleStore(RwLock<Rules>);
@@ -160,7 +208,7 @@ impl PermissionRuleStore {
     }
 
     /// The deny rule that refuses this call.
-    pub fn refused_by(&self, tool_name: &str, input_json: &str) -> Option<String> {
+    pub fn refused_by(&self, tool_name: &str, input_json: &str) -> Option<Refused> {
         self.refused_in(Shell::of_the_tool(), tool_name, input_json)
     }
 
@@ -169,22 +217,33 @@ impl PermissionRuleStore {
         self.allows_in(Shell::of_the_tool(), tool_name, input_json)
     }
 
-    fn refused_in(&self, shell: Shell, tool_name: &str, input_json: &str) -> Option<String> {
+    fn refused_in(&self, shell: Shell, tool_name: &str, input_json: &str) -> Option<Refused> {
         let rules = self.0.read().unwrap_or_else(PoisonError::into_inner);
         // Read once, and only for a rule that needs it.
         let commands = OnceCell::new();
         rules.deny.iter().filter(|rule| rule.names(tool_name)).find_map(|rule| {
-            let Some(pattern) = rule.pattern() else { return Some(rule.to_string()) };
-            let read = || command_of(input_json).map(|command| command_text::every_command(&command, shell));
-            let commands = commands.get_or_init(read).as_ref()?;
+            let Some(pattern) = rule.pattern() else { return Some(Refused { rule: rule.to_string(), part: None }) };
+            let read = || {
+                let commands = command_text::every_command(&command_of(input_json)?, shell);
+                let with_lower = |texts: Vec<String>| -> Vec<(String, String)> {
+                    texts.into_iter().map(|text| (text.to_lowercase(), text)).collect()
+                };
+                Some((with_lower(commands.texts), with_lower(commands.lines), commands.is_complete))
+            };
+            let (texts, lines, is_complete) = commands.get_or_init(read).as_ref()?;
             let globs: Vec<_> = spellings(pattern).iter().flat_map(|pattern| globs(pattern)).collect();
-            let is_covered = |text: &String| globs.iter().any(|glob| covers(glob, text));
+            let part = |(lower, text): &(String, String)| {
+                globs.iter().find_map(|glob| Some(excerpt(text, lower, place(glob, lower)?)))
+            };
             // A star does not reach over the end of a command, unless the rule itself names two.
-            let lines = if command_text::has_separator(pattern) { &commands.lines[..] } else { &[] };
-            if commands.texts.iter().chain(lines).any(is_covered) {
-                Some(rule.to_string())
+            let lines = if command_text::has_separator(pattern) { &lines[..] } else { &[] };
+            if let Some(part) = texts.iter().chain(lines).find_map(part) {
+                Some(Refused { rule: rule.to_string(), part: Some(part) })
             } else {
-                (!commands.is_complete).then(|| format!("{rule}, because this command line cannot be checked"))
+                (!is_complete).then(|| Refused {
+                    rule: format!("{rule}, because this command line cannot be checked"),
+                    part: None,
+                })
             }
         })
     }

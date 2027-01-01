@@ -111,7 +111,7 @@ const MAX_DEPTH: usize = 12;
 const MAX_WORK: usize = 1_000_000;
 
 pub(super) struct Commands {
-    /// In each way in which a rule could name them, in lower case.
+    /// In each way in which a rule could name them.
     pub(super) texts: Vec<String>,
     /// The whole lines, for a rule that names more than one command.
     pub(super) lines: Vec<String>,
@@ -205,7 +205,7 @@ impl Reader {
 
     /// `text` is one command, in one of the ways in which a rule could name it.
     fn add(&mut self, text: &str) {
-        let text = collapse(text).to_lowercase();
+        let text = collapse(text);
         if self.works(text.len()) && self.texts.last() != Some(&text) {
             self.texts.push(text);
         }
@@ -215,7 +215,7 @@ impl Reader {
         if !self.goes_deeper(depth) || !self.works(text.len()) {
             return;
         }
-        self.lines.push(collapse(text).to_lowercase());
+        self.lines.push(collapse(text));
         let chars: Vec<char> = text.chars().map(|c| usual(c, shell)).collect();
         let Some(found) = self.split(&chars, shell, depth) else {
             // A quote without its end. Then none of them holds anything together.
@@ -313,8 +313,10 @@ impl Reader {
                     let content = &chars[i + start..i + end];
                     if next == Some('"') {
                         self.look_inside(content, shell, depth);
+                        found.push(&unescaped(content, shell));
+                    } else {
+                        found.push(&content.iter().collect::<String>());
                     }
-                    found.push(&content.iter().collect::<String>());
                     i += end + 3;
                 }
                 '#' if shell != Shell::Cmd && found.word.is_none() => {
@@ -705,7 +707,15 @@ fn unescaped(content: &[char], shell: Shell) -> String {
             Shell::Posix => c == '\\' && matches!(next, Some('$' | '`' | '"' | '\\' | '\n')),
             Shell::Cmd => false,
         };
-        text.extend(if is_escape { chars.next() } else { Some(c) });
+        text.extend(match next.filter(|_| is_escape) {
+            Some(_) => chars.next().map(|next| match next {
+                'n' if c == '`' => '\n',
+                'r' if c == '`' => '\r',
+                't' if c == '`' => '\t',
+                _ => next,
+            }),
+            None => Some(c),
+        });
     }
     text
 }

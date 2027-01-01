@@ -23,7 +23,7 @@ use crate::permission::{
     ToolActionClassifier, ToolActionVerdict,
 };
 use crate::permission::policy;
-use crate::permission::rules::PermissionRuleStore;
+use crate::permission::rules::{PermissionRuleStore, Refused};
 use crate::tool::Tool;
 
 // ── ModePermissionPrompt ─────────────────────────────────────────────────────
@@ -80,6 +80,8 @@ pub struct Refusal<'a> {
     pub tool_name: &'a str,
     pub input_json: &'a str,
     pub rule: &'a str,
+    /// What of a command line the rule matched, when it has a pattern.
+    pub part: Option<&'a str>,
 }
 
 /// The deny rules, before everything else.
@@ -103,8 +105,8 @@ impl DenyRulesPrompt {
 #[async_trait]
 impl PermissionPrompt for DenyRulesPrompt {
     fn refusal(&self, tool: &dyn Tool, input_json: &str) -> Option<String> {
-        let rule = self.rules.refused_by(tool.name(), input_json)?;
-        (self.tell)(&Refusal { tool_name: tool.name(), input_json, rule: &rule });
+        let Refused { rule, part } = self.rules.refused_by(tool.name(), input_json)?;
+        (self.tell)(&Refusal { tool_name: tool.name(), input_json, rule: &rule, part: part.as_deref() });
         Some(format!(
             "Permission denied by a rule of the settings (permissions.deny): {rule}. It holds for the whole session, \
              and no approval can lift it. Do not do the same in another way. Go on without it, or say what you could \
