@@ -272,7 +272,7 @@ The engine reads `permissions.allow` and `permissions.deny` of `~/.coda/settings
 - **allow**: no `request/permission` comes where one would come. The call runs.
 
 `event/notice {kind, message}` has one line for the person. It is no error, and it ends no turn. `message` is plain text
-in one line:
+in one line. No snapshot has it: show it also when the cursor of `session/getState` is past its `seq`.
 
 | `kind` | When |
 |---|---|

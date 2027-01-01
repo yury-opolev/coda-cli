@@ -164,7 +164,8 @@ fn parsed(rule: &Value) -> Result<PermissionRule, (String, RuleError)> {
 
 /// `text` in one line, without anything that could repaint a terminal.
 fn shown(text: &str) -> String {
-    const MAX: usize = 100;
+    // An excerpt of a command has up to 100 and its dots.
+    const MAX: usize = 110;
     let is_hidden = |c: char| {
         c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
     };
@@ -178,7 +179,7 @@ fn shown(text: &str) -> String {
 /// The line for the person about a call that a rule refused. `who` is empty for the main agent.
 pub(crate) fn refusal_line(refusal: &Refusal<'_>, who: &str) -> String {
     let input: Value = serde_json::from_str(refusal.input_json).unwrap_or_default();
-    let what = input["command"].as_str().unwrap_or(refusal.tool_name);
+    let what = refusal.part.or(input["command"].as_str()).unwrap_or(refusal.tool_name);
     let who = if who.is_empty() { String::new() } else { format!(" to {who}") };
     format!("Refused{who} by the rule {}: {}", shown(refusal.rule), shown(what))
 }
@@ -369,11 +370,14 @@ mod tests {
     #[test]
     fn the_line_about_a_refusal_names_the_rule_and_the_command() {
         let input = command("git push\norigin \u{1b}[2J");
-        let refusal = Refusal { tool_name: "run_command", input_json: &input, rule: "run_command(git push*)" };
+        let rule = "run_command(git push*)";
+        let refusal = Refusal { tool_name: "run_command", input_json: &input, rule, part: None };
         let line = refusal_line(&refusal, "");
         assert!(line.contains("run_command(git push*)") && line.contains("git push origin"), "{line}");
         assert!(!line.contains(char::is_control), "{line:?}");
-        let refusal = Refusal { tool_name: "web_fetch", input_json: "{}", rule: "web_*" };
+        let refusal = Refusal { tool_name: "run_command", input_json: &input, rule, part: Some("git push x\u{1b}") };
+        assert_eq!(refusal_line(&refusal, ""), format!("Refused by the rule {rule}: git push x\u{fffd}"));
+        let refusal = Refusal { tool_name: "web_fetch", input_json: "{}", rule: "web_*", part: None };
         let line = refusal_line(&refusal, "a subagent or a schedule");
         assert!(line.contains("web_fetch") && line.contains("web_*") && line.contains("a subagent"), "{line}");
     }

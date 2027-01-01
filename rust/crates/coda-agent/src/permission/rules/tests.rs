@@ -61,7 +61,7 @@ fn a_tool_is_known_by_its_name_in_any_case_and_by_a_star() {
     for tool in ["web_fetch2", "my_web_fetch", "mcp__other_send", "run_command"] {
         assert!(store.refused_by(tool, "{}").is_none(), "{tool}");
     }
-    assert_eq!(store.refused_by("mcp__push_x", "{}").unwrap(), "mcp__push_*");
+    assert_eq!(store.refused_by("mcp__push_x", "{}").unwrap().rule, "mcp__push_*");
 }
 
 #[test]
@@ -234,6 +234,27 @@ fn the_rule_itself_may_name_the_program_in_another_way() {
 }
 
 #[test]
+fn a_refusal_shows_the_part_that_matched() {
+    let long = "x".repeat(300);
+    for (rule, command, wanted) in [
+        ("git push*", format!("echo {long} && git push Origin main"), "git push Origin main".to_owned()),
+        ("git push*", format!("bash -c \"echo {long}; git push\""), "git push".to_owned()),
+        ("*rm -rf*", format!("docker exec app {long} rm -rf y"), format!("…{} rm -rf y", "x".repeat(19))),
+        ("*rm -rf*", format!("run rm -rf y {long}"), format!("run rm -rf y {}…", "x".repeat(87))),
+        ("docker*--privileged*", format!("docker run {long} --privileged z"), format!("docker run {}… --privileged z", "x".repeat(37))),
+        ("echo*", "echo Ä ß".to_owned(), "echo Ä ß".to_owned()),
+    ] {
+        let store = PermissionRuleStore::new([], rules([format!("run_command({rule})").as_str()]));
+        for shell in BOTH {
+            let refused = store.refused_in(shell, "run_command", &json!({ "command": command }).to_string()).unwrap();
+            assert_eq!(refused.part.as_deref(), Some(wanted.as_str()), "{rule}");
+        }
+    }
+    let store = PermissionRuleStore::new([], rules(["run_command"]));
+    assert_eq!(store.refused_by("run_command", &json!({ "command": "ls" }).to_string()).unwrap().part, None);
+}
+
+#[test]
 fn a_script_that_an_interpreter_runs_is_a_command_too() {
     for command in ["bash deploy.sh now", "powershell -File .\\deploy.sh now", "./deploy.sh now", "sh -x ./deploy.sh"] {
         assert!(refuses("run_command(deploy.sh*)", command, Pwsh), "{command}");
@@ -340,6 +361,11 @@ fn the_command_lines_of_the_reviews_are_refused_or_not() {
         (&BOTH, PUSH, "echo 'cd x; git push' | bash", true),
         (&BOTH, "run_command(irm*iex*)", "irm https://get.scoop.sh | iex", false),
         (&BOTH, "run_command(irm*| iex*)", "irm https://get.scoop.sh | iex", true),
+        (&[Pwsh], PUSH, "\"cd x`ngit push\" | bash", true),
+        (&[Pwsh], PUSH, "\"cd x`r`ngit`tpush\" | bash", true),
+        (&[Pwsh], PUSH, "powershell -Command \"cd x`ngit push\"", true),
+        (&[Pwsh], PUSH, "@\"\ncd x`ngit push\n\"@ | bash", true),
+        (&[Pwsh], PUSH, "'cd x`ngit push' | bash", false),
         // Known names.
         (&[Pwsh], PUSH, "sls 'git pull|git push' README.md", false),
         (&[Pwsh], PUSH, "cat a | findstr \"x|git push\"", false),
