@@ -6,7 +6,7 @@
         "string",
         "null"
       ],
-      "description": "The turn to stop, as `event/activity` names it. When it is over, nothing is stopped. Without it, the\nturn that runs is stopped, or the next one when none runs."
+      "description": "The turn to stop, as `event/activity` names it. When it is over, nothing is stopped. Without it, the\nturn that runs is stopped. When none runs, the next one is stopped for a client without `stateEvents`, and\nnothing for one with them."
     }
   },
   "title": "InterruptParams",

@@ -4556,36 +4556,27 @@ impl ServeBackend for ServeHost {
     }
 
     async fn session_interrupt(&self, p: InterruptParams) -> Result<Value, RpcError> {
-        if let Some(wanted) = p.turn_id {
-            // While the slot is held here, this turn cannot end and no other one can begin.
-            let busy = self.turn_active.lock().expect("turn_active poisoned");
-            if *busy && self.steering_observer.turn_id().as_deref() == Some(wanted.as_str()) {
-                let token = self.current_cancel.lock().expect("cancel poisoned");
-                match &*token {
-                    Some(cancel) => cancel.cancel(),
-                    // Read under the same lock when the turn gets its token.
-                    None => *self.stopped_turn.lock().expect("stopped_turn poisoned") = Some(wanted),
+        // While the slot is held here, this turn cannot end and no other one can begin.
+        let busy = self.turn_active.lock().expect("turn_active poisoned");
+        let running = self.steering_observer.turn_id().filter(|_| *busy);
+        let Some(running) = running else {
+            if p.turn_id.is_none() {
+                if *busy {
+                    return Err(RpcError::internal(
+                        "no interruptible turn is active; use shutdown to stop initialization",
+                    ));
                 }
+                self.interrupt_the_next_turn();
             }
             return Ok(json!({ "ok": true }));
-        }
-        {
-            let busy = self.turn_active.lock().expect("turn_active poisoned");
-            if *busy && self.steering_observer.turn_id().is_none() {
-                return Err(RpcError::internal(
-                    "no interruptible turn is active; use shutdown to stop initialization",
-                ));
+        };
+        if p.turn_id.is_none_or(|wanted| wanted == running) {
+            let token = self.current_cancel.lock().expect("cancel poisoned");
+            match &*token {
+                Some(cancel) => cancel.cancel(),
+                // Read under the same lock when the turn gets its token.
+                None => *self.stopped_turn.lock().expect("stopped_turn poisoned") = Some(running),
             }
-        }
-        let token = self.current_cancel.lock().expect("cancel poisoned").take();
-        if let Some(c) = token {
-            c.cancel();
-        } else {
-            // No turn is running yet (the cancel token is published slightly
-            // after the turn slot is claimed). Record a pending interrupt so
-            // run_prompt_inner will cancel as soon as it publishes the token.
-            // C# defers the interrupt to the next published token (Finding 4).
-            *self.pending_interrupt.lock().expect("pending_interrupt poisoned") = true;
         }
         Ok(json!({ "ok": true }))
     }
@@ -7376,6 +7367,19 @@ impl ServeHost {
 
         let resp = PromptResponse { ok, stop_reason, interrupted, goal_status, error };
         serde_json::to_value(&resp).map_err(|e| RpcError::internal(e.to_string()))
+    }
+
+    /// A stop that names no turn while none runs: it can be for a prompt that is on its way, so the next turn is
+    /// stopped. A client that hears when turns begin has no need of that, and its late stop would hit a turn
+    /// that nobody wanted to stop.
+    fn interrupt_the_next_turn(&self) {
+        if self.engine_state.bus_ref().state_events_enabled() {
+            return;
+        }
+        match self.current_cancel.lock().expect("cancel poisoned").take() {
+            Some(cancel) => cancel.cancel(),
+            None => *self.pending_interrupt.lock().expect("pending_interrupt poisoned") = true,
+        }
     }
 
     /// The cancel token of a turn. It is cancelled already when a stop for this turn came before it.
@@ -13454,6 +13458,28 @@ mod tests {
         // Once more is not kept for a later turn.
         host.session_interrupt(for_turn("t2")).await.unwrap();
         assert!(!*host.pending_interrupt.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_client_that_knows_the_turns_stops_no_later_one() {
+        let host = make_host();
+        host.engine_state.bus_ref().enable_state_events();
+        host.session_interrupt(InterruptParams::default()).await.unwrap();
+        let turn = host.try_claim_turn("t1", "", TurnKind::Prompt).unwrap();
+        let cancel = host.new_cancel("t1");
+        assert!(!cancel.is_cancelled() && !*host.pending_interrupt.lock().unwrap());
+        drop(turn);
+    }
+
+    #[tokio::test]
+    async fn a_second_interrupt_of_one_turn_is_not_kept_for_the_next() {
+        let host = make_host();
+        let _turn = host.try_claim_turn("t1", "", TurnKind::Prompt).unwrap();
+        let cancel = host.new_cancel("t1");
+        for _ in 0..2 {
+            host.session_interrupt(InterruptParams::default()).await.unwrap();
+        }
+        assert!(cancel.is_cancelled() && !*host.pending_interrupt.lock().unwrap());
     }
 
     #[tokio::test]

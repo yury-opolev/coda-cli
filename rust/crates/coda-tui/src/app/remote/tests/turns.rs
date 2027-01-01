@@ -290,7 +290,7 @@ async fn a_stop_says_whether_there_was_something_to_stop() {
     chat.is_asked("r1");
     let request = chat.harness.next_inbound().await;
     chat.harness.app.on_inbound(request);
-    assert!(chat.harness.app.state.is_busy());
+    assert!(chat.harness.app.state.prompt.is_some() && !chat.harness.app.state.is_busy());
     assert_eq!(chat.stops().await, nothing);
     chat.harness.app.answer_open_prompt(false, None).await;
     assert!(chat.engine_was_asked("session/interrupt").is_empty(), "it would stop the next turn");

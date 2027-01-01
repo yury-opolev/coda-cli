@@ -33,6 +33,7 @@ use names::Untold;
 use news::News;
 pub(in crate::app) use turns::Stop;
 use turns::{send_turn, turn_at, Turns};
+use crate::api::requests::RequestKey;
 use crate::api::view::{parse_state_frame, Frame};
 use crate::remote::history::{missed, newest, text_key, FromChat, Missed};
 use crate::remote::kept::Change;
@@ -276,7 +277,9 @@ pub(in crate::app) struct Remote {
     /// That Enter came.
     has_held_enter: bool,
     /// The question that the person closed, with what they ticked, wrote and attached, by its key.
-    kept: Option<(String, QuestionView)>,
+    kept: Option<(RequestKey, QuestionView)>,
+    /// The request on the screen: that of `state.prompt`. An answer goes to this one or to none.
+    pub(in crate::app) shown: Option<RequestKey>,
     /// The person closed the dialog of the engine without an answer.
     is_prompt_aside: bool,
     /// The person wants to see the requests that wait now.
@@ -356,6 +359,7 @@ impl Default for Remote {
             holds_enter: false,
             has_held_enter: false,
             kept: None,
+            shown: None,
             is_prompt_aside: false,
             is_called: false,
             looks_at: None,
@@ -670,12 +674,9 @@ impl App {
     }
 
     /// No turn runs, and none is about to be ended here. The engine says that it is ready before
-    /// it answers the prompt. While it is ready, only the question of a task in the background makes the
-    /// session look busy.
+    /// it answers the prompt.
     fn session_rests(&self) -> bool {
-        let is_ready = self.state.core_lifecycle == Some(coda_proto::state::EngineLifecycle::Ready);
-        let is_idle = !self.state.is_busy() || (is_ready && self.state.prompt.is_some());
-        is_idle && self.turn.is_none() && !self.remote.outcome_is_due
+        !self.state.is_busy() && self.turn.is_none() && !self.remote.outcome_is_due
     }
 
     /// What the reducer is about to apply.
@@ -1166,7 +1167,7 @@ impl App {
             return;
         }
         let current = self.pending.current();
-        let key = current.map(|request| request.key());
+        let key = current.map(|request| request.card());
         if active.asked != key {
             if let Some(gone) = &active.asked {
                 active.link.resolved(gone);
@@ -1188,11 +1189,11 @@ impl App {
         if self.take_session_answer(key, answer) {
             return;
         }
-        let Some(request) = self.pending.current().filter(|request| request.key() == key) else { return };
+        let Some(request) = self.pending.current().filter(|request| request.card() == key) else { return };
         let Some((allowed, answer)) = decision(&request.prompt, answer) else { return };
-        // The engine waits for it, whatever the screen shows.
-        let prompt = request.prompt.clone();
-        self.state.prompt.get_or_insert(prompt);
+        // The answer has the form of this request, whatever the screen shows.
+        self.state.prompt = Some(request.prompt.clone());
+        self.remote.shown = self.current_request();
         // The card is closed already: nothing is left to tell about it.
         if let Some(active) = &mut self.remote.active {
             active.asked = None;
@@ -1277,12 +1278,6 @@ impl App {
             return prompt.responder.fail(error_codes::INTERNAL_ERROR, "the engine did not confirm it");
         };
         if !result.ok && matches!(result.rejected_reason.as_deref(), Some("noActiveTurn" | "turnEnding")) {
-            use coda_proto::state::EngineLifecycle::Ready;
-            let has_no_turn = self.turn.is_none() && !self.remote.outcome_is_due;
-            if has_no_turn && self.state.core_lifecycle == Some(Ready) {
-                // Only the request of a background task made it look busy.
-                return self.start_remote_prompt(prompt);
-            }
             // The turn begins or ends right now: it goes into this one a little later, or it is the
             // first of the next one.
             if let Some(active) = &mut self.remote.active {

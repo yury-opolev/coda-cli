@@ -3,7 +3,7 @@
 use super::*;
 
 /// A task in the background asks while the turn of the person runs, and then that turn ends.
-async fn outlived(live_chat: bool) -> Chat {
+pub(super) async fn outlived(live_chat: bool) -> Chat {
     let mut chat = live_with("default", json!({ "ok": false, "rejectedReason": "noActiveTurn" })).await;
     if !live_chat {
         chat.command("off").await;
@@ -21,7 +21,7 @@ fn is_busy(chat: &mut Chat, is_busy: bool) {
 }
 
 /// The turn ends as the engine tells it: its last output, then that it is free, then the answer to the prompt.
-async fn turn_ends(chat: &mut Chat) {
+pub(super) async fn turn_ends(chat: &mut Chat) {
     is_busy(chat, true);
     let ended = coda_proto::Event::TurnComplete { stop_reason: None, interrupted: false, root_turn_id: None, activity_id: None };
     chat.harness.app.apply(UiEvent::Engine(ended));

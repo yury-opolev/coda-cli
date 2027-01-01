@@ -48,6 +48,8 @@ pub(super) fn request(app: &mut App) {
         Stop::Turn(turn) => Some(turn),
         Stop::NotBegun if app.state.core_lifecycle.is_some() => return app.apply(UiEvent::InterruptRequested),
         Stop::NotBegun if app.interrupt_ack.is_some() => return,
+        // This engine tells of each turn, and none is open: it would stop the next one.
+        Stop::Unknown if app.state.core_lifecycle.is_some() => return,
         Stop::NotBegun | Stop::Unknown => None,
     };
 

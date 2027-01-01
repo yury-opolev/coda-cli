@@ -812,3 +812,27 @@ async fn a_held_answer_reaches_a_task_whose_turn_ends_meanwhile() {
     assert!(harness.app.state.prompt.is_none() && harness.app.surfaces.is_empty());
     assert!(!warnings(&harness.app).iter().any(|line| line.contains("taken down")));
 }
+
+#[tokio::test]
+async fn a_held_answer_is_for_its_own_request_only() {
+    use crate::surface::SurfaceAction;
+    let mut harness = silent_on("session/getHistory");
+    harness.app.metadata_timeout = Duration::from_millis(300);
+    harness.push(permission_request(61, "req-e1-61"));
+    let message = harness.next_inbound().await;
+    harness.app.on_inbound(message);
+    only(&mut harness.app, "history");
+    harness.app.start_settle(Instant::now()).await;
+    harness.app.surface_action(SurfaceAction::AnswerPrompt { allowed: true, answer: None }).await;
+    assert_eq!(harness.app.deferred.len(), 1);
+    // The engine asks for something else under the same name.
+    harness.app.pending.clear();
+    harness.push(permission_request(62, "req-e1-61"));
+    let message = harness.next_inbound().await;
+    harness.app.on_inbound(message);
+
+    settle_fully(&mut harness.app).await;
+    harness.settle_wire().await;
+    assert!(client_answers(&harness.frames()).is_empty(), "{:?}", harness.frames());
+    assert!(harness.app.state.prompt.is_some());
+}

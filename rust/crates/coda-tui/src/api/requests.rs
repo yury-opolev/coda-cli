@@ -47,6 +47,14 @@ impl Asker {
     }
 }
 
+/// One request as it was shown, and the engine that answered then. Two requests never have the same key, also
+/// when an engine gives a handle once more, and neither has one whose text changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestKey {
+    pub engine: Option<String>,
+    pub id: u64,
+}
+
 /// One outstanding decision.
 pub struct Interaction {
     /// The engine's opaque handle, when it gave us one. `None` only for a
@@ -60,7 +68,7 @@ pub struct Interaction {
     pub asker: Asker,
     /// The raw round-trip, when this client is the one the engine asked.
     responder: Option<Responder>,
-    /// Stable identity for an entry with no handle.
+    /// Stable identity: no other entry ever has it, and one whose text changes gets another.
     local_id: u64,
     /// The engine event that announced this decision, on the engine's own
     /// clock: the `seq` of the `event/requestPending` frame that named it, or
@@ -96,6 +104,15 @@ impl Interaction {
     /// Whether this client owns the original round-trip.
     pub fn has_responder(&self) -> bool {
         self.responder.is_some()
+    }
+
+    pub fn id(&self) -> u64 {
+        self.local_id
+    }
+
+    /// The name of its card in the chat. A handle would not do: another engine can use it again.
+    pub fn card(&self) -> String {
+        format!("request-{}", self.local_id)
     }
 
     /// A stable key for equality checks and tests.
@@ -295,9 +312,8 @@ impl PendingInteractions {
         self.entries.first()
     }
 
-    /// Whether the turn itself waits for that decision, and so has no use for it once it ended.
-    pub fn current_is_of_turn(&self) -> bool {
-        self.current().is_none_or(|request| request.asker == Asker::Turn)
+    pub fn get(&self, id: u64) -> Option<&Interaction> {
+        self.entries.iter().find(|request| request.local_id == id)
     }
 
     pub fn keys(&self) -> Vec<String> {
@@ -345,7 +361,12 @@ impl PendingInteractions {
                         "superseded by a second request with the same handle",
                     );
                 }
-                existing.prompt = prompt;
+                if existing.prompt != prompt {
+                    // The announcement had a shorter text. What was shown is not what an answer would allow.
+                    existing.prompt = prompt;
+                    existing.local_id = self.next_local;
+                    self.next_local += 1;
+                }
                 // The entry is now one this client holds the round-trip for,
                 // so it carries a receipt like any other — the earliest one,
                 // because that is when the frame arrived.

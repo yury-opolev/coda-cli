@@ -8,10 +8,11 @@ use std::collections::HashMap;
 
 use coda_proto::messages::RecallSteeringResult;
 use coda_proto::Event;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::*;
 use crate::remote::requests::{clean, delivery, plain_handle, Choice, Pass, SessionRequests, Shown, CHOICES};
+use crate::api::requests::RequestKey;
 use crate::surface::prompt::{PromptSurface, HOLD, PROMPT_KEY};
 use crate::surface::session_request::SessionRequestSurface;
 
@@ -288,6 +289,10 @@ impl App {
     /// does not take the keyboard from a person who types: until it can open, a line tells of it.
     pub(super) fn remote_shows_question(&mut self) {
         let is_called = std::mem::take(&mut self.remote.is_called);
+        // The screen never stays behind the list, whatever changed it.
+        if self.state.prompt.is_some() {
+            self.open_current_prompt();
+        }
         // The engine waits for its decision, so that one comes first.
         let is_asked = self.show_prompt(is_called);
         let requests = self.remote.active.as_ref().map(|active| &active.requests);
@@ -320,15 +325,15 @@ impl App {
     /// no such decision.
     pub(in crate::app) fn show_prompt(&mut self, is_called: bool) -> bool {
         let Some(prompt) = self.state.prompt.clone() else { return false };
-        let key = self.pending.current().map(|request| request.key());
-        if self.has_prompt_surface() || self.holds_answer(key.as_deref()) {
+        let key = self.remote.shown.clone();
+        if self.has_prompt_surface() || self.holds_answer() {
             return true;
         }
         self.remote.is_prompt_aside &= !is_called;
         let wants_to = is_called || (!self.remote.is_prompt_aside && self.keyboard_rests());
         if wants_to && self.surfaces.takes_one_more() {
             let view = self.remote.kept.take().filter(|(kept, _)| Some(kept) == key.as_ref()).map(|(_, view)| view);
-            let dialog = PromptSurface::for_turn_of(self.asks_for(), prompt, view);
+            let dialog = PromptSurface::for_turn_of(self.asks_for(), prompt, view).of_request(key);
             self.cover_questions(true);
             self.surfaces.push(Box::new(dialog));
             self.remote.is_typing = false;
@@ -347,9 +352,21 @@ impl App {
     /// Closes the dialog and keeps what the person did in it.
     fn close_prompt(&mut self) {
         let view = self.surfaces.top_question_mut().cloned();
-        let key = self.pending.current().map(|request| request.key());
-        self.remote.kept = key.zip(view);
+        self.remote.kept = self.remote.shown.clone().zip(view);
         self.retire_prompt_surface();
+    }
+
+    /// Nothing is asked any more. Nothing of it may be left for the next question.
+    pub(in crate::app) fn prompt_is_gone(&mut self) {
+        self.remote.shown = None;
+        self.remote.kept = None;
+        self.retire_prompt_surface();
+    }
+
+    /// The request that gets the next answer.
+    pub(in crate::app) fn current_request(&self) -> Option<RequestKey> {
+        let engine = self.view.engine_instance_id().map(str::to_owned);
+        self.pending.current().map(|request| RequestKey { engine, id: request.id() })
     }
 
     /// The letters that waited in a dialog when it closed, or when a paste began: they were typed.
@@ -381,6 +398,12 @@ impl App {
         self.surfaces.any(|surface| surface.as_any().is::<PromptSurface>())
     }
 
+    /// Ctrl+C while only a question of a task is open: nothing runs, so it is the key that quits.
+    pub(in crate::app) fn quits_over_a_question(&self, key: KeyEvent) -> bool {
+        let is_chord = key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL;
+        is_chord && !self.state.is_busy() && self.has_prompt_surface()
+    }
+
     /// The engine waits for another decision than before.
     pub(in crate::app) fn prompt_is_new(&mut self) {
         self.remote.is_prompt_aside = false;
@@ -397,9 +420,8 @@ impl App {
 
     /// For the line above the message box, while the dialog is not open.
     fn line_about_prompt(&self) -> Option<String> {
-        let key = self.pending.current().map(|request| request.key());
         let prompt = self.state.prompt.as_ref()?;
-        if self.has_prompt_surface() || self.holds_answer(key.as_deref()) {
+        if self.has_prompt_surface() || self.holds_answer() {
             return None;
         }
         let what = match prompt {

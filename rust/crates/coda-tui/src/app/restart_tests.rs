@@ -122,12 +122,12 @@ async fn released(path: &Path) -> bool {
     false
 }
 
-type Wire = Arc<Mutex<Vec<String>>>;
+pub(super) type Wire = Arc<Mutex<Vec<String>>>;
 
 /// A started replacement: a real child (so ownership and shutdown are real)
 /// and an in-process peer answering the post-boot reads.
 #[cfg(windows)]
-async fn fake_booted(command: coda_client::EngineCommand, effort: bool) -> (crate::api::boot::Booted, Wire) {
+pub(super) async fn fake_booted(command: coda_client::EngineCommand, effort: bool) -> (crate::api::boot::Booted, Wire) {
     use coda_proto::{encode_frame, FrameDecoder};
     let (engine, _child_inbound) = coda_client::Engine::spawn(command).expect("a child starts");
     let (client_side, server_side) = tokio::io::duplex(256 * 1024);
@@ -196,7 +196,7 @@ async fn fake_booted(command: coda_client::EngineCommand, effort: bool) -> (crat
 }
 
 #[cfg(windows)]
-fn sleeping() -> coda_client::EngineCommand {
+pub(super) fn sleeping() -> coda_client::EngineCommand {
     coda_client::EngineCommand::new("powershell.exe")
         .arg("-NoProfile")
         .arg("-NonInteractive")

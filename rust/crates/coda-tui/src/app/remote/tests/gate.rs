@@ -22,6 +22,8 @@ fn turned(text: &str) -> String {
 }
 
 mod approvals;
+mod idle;
+mod same_request;
 
 /// What the bridge heard.
 #[derive(Default)]

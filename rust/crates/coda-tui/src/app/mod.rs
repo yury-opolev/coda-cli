@@ -722,7 +722,7 @@ impl App {
         // surface never disables Ctrl+C. An engine prompt is a surface too,
         // and its Exclusive modality is what keeps it on top rather than the
         // ordering of the branches here.
-        if !self.surfaces.is_empty() {
+        if !self.surfaces.is_empty() && !self.quits_over_a_question(key) {
             use crate::surface::stack::StackOutcome;
             match self.surfaces.handle_key(key) {
                 StackOutcome::Handled => {
@@ -1078,7 +1078,7 @@ impl App {
         // interrupted does exactly that — and an Exclusive surface left behind
         // would be undismissable, wedging the interface permanently.
         if self.state.prompt.is_none() {
-            self.retire_prompt_surface();
+            self.prompt_is_gone();
         }
     }
 

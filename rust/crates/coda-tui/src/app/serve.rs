@@ -294,8 +294,7 @@ impl App {
             self.apply(UiEvent::TurnFinished { interrupted: false, error });
         }
         let instance = self.view.engine_instance_id().map(str::to_string);
-        let on_screen = self.pending.current().map(|entry| entry.key());
-        let retired = self.pending.retire_other_instances(instance.as_deref());
+        self.pending.retire_other_instances(instance.as_deref());
         // Driven by *which* decision was retired, not by how many. A count
         // said only that something went, so a replacement that retired a
         // queued decision while the operator was reading one raised by the
@@ -305,8 +304,7 @@ impl App {
         // transcript records no decision — a `PromptAnswered` here wrote a
         // denial the operator never gave for a request nobody can answer any
         // more.
-        let outcome = crate::api::requests::Reconciliation { opened: Vec::new(), retired };
-        if self.close_retired_prompt(on_screen.as_deref(), &outcome) {
+        if self.close_retired_prompt() {
             // Whatever the current process is still waiting for takes the
             // screen next rather than being left queued behind a modal that
             // has gone.
@@ -474,7 +472,6 @@ impl App {
             }
             StateFrame::RequestPending { request, requests, at } => {
                 let instance = self.view.engine_instance_id().map(str::to_string);
-                let on_screen = self.pending.current().map(|entry| entry.key());
                 let announced = self.pending.on_discovered(&request, instance.clone(), at);
                 // The list is announced with the frame and can carry
                 // decisions this client has never seen — a background
@@ -495,7 +492,7 @@ impl App {
                         crate::api::requests::Authority::Announced,
                     ),
                 );
-                let closed = self.close_retired_prompt(on_screen.as_deref(), &outcome);
+                let closed = self.close_retired_prompt();
                 if announced || !outcome.opened.is_empty() || closed || !outcome.retired.is_empty() {
                     self.open_current_prompt();
                 }
@@ -506,13 +503,16 @@ impl App {
                 // fabricated `allowed: false` here made every approval given
                 // on another client — or over the API — appear as a refusal,
                 // complete with a denial written into the transcript.
-                let on_screen = self.pending.position(&request_id) == Some(0);
-                if self.pending.on_resolved(&request_id) && on_screen {
-                    self.retire_prompt_surface();
-                    self.apply(UiEvent::PromptResolved(ExternalResolution::Outcome {
-                        kind,
-                        outcome,
-                    }));
+                let shown = self.remote.shown.as_ref().and_then(|shown| self.pending.get(shown.id));
+                let on_screen = shown.is_some_and(|shown| shown.handle.as_deref() == Some(request_id.as_str()));
+                if self.pending.on_resolved(&request_id) {
+                    if on_screen {
+                        self.retire_prompt_surface();
+                        self.apply(UiEvent::PromptResolved(ExternalResolution::Outcome {
+                            kind,
+                            outcome,
+                        }));
+                    }
                     self.open_current_prompt();
                 }
             }
@@ -638,7 +638,6 @@ impl App {
         let instance = Some(snapshot.engine_instance_id.clone());
         // Which decision the operator is actually looking at, captured before
         // the registry changes underneath it.
-        let on_screen = self.pending.current().map(|entry| entry.key());
         // The engine's own answer to "what are you still waiting for?", at
         // the point in its event stream the snapshot was taken. A handle only
         // means anything to the process that minted it; and a request this
@@ -660,7 +659,7 @@ impl App {
         // answered it, this client sent a bare numeric id into a registry
         // that had reused it, and the transcript recorded a decision that
         // reached no tool call.
-        let closed = self.close_retired_prompt(on_screen.as_deref(), &outcome);
+        let closed = self.close_retired_prompt();
         for frame in replay.frames {
             self.dispatch_frame(frame);
         }
@@ -696,8 +695,6 @@ impl App {
     /// whatever is next in the queue.
     fn close_retired_prompt(
         &mut self,
-        on_screen: Option<&str>,
-        outcome: &crate::api::requests::Reconciliation,
     ) -> bool {
         // Only what is actually showing. `pending.current()` names the next
         // decision in the queue whether or not a modal was ever opened for
@@ -706,7 +703,7 @@ impl App {
         if self.state.prompt.is_none() {
             return false;
         }
-        if !on_screen.is_some_and(|key| outcome.retired_key(key)) {
+        if self.remote.shown.as_ref().is_none_or(|shown| self.pending.get(shown.id).is_some()) {
             return false;
         }
         self.retire_prompt_surface();
@@ -1311,18 +1308,28 @@ impl App {
     /// The question on the screen, when `event` ends a turn that does not wait for it.
     pub(in crate::app) fn prompt_that_outlives(&self, event: &UiEvent) -> Option<crate::state::PendingPrompt> {
         let ends_turn = matches!(event, UiEvent::TurnFinished { .. } | UiEvent::Engine(Event::TurnComplete { .. }));
-        self.state.prompt.clone().filter(|_| ends_turn && !self.pending.current_is_of_turn())
+        let shown = self.remote.shown.as_ref().filter(|_| ends_turn).and_then(|shown| self.pending.get(shown.id))?;
+        self.state.prompt.clone().filter(|_| shown.asker != crate::api::requests::Asker::Turn)
     }
 
-    /// Shows the oldest outstanding decision, if one is not already on screen.
+    /// Shows the oldest outstanding decision, if it is not already on screen. Another one that is there goes:
+    /// an answer would not be for it.
     pub(in crate::app) fn open_current_prompt(&mut self) {
+        let current = self.current_request();
         if self.state.prompt.is_some() {
-            return;
+            if self.remote.shown == current {
+                return;
+            }
+            self.prompt_is_gone();
         }
         let Some(prompt) = self.pending.current().map(|entry| entry.prompt.clone()) else {
+            if self.state.prompt.is_some() {
+                self.apply(UiEvent::PromptResolved(ExternalResolution::Retired));
+            }
             return;
         };
         self.apply(UiEvent::PromptRequested(prompt));
+        self.remote.shown = current;
         self.prompt_is_new();
     }
 

@@ -637,7 +637,8 @@ pub struct SteerResult {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InterruptParams {
     /// The turn to stop, as `event/activity` names it. When it is over, nothing is stopped. Without it, the
-    /// turn that runs is stopped, or the next one when none runs.
+    /// turn that runs is stopped. When none runs, the next one is stopped for a client without `stateEvents`, and
+    /// nothing for one with them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
 }

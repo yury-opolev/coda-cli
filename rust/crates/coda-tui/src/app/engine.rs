@@ -9,7 +9,9 @@ use coda_proto::messages::{self, method, server_method, WireImage};
 use serde_json::Value;
 
 use super::App;
+use crate::api::requests::RequestKey;
 use crate::state::{PendingPrompt, UiEvent};
+use crate::surface::prompt::PromptSurface;
 use crate::transcript::NoticeLevel;
 
 /// A question's answer, with its images only when there are some, so a reply
@@ -341,8 +343,17 @@ impl App {
         top.map(|dialog| dialog.answer_images()).unwrap_or_default()
     }
 
+    /// The request that the person reads: the one of the open dialog, or the one that waits for its dialog.
+    pub(super) fn request_on_screen(&self) -> Option<RequestKey> {
+        let dialog = self.surfaces.top().and_then(|top| top.as_any().downcast_ref::<PromptSurface>());
+        dialog.and_then(PromptSurface::request).or(self.remote.shown.as_ref()).cloned()
+    }
+
     /// Answers the prompt surface on top and closes it.
     pub(super) async fn answer_open_prompt(&mut self, allowed: bool, answer: Option<String>) {
+        if self.request_on_screen() != self.current_request() {
+            return self.answer_has_no_request();
+        }
         // Read before the pop: the attachments live in the surface.
         let images = self.prompt_images();
         self.retire_prompt_surface();
@@ -367,6 +378,10 @@ impl App {
         let Some(prompt) = self.state.prompt.clone() else {
             return;
         };
+        // The answer goes to the current request, so that one must be the one on the screen.
+        if self.remote.shown != self.current_request() {
+            return self.answer_has_no_request();
+        }
         // A decline sends nothing, so it can carry no images either.
         let images = if allowed { images } else { Vec::new() };
         self.dirty = true;

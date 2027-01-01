@@ -33,6 +33,7 @@ use coda_proto::state::StateSnapshot;
 use super::serve::ReadFailure;
 use super::App;
 use crate::api;
+use crate::api::requests::RequestKey;
 use crate::surface::SurfaceAction;
 use crate::transcript::NoticeLevel;
 
@@ -56,7 +57,7 @@ pub(in crate::app) enum Deferred {
     /// it runs, that decision may have been taken down and another opened in
     /// its place, possibly by a replacement engine minting the same key. Its dialog can be closed by then, so
     /// it has what was attached there.
-    Answer { key: Option<String>, instance: Option<String>, allowed: bool, answer: Option<String>, images: Vec<WireImage> },
+    Answer { asked: Option<RequestKey>, allowed: bool, answer: Option<String>, images: Vec<WireImage> },
     /// Ctrl+B: send the running foreground work to the background.
     BackgroundNow,
     /// Esc Esc / Ctrl+C Ctrl+C on a running turn, pressed after something
@@ -306,9 +307,8 @@ impl App {
                     self.hint(WAITING);
                     return;
                 }
-                let key = self.pending.current().map(|entry| entry.key());
-                let instance = self.view.engine_instance_id().map(str::to_string);
-                Deferred::Answer { key, instance, allowed, answer, images: self.prompt_images() }
+                let asked = self.request_on_screen();
+                Deferred::Answer { asked, allowed, answer, images: self.prompt_images() }
             }
             action => Deferred::Surface(action),
         };
@@ -324,8 +324,9 @@ impl App {
     }
 
     /// The person answered this decision, and the answer waits for the engine.
-    pub(in crate::app) fn holds_answer(&self, wanted: Option<&str>) -> bool {
-        self.deferred.iter().any(|held| matches!(held, Deferred::Answer { key, .. } if key.as_deref() == wanted))
+    pub(in crate::app) fn holds_answer(&self) -> bool {
+        let shown = &self.remote.shown;
+        self.deferred.iter().any(|held| matches!(held, Deferred::Answer { asked, .. } if asked == shown))
     }
 
     /// Ctrl+B now, or after the read in flight.
@@ -451,8 +452,8 @@ impl App {
                     }
                 }
                 Deferred::Surface(action) => self.apply_surface_action(action).await,
-                Deferred::Answer { key, instance, allowed, answer, images } => {
-                    self.answer_if_still_asked(key, instance, allowed, answer, images).await
+                Deferred::Answer { asked, allowed, answer, images } => {
+                    self.answer_if_still_asked(asked, allowed, answer, images).await
                 }
                 Deferred::BackgroundNow => self.background_now().await,
                 // A turn that ended meanwhile has nothing left to stop, and an
@@ -470,24 +471,28 @@ impl App {
     /// nothing, and the user is told.
     async fn answer_if_still_asked(
         &mut self,
-        key: Option<String>,
-        instance: Option<String>,
+        asked: Option<RequestKey>,
         allowed: bool,
         answer: Option<String>,
         images: Vec<WireImage>,
     ) {
-        if self.state.prompt.is_some()
-            && self.view.engine_instance_id() == instance.as_deref()
-            && self.pending.current().map(|entry| entry.key()) == key
-        {
+        if self.state.prompt.is_some() && asked == self.current_request() && asked == self.remote.shown {
             self.retire_prompt_surface();
             self.answer_prompt(allowed, answer, images).await;
             return;
         }
+        self.answer_has_no_request();
+    }
+
+    /// What was answered is not what the engine waits for. It gets nothing, and the person sees the right
+    /// question.
+    pub(in crate::app) fn answer_has_no_request(&mut self) {
+        self.retire_prompt_surface();
         self.notice(
             "That decision was taken down before your answer could be sent, so nothing was sent.",
             NoticeLevel::Warning,
         );
+        self.open_current_prompt();
     }
 }
 

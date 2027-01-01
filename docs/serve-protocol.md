@@ -76,7 +76,8 @@ orchestrator ──spawn/connect──► coda serve
    receive server-initiated `request/*` you must answer. The `session/prompt` response resolves
    when the turn completes (or is interrupted).
 4. Repeat. `session/interrupt` cancels the in-flight turn. With the `turnId` of
-   `event/activity` it stops that turn only, and does nothing when it is over; without one it can stop the next turn. `shutdown` (or closing stdin) stops the server.
+   `event/activity` it stops that turn only, and does nothing when it is over; without one it stops the turn that
+   runs. When none runs, it stops the next one, but only for a client that did not ask for `stateEvents`. `shutdown` (or closing stdin) stops the server.
 5. To replace the engine without losing its in-memory state (an upgrade), call
    `session/prepareRestart`, then `shutdown`, then start the new engine and send
    `initialize { sessionId, restore: true }` — see [Planned restart](#planned-restart-rust).
