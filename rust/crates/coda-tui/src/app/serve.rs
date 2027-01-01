@@ -1316,9 +1316,8 @@ impl App {
         let Some(prompt) = self.pending.current().map(|entry| entry.prompt.clone()) else {
             return;
         };
-        self.surfaces
-            .push(Box::new(crate::surface::prompt::PromptSurface::new(prompt.clone())));
         self.apply(UiEvent::PromptRequested(prompt));
+        self.prompt_is_new();
     }
 
     /// Delivers the answer to the decision currently on screen.
@@ -2706,6 +2705,13 @@ pub(in crate::app) mod tests {
         )
     }
 
+    /// The person looked at the dialog for a while.
+    fn read_the_dialog(app: &App) {
+        let top = app.surfaces.top().and_then(|top| top.as_any().downcast_ref());
+        let dialog: &crate::surface::prompt::PromptSurface = top.expect("a dialog");
+        dialog.was_long_ago();
+    }
+
     #[tokio::test]
     async fn a_raw_answer_carries_the_attached_images_and_the_transcript_counts_them() {
         let mut harness = app_with(crate::local::AccessMode::TrustedLocal, |_, _| json!({}));
@@ -2721,6 +2727,7 @@ pub(in crate::app) mod tests {
             .attach_image("image/png", "AAAA".into())
             .expect("the question accepts images");
 
+        read_the_dialog(&harness.app);
         harness.app.on_key(enter()).await;
         harness.settle_wire().await;
 
@@ -2754,6 +2761,7 @@ pub(in crate::app) mod tests {
             .attach_image("image/png", "AAAA".into())
             .expect("the question accepts images");
 
+        read_the_dialog(&harness.app);
         harness.app.on_key(enter()).await;
         harness.settle_wire().await;
 
@@ -2779,6 +2787,7 @@ pub(in crate::app) mod tests {
         harness.app.apply_paste_text("hello".into(), crate::input::PasteSource::Terminal, 1);
         assert!(harness.app.composer.is_empty(), "{:?}", harness.app.composer.text());
 
+        read_the_dialog(&harness.app);
         harness.app.on_key(enter()).await;
         harness.settle_wire().await;
         let frames = harness.frames();

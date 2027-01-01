@@ -756,3 +756,38 @@ async fn a_held_answer_is_dropped_when_the_engine_was_replaced() {
         "{warnings:?}"
     );
 }
+
+#[tokio::test]
+async fn a_held_answer_reaches_its_decision_when_the_dialog_is_closed_meanwhile() {
+    use crate::surface::prompt::PROMPT_KEY;
+    use crate::surface::SurfaceAction;
+    let typed = SurfaceAction::TypedOverSession { key: PROMPT_KEY.into(), text: "es".into(), then: None };
+    for closes in [typed, SurfaceAction::PutPromptAside] {
+        let mut harness = silent_on("session/getHistory");
+        harness.app.metadata_timeout = Duration::from_millis(300);
+        harness.push(json!({
+            "jsonrpc": "2.0", "id": 61, "method": "request/question",
+            "params": { "requestId": "req-e1-61", "question": "Which?", "options": ["a"], "allowFreeText": true, "acceptsImages": true },
+        }));
+        let message = harness.next_inbound().await;
+        harness.app.on_inbound(message);
+        let view = harness.app.surfaces.top_question_mut().expect("the question");
+        view.attach_image("image/png", "AAAA".into()).expect("it takes images");
+        only(&mut harness.app, "history");
+        harness.app.start_settle(Instant::now()).await;
+        let answer = SurfaceAction::AnswerPrompt { allowed: true, answer: Some("a".into()) };
+        harness.app.surface_action(answer).await;
+        assert_eq!(harness.app.deferred.len(), 1);
+        harness.app.surface_action(closes.clone()).await;
+        assert!(harness.app.surfaces.is_empty());
+
+        settle_fully(&mut harness.app).await;
+        harness.settle_wire().await;
+        let answers = client_answers(&harness.frames()).into_iter().cloned().collect::<Vec<_>>();
+        assert_eq!(answers.len(), 1, "{closes:?} {answers:?}");
+        let wanted = json!({ "answer": "a", "images": [{ "mediaType": "image/png", "base64": "AAAA" }] });
+        assert_eq!(answers[0]["result"], wanted, "{closes:?}");
+        assert!(harness.app.state.prompt.is_none());
+        assert!(!warnings(&harness.app).iter().any(|line| line.contains("taken down")));
+    }
+}

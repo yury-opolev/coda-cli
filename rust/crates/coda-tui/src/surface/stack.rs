@@ -118,6 +118,11 @@ impl SurfaceStack {
         self.surfaces.clear();
     }
 
+    /// Whether [`Self::push`] would open a surface now.
+    pub fn takes_one_more(&self) -> bool {
+        !self.top_is_exclusive()
+    }
+
     fn top_is_exclusive(&self) -> bool {
         self.surfaces
             .last()
@@ -202,6 +207,23 @@ impl SurfaceStack {
         self.surfaces
             .last_mut()
             .is_some_and(|surface| surface.handle_paste(text))
+    }
+
+    /// See [`Surface::due`].
+    pub fn due(&mut self) -> Option<SurfaceAction> {
+        match self.surfaces.last_mut()?.due()? {
+            SurfaceOutcome::Emit(action) => Some(action),
+            _ => None,
+        }
+    }
+
+    /// See [`Surface::held`].
+    pub fn held(&self) -> String {
+        self.surfaces.last().map(|surface| surface.held().to_owned()).unwrap_or_default()
+    }
+
+    pub fn holds_letters(&self) -> bool {
+        !self.held().is_empty()
     }
 
     /// The question hosted by the top surface, if it hosts one.

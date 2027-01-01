@@ -387,7 +387,9 @@ pub struct App {
     /// Side questions (`/btw`) in flight and the channel their answers return on.
     asides: aside::Asides,
     /// This session as a chat in push-messenger.
-    remote: remote::Remote,
+    /// On the heap: the application is moved through the futures of the start, and the main thread has a
+    /// small stack.
+    remote: Box<remote::Remote>,
     /// The running `!` command and the channel its output returns on.
     shell_jobs: shell::ShellJobs,
     /// `/mcp login|logout` requests in flight and the channel their outcomes return on.
@@ -1595,6 +1597,8 @@ impl App {
                 self.answer_open_prompt(allowed, answer).await;
             }
             SurfaceAction::AnswerSession { key, choice } => self.answer_session(&key, choice),
+            SurfaceAction::HoldsLetter => self.prompt_holds_a_letter(),
+            SurfaceAction::PutPromptAside => self.put_prompt_aside(),
             SurfaceAction::TypedOverSession { key, text, then } => {
                 self.remote_was_typed_over(&key, &text, then).await;
             }

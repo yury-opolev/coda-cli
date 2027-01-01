@@ -9,18 +9,55 @@
 //! split is what lets every branch below be tested without an engine. A
 //! question's body lives in [`QuestionView`], which this surface owns so the
 //! application keeps retiring every prompt the same way.
+//!
+//! It can come up while the person types, so the application opens it only when they rest, and what they
+//! type in its first moments goes to the message box. In the person's own turn a letter that answers waits for
+//! a moment: when another one follows, it was the start of a word. In a turn of another session it can come at any
+//! time: there it is answered with the arrows and Enter only, and Esc leaves it for later.
 
 use super::question::{QuestionOutcome, QuestionView};
+use super::session_request::{SessionRequestSurface, TOO_EARLY, TOO_FAST};
 use super::{Modality, Surface, SurfaceAction, SurfaceOutcome};
+use crate::remote::requests::{Choice, Shown};
+use crate::render::{glyphs, untrusted_line};
 use crate::state::PendingPrompt;
 use coda_proto::messages::WireImage;
 use coda_render::text;
 use coda_render::theme::{Role, Theme};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
+use std::cell::Cell;
+use std::time::{Duration, Instant};
+
+/// The key of [`SurfaceAction::TypedOverSession`] for this surface.
+pub const PROMPT_KEY: &str = "prompt";
+
+/// So long an answer of one letter waits for the next letter.
+pub const HOLD: Duration = Duration::from_millis(300);
+
+const ALLOW: [(Choice, &str); 2] = [(Choice::Once, "Allow"), (Choice::Refuse, "Deny")];
+const APPROVE: [(Choice, &str); 2] = [(Choice::Once, "Approve"), (Choice::Refuse, "Reject")];
+
+/// Tells an answer from typing that was meant for the message box.
+#[derive(Default)]
+struct Guard {
+    /// Whose turn it is, when it is not the person's own.
+    who: Option<String>,
+    /// When it was drawn first. Before that nobody can have read it.
+    drawn: Cell<Option<Instant>>,
+    last_key: Cell<Option<Instant>>,
+    /// The person turned to the question with Down.
+    is_used: bool,
+    /// A letter that answers, as often as it came, and when it came last.
+    held: String,
+    held_at: Cell<Option<Instant>>,
+}
 
 pub struct PromptSurface {
+    guard: Option<Guard>,
+    /// Permission and plan in a turn of another session.
+    asked: Option<SessionRequestSurface>,
     prompt: PendingPrompt,
     /// The question's state, for a question prompt.
     question: Option<QuestionView>,
@@ -44,7 +81,179 @@ impl PromptSurface {
             )),
             _ => None,
         };
-        Self { prompt, question }
+        Self { guard: None, asked: None, prompt, question }
+    }
+
+    /// The dialog in a turn for the text of `who`; `None`: in the person's own turn. `kept` is the question as
+    /// the person left it.
+    pub fn for_turn_of(who: Option<&str>, prompt: PendingPrompt, kept: Option<QuestionView>) -> Self {
+        let asked = who.and_then(|who| {
+            let (head, choices, text) = match &prompt {
+                PendingPrompt::Permission { tool, preview } => {
+                    (format!("For {who}: allow {}?", untrusted_line(tool)), &ALLOW, preview)
+                }
+                PendingPrompt::PlanApproval { plan } => (format!("For {who}: approve this plan?"), &APPROVE, plan),
+                PendingPrompt::Question { .. } => return None,
+            };
+            Some(SessionRequestSurface::with(PROMPT_KEY.to_owned(), head, choices, Shown::of_engine(text)))
+        });
+        let mut surface = Self::new(prompt);
+        surface.question = kept.or(surface.question);
+        if let Some(question) = &mut surface.question {
+            question.sleeps(who.is_some());
+        }
+        surface.asked = asked;
+        surface.guard = Some(Guard { who: who.map(str::to_owned), ..Guard::default() });
+        surface
+    }
+
+    fn is_for_another(&self) -> bool {
+        self.guard.as_ref().is_some_and(|guard| guard.who.is_some())
+    }
+
+    /// The person was typing: what they typed is for the message box, and `then` does its work there.
+    fn give_back(&mut self, letter: Option<char>, then: Option<KeyEvent>) -> SurfaceOutcome {
+        let mut text = self.guard.as_mut().map(|guard| std::mem::take(&mut guard.held)).unwrap_or_default();
+        text.extend(letter);
+        SurfaceOutcome::Emit(SurfaceAction::TypedOverSession { key: PROMPT_KEY.to_owned(), text, then })
+    }
+
+    /// What `key` does while a letter waits; `None`: the letter is forgotten.
+    fn after_a_letter(&mut self, key: KeyEvent, is_fast: bool) -> Option<SurfaceOutcome> {
+        let guard = self.guard.as_mut()?;
+        let first = guard.held.chars().next()?;
+        let is_repeat = key.kind == KeyEventKind::Repeat;
+        match key.code {
+            _ if !(key.modifiers - KeyModifiers::SHIFT).is_empty() => {}
+            // The key is held down, or it is the same letter once more.
+            KeyCode::Char(letter) if letter == first => {
+                if is_repeat {
+                    return Some(SurfaceOutcome::Handled);
+                }
+                guard.held.push(letter);
+                guard.held_at.set(Some(Instant::now()));
+                return Some(SurfaceOutcome::Emit(SurfaceAction::HoldsLetter));
+            }
+            KeyCode::Char(letter) => return Some(self.give_back(Some(letter), None)),
+            KeyCode::Enter if is_repeat => return Some(SurfaceOutcome::Handled),
+            // A line that was pasted: nobody types so fast.
+            KeyCode::Enter if is_fast => return Some(self.give_back(None, None)),
+            KeyCode::Enter => return Some(self.answer_with(first)),
+            _ => {}
+        }
+        guard.held.clear();
+        None
+    }
+
+    fn answer_with(&mut self, letter: char) -> SurfaceOutcome {
+        if let Some(guard) = &mut self.guard {
+            guard.held.clear();
+        }
+        match &mut self.question {
+            Some(question) => {
+                Self::question_outcome(question.handle_key(KeyEvent::from(KeyCode::Char(letter))))
+            }
+            None if "yY".contains(letter) => {
+                SurfaceOutcome::Emit(SurfaceAction::AnswerPrompt { allowed: true, answer: None })
+            }
+            None => Self::deny(),
+        }
+    }
+
+    /// What `key` does before the dialog itself gets it; `None`: it gets it.
+    fn guarded(&mut self, key: KeyEvent) -> Option<SurfaceOutcome> {
+        let is_for_another = self.is_for_another();
+        let guard = self.guard.as_mut()?;
+        let now = Instant::now();
+        let before = guard.last_key.replace(Some(now));
+        let is_early = guard.drawn.get().is_none_or(|drawn| now.duration_since(drawn) < TOO_EARLY);
+        let is_fast = before.is_some_and(|before| now.duration_since(before) < TOO_FAST);
+        let is_held = key.kind == KeyEventKind::Repeat;
+        let is_used = guard.is_used;
+        if let Some(outcome) = self.after_a_letter(key, is_fast) {
+            return Some(outcome);
+        }
+        if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
+            return (is_early || (is_for_another && !is_used)).then_some(SurfaceOutcome::Handled);
+        }
+        if let KeyCode::Char(letter) = key.code {
+            let is_answer = !is_early
+                && match &self.question {
+                    Some(question) if !is_for_another => question.is_writing() || question.picks(letter),
+                    Some(question) => {
+                        is_used && (question.is_writing() || (letter == ' ' && question.is_multi_select() && question.picks(' ')))
+                    }
+                    None => "yYnN".contains(letter),
+                };
+            let question = self.question.as_ref();
+            if is_answer && is_held && !question.is_some_and(QuestionView::is_writing) {
+                return Some(SurfaceOutcome::Handled);
+            }
+            // A row that is ticked is no answer yet.
+            let ends_it = question.is_none_or(|question| letter != ' ' && !question.is_multi_select() && !question.is_writing());
+            let waits = is_answer && !is_for_another && ends_it;
+            if let (true, Some(guard)) = (waits, &mut self.guard) {
+                guard.held.push(letter);
+                guard.held_at.set(Some(now));
+                return Some(SurfaceOutcome::Emit(SurfaceAction::HoldsLetter));
+            }
+            return (!is_answer).then(|| self.give_back(Some(letter), None));
+        }
+        let edits = matches!(
+            key.code,
+            KeyCode::Backspace | KeyCode::Delete | KeyCode::Home | KeyCode::End | KeyCode::Left | KeyCode::Right
+                | KeyCode::Tab | KeyCode::BackTab | KeyCode::Up
+        );
+        if edits && (is_early || (is_for_another && !is_used)) {
+            let is_held_arrow = key.code == KeyCode::Up && (is_held || is_fast);
+            return Some(if is_held_arrow { SurfaceOutcome::Handled } else { self.give_back(None, Some(key)) });
+        }
+        if is_early || (is_held && matches!(key.code, KeyCode::Enter | KeyCode::Esc)) {
+            return Some(SurfaceOutcome::Handled);
+        }
+        if !is_for_another {
+            return None;
+        }
+        let question = self.question.as_mut()?;
+        match key.code {
+            KeyCode::Enter | KeyCode::Up | KeyCode::Down if is_held || is_fast => Some(SurfaceOutcome::Handled),
+            KeyCode::Esc => Some(SurfaceOutcome::Emit(SurfaceAction::PutPromptAside)),
+            KeyCode::Down if !is_used => {
+                self.turn_to_it(true);
+                Some(SurfaceOutcome::Handled)
+            }
+            KeyCode::Up if question.is_at_the_start() => {
+                self.turn_to_it(false);
+                Some(SurfaceOutcome::Handled)
+            }
+            KeyCode::PageUp | KeyCode::PageDown => None,
+            _ => (!is_used).then_some(SurfaceOutcome::Handled),
+        }
+    }
+
+    fn turn_to_it(&mut self, is_used: bool) {
+        if let (Some(guard), Some(question)) = (&mut self.guard, &mut self.question) {
+            guard.is_used = is_used;
+            question.sleeps(!is_used);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn was_long_ago(&self) {
+        if let Some(asked) = &self.asked {
+            asked.was_long_ago();
+        }
+        if let Some(guard) = &self.guard {
+            guard.drawn.set(Instant::now().checked_sub(TOO_EARLY));
+            guard.last_key.set(None);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn hold_is_over(&self) {
+        if let Some(guard) = &self.guard {
+            guard.held_at.set(Instant::now().checked_sub(HOLD));
+        }
     }
 
     pub fn prompt(&self) -> &PendingPrompt {
@@ -93,14 +302,32 @@ impl Surface for PromptSurface {
     }
 
     fn title(&self) -> String {
-        match &self.prompt {
-            PendingPrompt::Permission { .. } => "Permission required".into(),
-            PendingPrompt::Question { .. } => "Question".into(),
-            PendingPrompt::PlanApproval { .. } => "Approve plan?".into(),
+        let title = match &self.prompt {
+            PendingPrompt::Permission { .. } => "Permission required",
+            PendingPrompt::Question { .. } => "Question",
+            PendingPrompt::PlanApproval { .. } => "Approve plan?",
+        };
+        match self.guard.as_ref().and_then(|guard| guard.who.as_ref()) {
+            Some(who) if self.question.is_some() => format!("{title} for {who}"),
+            _ => title.to_owned(),
         }
     }
 
     fn hints(&self) -> String {
+        if let Some(asked) = &self.asked {
+            return asked.hints();
+        }
+        if let Some(question) = self.question.as_ref().filter(|_| self.is_for_another()) {
+            let is_used = self.guard.as_ref().is_some_and(|guard| guard.is_used);
+            let mut hints = vec![format!("{} chooses", glyphs::ARROW_DOWN)];
+            if is_used {
+                hints = vec![format!("{} move", glyphs::ARROWS_VERTICAL), "Enter submit".into()];
+                hints.extend(question.is_multi_select().then(|| "Space tick".into()));
+                hints.extend(question.has_field().then(|| "Tab answer field".into()));
+            }
+            hints.extend(["PgUp/PgDn scroll".into(), "Esc answer later".into()]);
+            return hints.join("  ");
+        }
         if let Some(question) = &self.question {
             return question.hints();
         }
@@ -119,7 +346,7 @@ impl Surface for PromptSurface {
         // scrolls. FitContent keeps the modal compact for short prompts and
         // scrolls longer ones without ever allocating 70% of the terminal for
         // three lines.
-        let preferred_width = if self.question.is_some() { 110 } else { 60 };
+        let preferred_width = if self.question.is_some() || self.asked.is_some() { 110 } else { 60 };
         super::Placement::FitContent { preferred_width }
     }
 
@@ -128,6 +355,24 @@ impl Surface for PromptSurface {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> SurfaceOutcome {
+        if let Some(asked) = &mut self.asked {
+            return match asked.handle_key(key) {
+                SurfaceOutcome::Emit(SurfaceAction::AnswerSession { choice, .. }) => match choice {
+                    Choice::Once | Choice::All => {
+                        SurfaceOutcome::Emit(SurfaceAction::AnswerPrompt { allowed: true, answer: None })
+                    }
+                    Choice::Refuse => Self::deny(),
+                    Choice::Later => SurfaceOutcome::Emit(SurfaceAction::PutPromptAside),
+                },
+                // As for every chord here.
+                SurfaceOutcome::Ignored => SurfaceOutcome::Handled,
+                outcome => outcome,
+            };
+        }
+        if let Some(outcome) = self.guarded(key) {
+            return outcome;
+        }
+
         // The question applies its own chord rule, because its answer field
         // takes the composer's newline chords.
         if let Some(question) = self.question.as_mut() {
@@ -170,6 +415,12 @@ impl Surface for PromptSurface {
     }
 
     fn handle_mouse(&mut self, event: MouseEvent, content: Rect) -> SurfaceOutcome {
+        if let Some(asked) = &mut self.asked {
+            return asked.handle_mouse(event, content);
+        }
+        if self.is_for_another() && event.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.turn_to_it(true);
+        }
         match self.question.as_mut() {
             Some(question) => Self::question_outcome(question.handle_mouse(event, content)),
             None => SurfaceOutcome::Ignored,
@@ -177,7 +428,8 @@ impl Surface for PromptSurface {
     }
 
     fn handle_paste(&mut self, pasted: &str) -> bool {
-        match self.question.as_mut() {
+        let is_asleep = self.is_for_another() && !self.guard.as_ref().is_some_and(|guard| guard.is_used);
+        match self.question.as_mut().filter(|_| !is_asleep) {
             Some(question) => {
                 question.paste_text(pasted);
                 true
@@ -186,11 +438,25 @@ impl Surface for PromptSurface {
         }
     }
 
+    fn due(&mut self) -> Option<SurfaceOutcome> {
+        let guard = self.guard.as_ref()?;
+        let letter = guard.held.chars().next()?;
+        let is_due = guard.held_at.get().is_none_or(|time| time.elapsed() >= HOLD);
+        is_due.then(|| self.answer_with(letter))
+    }
+
+    fn held(&self) -> &str {
+        self.guard.as_ref().map(|guard| guard.held.as_str()).unwrap_or_default()
+    }
+
     fn question_mut(&mut self) -> Option<&mut QuestionView> {
         self.question.as_mut()
     }
 
     fn desired_size(&self, max_width: u16, theme: &Theme) -> (u16, u16) {
+        if let Some(asked) = &self.asked {
+            return asked.desired_size(max_width, theme);
+        }
         // Measured without rendering: rendering a question records its scroll
         // position, and a probe at an unlimited height would reset it.
         match &self.question {
@@ -210,6 +476,12 @@ impl Surface for PromptSurface {
     }
 
     fn render(&self, area: Rect, theme: &Theme) -> Vec<Line<'static>> {
+        if let Some(asked) = &self.asked {
+            return asked.render(area, theme);
+        }
+        if let Some(guard) = &self.guard {
+            guard.drawn.set(guard.drawn.get().or_else(|| Some(Instant::now())));
+        }
         if let Some(question) = &self.question {
             return question.render(area, theme);
         }

@@ -513,8 +513,10 @@ pub(crate) mod tests {
         /// exclusively, so the file becoming openable proves it is gone.
         pub(crate) fn hanging_engine(path: &Path) -> EngineCommand {
             std::fs::write(path, b"held").expect("seed the held file");
+            // A look of the test at this very moment makes the open fail, so it is tried again.
             let script = format!(
-                "$f=[System.IO.File]::Open('{}','Open','Read','None'); Start-Sleep -Seconds 120",
+                "while (-not $f) {{ try {{ $f=[System.IO.File]::Open('{}','Open','Read','None') }} \
+                 catch {{ Start-Sleep -Milliseconds 20 }} }}; Start-Sleep -Seconds 120",
                 path.display()
             );
             EngineCommand::new("powershell.exe")
@@ -548,6 +550,21 @@ pub(crate) mod tests {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             false
+        }
+
+        /// Someone looks into the file at the very moment when the child takes it.
+        #[tokio::test]
+        async fn a_collision_does_not_cost_the_child_its_handle() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = held_file(&dir);
+            let command = hanging_engine(&path);
+            let look = std::fs::File::open(&path).unwrap();
+            let (engine, _inbound) = coda_client::Engine::spawn(command).expect("the child starts");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            drop(look);
+            until_held(&path).await;
+            let _ = engine.shutdown(Duration::ZERO).await;
+            assert!(released(&path).await);
         }
 
         fn held_file(dir: &tempfile::TempDir) -> PathBuf {

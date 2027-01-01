@@ -26,6 +26,7 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use coda_proto::history::GetHistoryResult;
+use coda_proto::messages::WireImage;
 use coda_proto::responses::PendingMessagesResult;
 use coda_proto::state::StateSnapshot;
 
@@ -53,8 +54,9 @@ pub(in crate::app) enum Deferred {
     /// An answer to the decision on screen when it was given, identified by
     /// its registry key and the engine instance it was given on: by the time
     /// it runs, that decision may have been taken down and another opened in
-    /// its place, possibly by a replacement engine minting the same key.
-    Answer { key: Option<String>, instance: Option<String>, allowed: bool, answer: Option<String> },
+    /// its place, possibly by a replacement engine minting the same key. Its dialog can be closed by then, so
+    /// it has what was attached there.
+    Answer { key: Option<String>, instance: Option<String>, allowed: bool, answer: Option<String>, images: Vec<WireImage> },
     /// Ctrl+B: send the running foreground work to the background.
     BackgroundNow,
     /// Esc Esc / Ctrl+C Ctrl+C on a running turn, pressed after something
@@ -306,7 +308,7 @@ impl App {
                 }
                 let key = self.pending.current().map(|entry| entry.key());
                 let instance = self.view.engine_instance_id().map(str::to_string);
-                Deferred::Answer { key, instance, allowed, answer }
+                Deferred::Answer { key, instance, allowed, answer, images: self.prompt_images() }
             }
             action => Deferred::Surface(action),
         };
@@ -319,6 +321,11 @@ impl App {
             return;
         }
         self.hold(action);
+    }
+
+    /// The person answered this decision, and the answer waits for the engine.
+    pub(in crate::app) fn holds_answer(&self, wanted: Option<&str>) -> bool {
+        self.deferred.iter().any(|held| matches!(held, Deferred::Answer { key, .. } if key.as_deref() == wanted))
     }
 
     /// Ctrl+B now, or after the read in flight.
@@ -444,8 +451,8 @@ impl App {
                     }
                 }
                 Deferred::Surface(action) => self.apply_surface_action(action).await,
-                Deferred::Answer { key, instance, allowed, answer } => {
-                    self.answer_if_still_open(key, instance, allowed, answer).await
+                Deferred::Answer { key, instance, allowed, answer, images } => {
+                    self.answer_if_still_asked(key, instance, allowed, answer, images).await
                 }
                 Deferred::BackgroundNow => self.background_now().await,
                 // A turn that ended meanwhile has nothing left to stop, and an
@@ -457,27 +464,24 @@ impl App {
     }
 
     /// Sends a held answer, but only to the decision it was given for: that
-    /// one must still be the one on screen, raised by the same engine
-    /// instance. Anything else — taken down by a snapshot, replaced by the
+    /// one must still be the one that the engine waits for, raised by the same engine
+    /// instance. Whether its dialog is still open says nothing. Anything else — taken down by a snapshot, replaced by the
     /// next in the queue, or now served by a replacement engine — gets
     /// nothing, and the user is told.
-    async fn answer_if_still_open(
+    async fn answer_if_still_asked(
         &mut self,
         key: Option<String>,
         instance: Option<String>,
         allowed: bool,
         answer: Option<String>,
+        images: Vec<WireImage>,
     ) {
-        let on_screen = self.state.prompt.is_some()
-            && self
-                .surfaces
-                .top()
-                .is_some_and(|s| s.as_any().is::<crate::surface::prompt::PromptSurface>());
-        if on_screen
+        if self.state.prompt.is_some()
             && self.view.engine_instance_id() == instance.as_deref()
             && self.pending.current().map(|entry| entry.key()) == key
         {
-            self.answer_open_prompt(allowed, answer).await;
+            self.retire_prompt_surface();
+            self.answer_prompt(allowed, answer, images).await;
             return;
         }
         self.notice(
@@ -513,6 +517,8 @@ fn runs_locally(action: &SurfaceAction) -> bool {
         SurfaceAction::SaveSettings
         | SurfaceAction::AnswerSession { .. }
         | SurfaceAction::TypedOverSession { .. }
+        | SurfaceAction::PutPromptAside
+        | SurfaceAction::HoldsLetter
         | SurfaceAction::PasteIntoPrompt
         | SurfaceAction::CancelAuth
         | SurfaceAction::NewMcpServer

@@ -329,19 +329,23 @@ impl App {
             .top()
             .is_some_and(|s| s.as_any().is::<crate::surface::prompt::PromptSurface>())
         {
+            let letters = self.surfaces.held();
             self.surfaces.pop();
+            self.held_letters_go_to_the_box(&letters);
         }
     }
+
+    /// What is attached to the answer in the open dialog.
+    pub(in crate::app) fn prompt_images(&self) -> Vec<WireImage> {
+        let top = self.surfaces.top().and_then(|s| s.as_any().downcast_ref::<crate::surface::prompt::PromptSurface>());
+        top.map(|dialog| dialog.answer_images()).unwrap_or_default()
+    }
+
     /// Answers the prompt surface on top and closes it.
     pub(super) async fn answer_open_prompt(&mut self, allowed: bool, answer: Option<String>) {
         // Read before the pop: the attachments live in the surface.
-        let images = self
-            .surfaces
-            .top()
-            .and_then(|s| s.as_any().downcast_ref::<crate::surface::prompt::PromptSurface>())
-            .map(|p| p.answer_images())
-            .unwrap_or_default();
-        self.surfaces.pop();
+        let images = self.prompt_images();
+        self.retire_prompt_surface();
         self.answer_prompt(allowed, answer, images).await;
     }
 

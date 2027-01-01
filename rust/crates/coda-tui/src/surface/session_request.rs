@@ -24,14 +24,17 @@ const PAGE: usize = 10;
 const WHEEL_ROWS: usize = 3;
 /// A key that comes sooner was meant for what was on the screen before. A letter that comes sooner after
 /// another key is part of a word.
-const TOO_EARLY: Duration = Duration::from_millis(700);
+pub(super) const TOO_EARLY: Duration = Duration::from_millis(700);
 /// A key that comes sooner after another one was pasted, or is held down: nobody types so fast.
-const TOO_FAST: Duration = Duration::from_millis(100);
+pub(super) const TOO_FAST: Duration = Duration::from_millis(100);
 /// A `v` that is older opened the text, and is no start of a word.
 const WORD: Duration = Duration::from_secs(2);
 
 pub struct SessionRequestSurface {
     key: String,
+    /// The line above the text.
+    head: String,
+    choices: &'static [(Choice, &'static str)],
     shown: Shown,
     is_whole: bool,
     highlighted: Cell<Option<usize>>,
@@ -57,8 +60,16 @@ pub struct SessionRequestSurface {
 
 impl SessionRequestSurface {
     pub fn new(key: String, shown: Shown) -> Self {
+        let head = format!("Session {} asks:", shown.label);
+        Self::with(key, head, &CHOICES, shown)
+    }
+
+    /// The same manner for another question.
+    pub(super) fn with(key: String, head: String, choices: &'static [(Choice, &'static str)], shown: Shown) -> Self {
         Self {
             key,
+            head,
+            choices,
             shown,
             is_whole: false,
             highlighted: Cell::new(None),
@@ -81,7 +92,7 @@ impl SessionRequestSurface {
 
     /// Another window is over it. When that one is gone, the person sees this one anew.
     pub fn covered(&self, is_covered: bool) {
-        if self.is_covered.replace(is_covered) && !is_covered {
+        if self.is_covered.replace(is_covered) != is_covered {
             self.highlighted.set(None);
             self.is_all.set(false);
             self.drawn.set(None);
@@ -137,7 +148,7 @@ impl SessionRequestSurface {
     }
 
     fn confirm(&self) -> SurfaceOutcome {
-        match self.highlighted.get().map(|at| CHOICES[at].0) {
+        match self.highlighted.get().map(|at| self.choices[at].0) {
             Some(Choice::Once | Choice::All) if !self.is_read.get() || !self.has_room.get() => {}
             Some(Choice::All) => self.is_all.set(true),
             Some(choice) => return self.answer(choice),
@@ -157,8 +168,7 @@ impl SessionRequestSurface {
 
     fn parts(&self, width: usize, theme: &Theme) -> Parts {
         let row = |text: String, role| Line::from(Span::styled(text, theme.style(role)));
-        let question = format!("Session {} asks:", self.shown.label);
-        let head = text::wrap(&question, width).into_iter().map(|line| row(line, Role::PromptAccent)).collect();
+        let head = text::wrap(&self.head, width).into_iter().map(|line| row(line, Role::PromptAccent)).collect();
 
         let (cut, missing) = if self.is_whole { (self.shown.text.as_str(), 0) } else { self.shown.cut() };
         let mut theirs = Vec::new();
@@ -181,7 +191,7 @@ impl SessionRequestSurface {
             let lines = ALL.iter().flat_map(|line| text::wrap(line, width));
             lines.map(|line| row(line, Role::PromptAccent)).collect()
         } else {
-            let choices = CHOICES.iter().enumerate().map(|(index, (_, label))| {
+            let choices = self.choices.iter().enumerate().map(|(index, (_, label))| {
                 let is_highlighted = Some(index) == self.highlighted.get();
                 let marker = if is_highlighted { glyphs::OPTION_MARKER } else { glyphs::OPTION_BLANK };
                 let style = if is_highlighted {
@@ -273,7 +283,7 @@ impl Surface for SessionRequestSurface {
             KeyCode::Esc => return self.answer(Choice::Later),
             KeyCode::Enter if is_meant && key.modifiers.is_empty() => return self.confirm(),
             KeyCode::Up if is_meant => self.move_to(|at| at?.checked_sub(1)),
-            KeyCode::Down if is_meant => self.move_to(|at| Some(at.map_or(0, |at| (at + 1).min(CHOICES.len() - 1)))),
+            KeyCode::Down if is_meant => self.move_to(|at| Some(at.map_or(0, |at| (at + 1).min(self.choices.len() - 1)))),
             KeyCode::PageUp => self.scroll_by(PAGE, false),
             KeyCode::PageDown => self.scroll_by(PAGE, true),
             _ => {}

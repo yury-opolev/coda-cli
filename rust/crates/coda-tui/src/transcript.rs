@@ -405,8 +405,7 @@ impl Block {
             // Rendered identically: the two differ only in ownership, so
             // sharing the arm is what keeps them looking the same.
             Block::Notice { text, level } | Block::HistoryNotice { text, level } => {
-                text::wrap(text, width)
-                    .into_iter()
+                wrap_lines(text, width)
                     .map(|chunk| RenderLine::new(chunk, level.role()))
                     .collect()
             }
@@ -420,8 +419,7 @@ impl Block {
                     Some(answer) => format!("{question} {} {answer}", glyphs::ARROW_RIGHT),
                     None => question.clone(),
                 };
-                text::wrap(&text, width)
-                    .into_iter()
+                wrap_lines(&text, width)
                     .map(|chunk| RenderLine::new(chunk, Role::Question))
                     .collect()
             }
@@ -588,6 +586,11 @@ fn linked_wrap(source: &str, width: usize, role: Role) -> Vec<RenderLine> {
         .collect()
 }
 
+/// The rows of each line of `text`: a line break stays one.
+fn wrap_lines(text: &str, width: usize) -> impl Iterator<Item = String> + '_ {
+    text.split('\n').flat_map(move |line| text::wrap(line, width))
+}
+
 fn render_user(text: &str, timestamp: &str, pending: bool, width: usize) -> Vec<RenderLine> {
     let role = if pending { Role::PendingUser } else { Role::User };
     let content = width.saturating_sub(MARKER_CELLS).max(1);
@@ -606,6 +609,7 @@ fn render_user(text: &str, timestamp: &str, pending: bool, width: usize) -> Vec<
     // Sanitized first, so the URLs found are exactly the text displayed and no
     // control sequence ever reaches the draw layer.
     let text = text::sanitize(text);
+    let text = text.trim_end_matches('\n').to_owned();
     let body = if pending {
         format!("[pending] {text}")
     } else {
@@ -616,17 +620,25 @@ fn render_user(text: &str, timestamp: &str, pending: bool, width: usize) -> Vec<
     // rows keep their source pieces so URLs found in the whole body land on
     // the right cells of every fragment.
     let targets = links::merge_bare(&body, Vec::new(), Some(Role::Link));
-    let mut rows = text::wrap_mapped(&body, first_budget);
-    if rows.len() > 1 {
-        let consumed = rows[0].source_range().map_or(0, |range| range.end);
-        let rest = &body[consumed..];
-        let trimmed = rest.trim_start();
-        let skip = consumed + rest.len() - trimmed.len();
-        rows.truncate(1);
-        rows.extend(text::wrap_mapped(trimmed, content).into_iter().map(|mut row| {
+    let first_line = body.split('\n').next().unwrap_or_default();
+    let mut rows = text::wrap_mapped(first_line, first_budget);
+    let add = |line: &str, skip: usize, rows: &mut Vec<text::WrappedRow>| {
+        rows.extend(text::wrap_mapped(line, content).into_iter().map(|mut row| {
             row.offset_source(skip);
             row
         }));
+    };
+    if rows.len() > 1 {
+        let consumed = rows[0].source_range().map_or(0, |range| range.end);
+        let rest = &first_line[consumed..];
+        let trimmed = rest.trim_start();
+        rows.truncate(1);
+        add(trimmed, consumed + rest.len() - trimmed.len(), &mut rows);
+    }
+    let mut start = first_line.len() + 1;
+    for line in body.split('\n').skip(1) {
+        add(line, start, &mut rows);
+        start += line.len() + 1;
     }
 
     rows.into_iter()
@@ -2570,6 +2582,24 @@ mod tests {
         assert!(rows.len() > 1);
         assert!(rows[0].right_text.is_some());
         assert!(rows[1..].iter().all(|r| r.right_text.is_none()));
+    }
+
+    #[test]
+    fn notices_and_texts_of_the_person_keep_their_line_breaks() {
+        let rows = |block: Block, width| {
+            block.render(width, ToolDisplayMode::Summary).into_iter().map(|row| row.text.trim_end().to_owned()).collect::<Vec<_>>()
+        };
+        let notice = |text: &str| Block::Notice { text: text.into(), level: NoticeLevel::Info };
+        assert_eq!(rows(notice("remote: online\nName: Normal\n\nend of it"), 40), ["remote: online", "Name: Normal", "", "end of it"]);
+        assert_eq!(rows(notice("one two\nthree"), 5), ["one", "two", "three"]);
+        assert_eq!(rows(notice(""), 40).len(), 1);
+        assert_eq!(rows(user("fix it\r\n\nand then https://a.example/x\n"), 40), [
+            format!("{}fix it", glyphs::PROMPT_PADDED), String::new(), format!("{}and then https://a.example/x", glyphs::PROMPT_CONTINUATION),
+        ]);
+        let linked = user("fix it\nsee https://a.example/x").render(60, ToolDisplayMode::Summary);
+        assert_eq!(linked[1].links.len(), 1, "{linked:?}");
+        let question = Block::Question { question: "Which?\nred or blue".into(), answer: Some("red".into()) };
+        assert_eq!(rows(question, 40)[0], "Which?");
     }
 
     #[test]

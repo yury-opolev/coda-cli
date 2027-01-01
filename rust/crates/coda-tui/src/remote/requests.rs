@@ -1,6 +1,8 @@
 //! Requests of the person's other sessions: who decides about one, and how it is shown. Everything
 //! that is shown comes from outside.
 
+use std::collections::BTreeSet;
+
 use coda_proto::messages::{PromptSender, WireImage};
 use coda_render::text::is_hidden;
 
@@ -68,11 +70,13 @@ pub enum Pass {
 }
 
 /// Where a text of the chat stands on its way to the engine.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Standing {
     /// Its place in the order in which the texts came.
     pub number: u64,
     pub pass: Pass,
+    /// For an answer: the sessions whose work the message was for that it answers.
+    pub behind: BTreeSet<String>,
     /// Its sender knows that it waits.
     pub is_told: bool,
     /// The person closed the question without an answer.
@@ -180,6 +184,12 @@ impl Shown {
         let text = unframed(text, &sender.handle).trim().to_owned();
         let text = if text.is_empty() { "(no text)".to_owned() } else { text };
         Self { label: label_of(&sender.title, &sender.handle), text, images: images.iter().map(picture).collect(), has_marks }
+    }
+
+    /// What the engine asks about, when a text from outside is behind it.
+    pub fn of_engine(text: &str) -> Self {
+        let (text, marks) = coda_render::text::visible(text);
+        Self { label: String::new(), text, images: Vec::new(), has_marks: marks > 0 }
     }
 
     /// The start of the text, and how many characters are missing.

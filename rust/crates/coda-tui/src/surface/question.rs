@@ -98,6 +98,7 @@ struct Layout {
     caret: Option<(u16, usize)>,
 }
 
+#[derive(Clone)]
 pub struct QuestionView {
     question: String,
     options: Vec<String>,
@@ -117,6 +118,8 @@ pub struct QuestionView {
     manual_scroll: Option<usize>,
     last_scroll: Cell<usize>,
     last_height: Cell<u16>,
+    /// The person did not turn to it yet: it shows no choice and no caret.
+    is_asleep: bool,
 }
 
 impl QuestionView {
@@ -165,7 +168,36 @@ impl QuestionView {
             manual_scroll: None,
             last_scroll: Cell::new(0),
             last_height: Cell::new(0),
+            is_asleep: false,
         }
+    }
+
+    pub fn sleeps(&mut self, is_asleep: bool) {
+        self.is_asleep = is_asleep;
+    }
+
+    /// Whether letters go into the answer.
+    pub fn is_writing(&self) -> bool {
+        self.focus == Zone::Field && self.allow_free_text
+    }
+
+    /// The first option is highlighted, or there is none.
+    pub fn is_at_the_start(&self) -> bool {
+        self.focus == Zone::Options && self.highlighted == 0
+    }
+
+    pub fn is_multi_select(&self) -> bool {
+        self.multi_select
+    }
+
+    pub fn has_field(&self) -> bool {
+        self.allow_free_text
+    }
+
+    /// Whether this letter picks an option.
+    pub fn picks(&self, letter: char) -> bool {
+        let has_row = |digit: u32| (1..=self.row_count()).contains(&(digit as usize));
+        self.focus == Zone::Options && self.row_count() > 0 && (letter == ' ' || letter.to_digit(10).is_some_and(has_row))
     }
 
     fn row_count(&self) -> usize {
@@ -595,7 +627,7 @@ impl QuestionView {
         if self.allow_free_text {
             lines.push(Line::default());
             let start = lines.len();
-            let focused = self.focus == Zone::Field;
+            let focused = self.focus == Zone::Field && !self.is_asleep;
             let mut field = self.field.clone();
             field.set_visible_rows(
                 field
@@ -660,7 +692,7 @@ impl QuestionView {
     }
 
     fn option_lines(&self, row: usize, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-        let highlighted = self.focus == Zone::Options && row == self.highlighted;
+        let highlighted = self.focus == Zone::Options && row == self.highlighted && !self.is_asleep;
         let marker = if highlighted {
             glyphs::OPTION_MARKER
         } else {
