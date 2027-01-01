@@ -273,6 +273,8 @@ pub(in crate::app) struct Remote {
     tasks: BTreeSet<String>,
     /// A command about the computer runs.
     job: Option<commands::Job>,
+    /// The last `/remote-clean` took its sessions out of the list.
+    has_forgotten: bool,
     /// The address of a new connection, to be kept.
     new_server: Option<String>,
     /// To the task that gives the engine its tools and takes them away.
@@ -331,6 +333,7 @@ impl Default for Remote {
             is_update_told: false,
             tasks: BTreeSet::new(),
             job: None,
+            has_forgotten: false,
             new_server: None,
             tool_changes: None,
             restarts: 0,

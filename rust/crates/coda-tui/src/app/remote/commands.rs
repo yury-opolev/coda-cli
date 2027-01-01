@@ -147,7 +147,16 @@ impl App {
         self.remote_ends();
         self.tell_not_started(not_started);
         // First, so that nothing that happens to the job or to Coda brings them back.
-        if let Err(why) = self.remote_forgets(Change::DropServer { server: server.clone() }).await {
+        // This session can be connected to another server than the one of the settings.
+        let mut saved = match self.state.session_id.clone() {
+            Some(session) => self.remote_forgets(Change::Drop { session }).await,
+            None => Ok(()),
+        };
+        if saved.is_ok() {
+            saved = self.remote_forgets(Change::DropServer { server: server.clone() }).await;
+        }
+        self.remote.has_forgotten = saved.is_ok();
+        if let Err(why) = saved {
             self.tell_sessions_not_forgotten(&why);
         }
         self.remote_job(Job::Clean, bridge, server, ComputerCommand::Clean, gone);
@@ -206,6 +215,10 @@ impl App {
     pub(super) fn on_remote_computer(&mut self, job: Job, server: String, result: Result<Computer, Refusal>) {
         self.remote.job = None;
         match (job, result) {
+            (Job::Clean, Err(Refusal(code))) if self.remote.has_forgotten => {
+                let text = "Sessions that are still connected will not come back by themselves when you resume them.";
+                self.notice(format!("{} {text}", bridge::explain(&code)), NoticeLevel::Warning);
+            }
             (_, Err(Refusal(code))) => self.notice(bridge::explain(&code), NoticeLevel::Warning),
             (Job::Clean, Ok(_)) => {
                 self.remote_was_cleaned();

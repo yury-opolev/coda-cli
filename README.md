@@ -599,8 +599,10 @@ Connected to push-messenger again. Session requests: automatic. Run /remote-cont
 - **Coda forgets it** with `/remote-control off` and `/remote-clean`, and when the server says that the computer was
   disconnected or that the chat was deleted. When you delete a chat in push-messenger while its session is closed,
   Coda does not learn that, and the session gets a new chat. Run `/remote-control off` in it to end that.
+- **When `/remote-clean` fails,** the computer stays connected, but Coda has forgotten its sessions. They do not come
+  back by themselves.
 - **When Coda says "Remote control is off", that is saved.** When it cannot be saved, Coda tells you that the session
-  will connect again, and names the file.
+  may connect again, and names the file.
 - **Only the connection is remembered.** `--session-requests` is `auto` again, and the permission mode is the one of the
   command line.
 - **A new session and a fork never connect in this way,** and neither do `coda run` and `coda serve`.

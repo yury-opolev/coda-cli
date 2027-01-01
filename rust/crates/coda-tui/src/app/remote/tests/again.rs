@@ -560,9 +560,9 @@ async fn what_cannot_be_saved_is_said_plainly_with_the_file() {
         let lines = warnings(app);
         assert!(lines.len() == 1 && lines[0].contains(&list(app).display().to_string()), "{lines:?}");
         let what = if command == "off" {
-            "This session will connect again when you resume it."
+            "This session may connect again when you resume it."
         } else {
-            "They will connect again when you resume them and this computer is connected."
+            "They may connect again when you resume them and this computer is connected."
         };
         assert!(lines[0].contains(what), "{lines:?}");
         assert!(!notices(app).iter().any(|line| line.starts_with("Remote control is off.")));
@@ -624,4 +624,55 @@ async fn another_coda_that_writes_holds_nobody_up() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("it was not written");
+}
+
+#[tokio::test]
+async fn a_list_that_is_held_takes_no_time_from_the_engine() {
+    let mut start = Start::of("default", json!({})).was_connected();
+    let app = &mut start.harness.app;
+    app.cmd_remote_control("").await;
+    is_online(app).await;
+    let _held = holds_the_list(app);
+    app.on_link_event(LinkEvent::Ended { code: Some("session_deleted".into()) });
+    app.shutdown_grace = Duration::from_millis(1_000);
+    let begun = Instant::now();
+    let exit = app.finish(Ok(()), begun).await;
+    exit.outcome.expect("the engine closed in its own time");
+    assert!(begun.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn clean_forgets_this_session_on_its_own_server_too() {
+    let mut start = Start::of("default", json!({}));
+    let app = &mut start.harness.app;
+    app.cmd_remote_control("").await;
+    is_online(app).await;
+    let other = "https://other.example.com";
+    let settings = json!({ "remote": { "server": other, "bridgePath": std::env::current_exe().unwrap() } });
+    std::fs::write(app.paths.settings(), settings.to_string()).unwrap();
+    kept::change(&app.paths, &Change::Keep { server: other.into(), session: "s2".into() }).unwrap();
+    app.cmd_remote_clean("yes").await;
+    assert!(!is_kept(app, "s1"));
+    assert!(!kept::holds(&app.paths, other, "s2"));
+}
+
+#[tokio::test]
+async fn a_clean_that_fails_says_what_does_not_come_back() {
+    let more = "Sessions that are still connected will not come back by themselves when you resume them.";
+    for is_saved in [true, false] {
+        let mut start = Start::of("default", json!({})).was_connected();
+        let app = &mut start.harness.app;
+        let held = (!is_saved).then(|| holds_the_list(app));
+        app.cmd_remote_clean("yes").await;
+        app.on_remote_computer(commands::Job::Clean, SERVER.into(), Err(Refusal("unreachable".into())));
+        let last = notices(app).pop().unwrap();
+        assert!(last.starts_with("The server cannot be reached."), "{last}");
+        assert_eq!(last.ends_with(more), is_saved, "{last}");
+        drop(held);
+    }
+    // Another command changed nothing of that.
+    let mut start = Start::of("default", json!({}));
+    let app = &mut start.harness.app;
+    app.on_remote_computer(commands::Job::Setup, SERVER.into(), Err(Refusal("unreachable".into())));
+    assert!(!notices(app).pop().unwrap().contains("Sessions"));
 }

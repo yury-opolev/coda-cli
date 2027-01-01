@@ -1,6 +1,8 @@
 //! A session that was connected connects again when the user resumes it. All that can take time happens beside
 //! the event loop.
 
+use std::future::Future;
+
 use coda_boot::SessionIntent;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -253,7 +255,7 @@ impl App {
     /// `what` holds now, but only until the session is resumed.
     pub(super) fn tell_not_forgotten(&mut self, what: &str, why: &str) {
         let text = format!(
-            "{what}, but Coda could not save that: {why}. This session will connect again when you resume it. To \
+            "{what}, but Coda could not save that: {why}. This session may connect again when you resume it. To \
              prevent that, run /remote-control off once more, or delete {}.",
             kept::file(&self.paths).display(),
         );
@@ -262,7 +264,7 @@ impl App {
 
     pub(super) fn tell_sessions_not_forgotten(&mut self, why: &str) {
         let text = format!(
-            "Coda could not forget the connected sessions of this computer: {why}. They will connect again when you \
+            "Coda could not forget the connected sessions of this computer: {why}. They may connect again when you \
              resume them and this computer is connected. To prevent that, delete {}.",
             kept::file(&self.paths).display(),
         );
@@ -270,10 +272,16 @@ impl App {
     }
 
     /// Coda closes: what the server ended must be written too.
-    pub(in crate::app) async fn remote_saves_the_rest(&mut self, deadline: tokio::time::Instant) {
-        if let Some(Saves { changes, ends }) = self.remote.saves.take() {
-            drop(changes);
-            let _ = tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + SAVE_WAIT), ends).await;
+    pub(in crate::app) fn remote_saves_the_rest(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> impl Future<Output = ()> + use<> {
+        let saves = self.remote.saves.take();
+        async move {
+            if let Some(Saves { changes, ends }) = saves {
+                drop(changes);
+                let _ = tokio::time::timeout_at(deadline, ends).await;
+            }
         }
     }
 
