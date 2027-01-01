@@ -906,6 +906,7 @@ async fn run_headless(
                     coda_proto::events::Event::Error { message } => {
                         failure = Some(message);
                     }
+                    coda_proto::events::Event::Notice { message, .. } => eprintln!("{message}"),
                     e if e.ends_turn() => break,
                     _ => {}
                 }

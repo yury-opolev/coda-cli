@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::events::{AgentEvent, AgentSink};
 use crate::lsp::LspServerManager;
-use crate::permission::{PermissionMode, PermissionModeState, PermissionPrompt};
+use crate::permission::{OwnWork, PermissionMode, PermissionModeState, PermissionPrompt};
 use crate::scheduling::ScheduledTaskStore;
 use crate::steering::SteeringInbox;
 use crate::subagents::SubagentFactory;
@@ -68,6 +68,27 @@ pub(crate) struct BatchContext<'a> {
     pub subagent_factory: Option<Arc<dyn SubagentFactory>>,
     pub message_bus: Option<Arc<crate::message::MessageBus>>,
     pub is_main_context: bool,
+    /// Whose work this run does.
+    pub work: OwnWork,
+}
+
+/// Gives each subagent that a run starts the same [`OwnWork`] as the run has.
+struct StartsForWork {
+    factory: Arc<dyn SubagentFactory>,
+    work: OwnWork,
+}
+
+#[async_trait::async_trait]
+impl SubagentFactory for StartsForWork {
+    async fn spawn(
+        &self,
+        mut request: crate::subagents::SubagentRequest,
+        sink: Arc<dyn AgentSink>,
+        cancel: CancellationToken,
+    ) -> Result<String, String> {
+        request.work = self.work.clone();
+        self.factory.spawn(request, sink, cancel).await
+    }
 }
 
 impl<'a> BatchContext<'a> {
@@ -77,6 +98,27 @@ impl<'a> BatchContext<'a> {
 
     fn allow_outside_working_directory(&self) -> bool {
         self.effective_mode() == PermissionMode::BypassPermissions
+    }
+
+    /// A tool for tasks carries text from one run to another, in one direction or in both. When one of the
+    /// two is not the person's own work, the other one is not any more.
+    fn mixes_work(&self, tool_name: &str, input: &serde_json::Value) {
+        let Some(manager) = self.task_manager.as_ref().filter(|_| tool_name.starts_with("task_")) else { return };
+        let named: Vec<_> = input
+            .as_object()
+            .into_iter()
+            .flat_map(|input| input.values())
+            .filter_map(|value| manager.find_task(value.as_str()?))
+            .collect();
+        let is_about_all = named.is_empty() && matches!(tool_name, "task_list" | "task_recall");
+        let all = manager.list().into_iter().filter(|_| is_about_all).filter_map(|task| manager.find_task(&task.id));
+        for task in named.into_iter().chain(all) {
+            if !task.work().is_own() {
+                self.work.end();
+            } else if tool_name == "task_send" && !self.work.is_own() {
+                task.work().end();
+            }
+        }
     }
 
     /// Build the per-call ToolContext from batch-constant data.
@@ -127,7 +169,8 @@ impl<'a> BatchContext<'a> {
             ctx = ctx.with_schedule_store(Arc::clone(store));
         }
         if let Some(factory) = &self.subagent_factory {
-            ctx = ctx.with_subagent_factory(Arc::clone(factory));
+            let (factory, work) = (Arc::clone(factory), self.work.clone());
+            ctx = ctx.with_subagent_factory(Arc::new(StartsForWork { factory, work }));
         }
         if let Some(bus) = &self.message_bus {
             ctx = ctx.with_message_bus(Arc::clone(bus));
@@ -210,6 +253,9 @@ async fn run_tools_body(
         // completion waits for the next iteration boundary.
         if let Some(steering) = ctx.steering.filter(|s| s.has_pending()) {
             let delivered = steering.take_all_for_delivery();
+            if delivered.iter().any(|entry| entry.sender.is_some()) {
+                ctx.work.end();
+            }
             if !delivered.is_empty() {
                 for j in i..tool_uses.len() {
                     if let Content::ToolUse { id: sid, name: sname, correlation: scorr, .. } = &tool_uses[j] {
@@ -272,6 +318,19 @@ async fn run_tools_body(
             correlation: correlation.clone(),
         });
 
+        // --- The person's deny rules, for each tool and in each mode ---
+        if let Some(refusal) = ctx.permission_prompt.refusal(&*tool, &effective_input) {
+            sink.emit(AgentEvent::ToolResult {
+                tool_name: name.clone(),
+                content: refusal.clone(),
+                is_error: true,
+                status: ToolCallStatus::Failed,
+                correlation: correlation.clone(),
+            });
+            results.push(make_result_block(id, &refusal, true, ToolCallStatus::Failed, correlation.clone()));
+            continue;
+        }
+
         // --- Permission gate (non-read-only tools only) ---
         if !tool.is_read_only() {
             sink.emit(AgentEvent::ToolStatus {
@@ -312,6 +371,7 @@ async fn run_tools_body(
         // place ToolContext is created for real tool executions; all service
         // handles were formerly hardcoded to None (CRITICAL 1).
         let tool_ctx = ctx.make_tool_context();
+        ctx.mixes_work(tool.name(), &input_value);
 
         sink.emit(AgentEvent::ToolStatus {
             tool_name: name.clone(),
@@ -359,6 +419,9 @@ async fn run_tools_body(
             None => tool_result,
             Some((task_id, wait)) => {
                 let task_id = task_id.to_owned();
+                if let Some(task) = ctx.task_manager.as_ref().and_then(|manager| manager.find_task(&task_id)) {
+                    task.set_work(ctx.work.clone());
+                }
                 match await_running_task(ctx, &task_id, wait, &cancel).await {
                     TaskWaitOutcome::Finished(result) => result,
                     TaskWaitOutcome::Yielded(result) => {
@@ -997,6 +1060,7 @@ mod tests {
             subagent_factory: None,
             message_bus: None,
             is_main_context: false,
+            work: OwnWork::default(),
         };
         let outcome =
             await_running_task(&ctx, &child.id, Some(Duration::from_secs(60)), &CancellationToken::new())
@@ -1040,6 +1104,7 @@ mod tests {
             subagent_factory: None,
             message_bus: None,
             is_main_context: false,
+            work: OwnWork::default(),
         }
     }
 
@@ -1065,6 +1130,45 @@ mod tests {
         async fn execute(&self, _: &serde_json::Value, _: &ToolContext, _: CancellationToken) -> ToolResult {
             self.result.clone()
         }
+    }
+
+    /// A person whose rules refuse one tool, and who says yes to each question.
+    struct Refuses(&'static str);
+    #[async_trait::async_trait]
+    impl PermissionPrompt for Refuses {
+        fn refusal(&self, tool: &dyn crate::tool::Tool, input_json: &str) -> Option<String> {
+            (tool.name() == self.0).then(|| format!("refused {input_json}"))
+        }
+        async fn request(&self, _: &dyn crate::tool::Tool, _: &str, _: CancellationToken) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_call_does_not_run_even_when_it_only_reads() {
+        let tool = |name, text| Arc::new(FixedTool { name, result: ToolResult::ok(text) }) as Arc<dyn crate::tool::Tool>;
+        let registry = ToolRegistry::new(vec![tool("secret", "it ran"), tool("plain", "plain")]);
+        let call = |id: &str, name: &str| Content::ToolUse {
+            id: id.into(),
+            name: name.into(),
+            input_json: "{}".into(),
+            correlation: LlmCorrelation::default(),
+        };
+        let calls = [call("a", "secret"), call("b", "plain")];
+        let manager = TaskManager::new("s", None, 4096, 10);
+        let ctx = BatchContext { permission_prompt: &Refuses("secret"), ..test_ctx(&registry, &manager, None) };
+        let sink = crate::events::CollectingSink::new();
+        let activity = ToolActivity::new();
+        let result = run_tools(&calls, &activity, &sink, &ctx, CancellationToken::new()).await.unwrap();
+        let results: Vec<_> = result
+            .result_blocks
+            .iter()
+            .filter_map(|block| match block {
+                Content::ToolResult { content, is_error, .. } => Some((content.as_str(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, [("refused {}", true), ("plain", false)]);
     }
 
     #[tokio::test]

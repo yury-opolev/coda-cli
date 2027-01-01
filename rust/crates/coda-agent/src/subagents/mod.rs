@@ -168,6 +168,8 @@ pub struct SubagentRequest {
     /// schedule runner started it or because it is a nested child of such a
     /// run.  `None` for ordinary main-agent work.
     pub schedule_origin: Option<ScheduleOrigin>,
+    /// Whose work it is. The agent loop stamps it; every other path leaves it off.
+    pub work: crate::permission::OwnWork,
 }
 
 impl SubagentRequest {
@@ -182,6 +184,7 @@ impl SubagentRequest {
             foreground: true,
             caller_task_id: None,
             schedule_origin: None,
+            work: Default::default(),
         }
     }
 

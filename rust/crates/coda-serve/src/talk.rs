@@ -8,13 +8,13 @@
 //!   attached *and* marked as the bridge gets it (see [`crate::attached`]).
 //! - **The asker.** Only the main agent has the waiver. Subagents and scheduled runs are asked for.
 //!
-//! The person's deny rules win over all of it, for each tool of the bridge and for each asker.
+//! The person's deny rules win over all of it, as for each tool (see [`crate::rules`]).
 
 use std::collections::HashSet;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use async_trait::async_trait;
-use coda_agent::permission::{decide, PermissionDecision, PermissionModeState, PermissionRule, PermissionRuleStore};
+use coda_agent::permission::{decide, PermissionDecision, PermissionModeState};
 use coda_agent::PermissionPrompt;
 use coda_tool::{HostApproval, Tool, ToolContext, ToolOutcome};
 use serde_json::Value;
@@ -113,7 +113,7 @@ impl Tool for BridgeTool {
         match self.call {
             Call::List => HostApproval::Free,
             Call::Send if self.talk.may_send(input_json) => HostApproval::Free,
-            _ => HostApproval::DenyRules,
+            _ => HostApproval::Usual,
         }
     }
 
@@ -138,55 +138,28 @@ impl Tool for BridgeTool {
     }
 }
 
-/// The approvals `inner`, with the rules for the bridge's tools before them.
+/// The approvals `inner`, with the waiver of the main agent for the bridge's tools before them.
 pub(crate) struct TalkPermission {
     mode: Arc<PermissionModeState>,
-    deny: Arc<PermissionRuleStore>,
-    is_main: bool,
     inner: Arc<dyn PermissionPrompt>,
 }
 
 impl TalkPermission {
-    /// The deny rules only.
-    pub(crate) fn for_all(
-        mode: &Arc<PermissionModeState>,
-        deny: &Arc<PermissionRuleStore>,
-        inner: Arc<dyn PermissionPrompt>,
-    ) -> Arc<dyn PermissionPrompt> {
-        Arc::new(Self { mode: Arc::clone(mode), deny: Arc::clone(deny), is_main: false, inner })
-    }
-
-    /// The deny rules, and the waiver of the main agent.
-    pub(crate) fn for_main(
-        mode: &Arc<PermissionModeState>,
-        deny: &Arc<PermissionRuleStore>,
-        inner: Arc<dyn PermissionPrompt>,
-    ) -> Arc<dyn PermissionPrompt> {
-        Arc::new(Self { mode: Arc::clone(mode), deny: Arc::clone(deny), is_main: true, inner })
+    pub(crate) fn new(mode: &Arc<PermissionModeState>, inner: Arc<dyn PermissionPrompt>) -> Self {
+        Self { mode: Arc::clone(mode), inner }
     }
 }
 
 #[async_trait]
 impl PermissionPrompt for TalkPermission {
     async fn request(&self, tool: &dyn Tool, input_preview: &str, cancel: CancellationToken) -> bool {
-        let approval = tool.host_approval(input_preview);
-        if approval != HostApproval::Usual && self.deny.find_matched_rule(tool.name(), input_preview).is_some() {
-            return false;
-        }
         // Plan mode refuses a free call all the same.
         let is_asked = || decide(self.mode.get(), tool) == PermissionDecision::Ask;
-        if self.is_main && approval == HostApproval::Free && is_asked() {
+        if tool.host_approval(input_preview) == HostApproval::Free && is_asked() {
             return true;
         }
         self.inner.request(tool, input_preview, cancel).await
     }
-}
-
-/// `permissions.deny` of the person's own settings.
-pub(crate) fn deny_rules(settings: &Value) -> Arc<PermissionRuleStore> {
-    let rules = settings.pointer("/permissions/deny").and_then(Value::as_array).into_iter().flatten();
-    let rules = rules.filter_map(Value::as_str).map(PermissionRule::parse);
-    Arc::new(PermissionRuleStore::new([], rules))
 }
 
 #[cfg(test)]

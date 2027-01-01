@@ -92,6 +92,8 @@ pub enum AgentEvent {
     Usage { usage: Usage },
     Error { message: String },
     LimitReached { kind: String, message: String },
+    /// One line for the person that is no error of the run. See [`ProtoEvent::Notice`].
+    Notice { kind: String, message: String },
     SteeringDelivered { message_ids: Vec<String> },
     TaskCompleted {
         task_id: String,
@@ -240,6 +242,9 @@ pub fn to_proto_event(event: &AgentEvent) -> Option<ProtoEvent> {
         AgentEvent::Error { message } => Some(ProtoEvent::Error { message: message.clone() }),
         AgentEvent::LimitReached { kind, message } => {
             Some(ProtoEvent::LimitReached { kind: kind.clone(), message: message.clone() })
+        }
+        AgentEvent::Notice { kind, message } => {
+            Some(ProtoEvent::Notice { kind: kind.clone(), message: message.clone() })
         }
         AgentEvent::SteeringDelivered { message_ids } => {
             Some(ProtoEvent::SteeringDelivered { message_ids: message_ids.clone() })

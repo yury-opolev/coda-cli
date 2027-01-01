@@ -28,7 +28,7 @@ use crate::agent::park::ParkPolicy;
 use crate::agent::{AgentError, AgentLoopBuilder};
 use crate::events::{AgentSink, CollectingSink};
 use crate::hooks::HookRunner;
-use crate::permission::{PermissionModeState, PermissionPrompt};
+use crate::permission::{OwnWork, PermissionModeState, PermissionPrompt};
 use crate::scheduling::ScheduledTaskStore;
 use crate::steering::SteeringInbox;
 use crate::tasks::{ManagedTask, TaskExecutionMode, TaskKind, TaskManager};
@@ -60,9 +60,14 @@ struct PreparedRestore {
 // SubagentHost
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// The approvals of a run, by whose work it is.
+pub type PermissionsForWork = Arc<dyn Fn(&OwnWork) -> Arc<dyn PermissionPrompt> + Send + Sync>;
+
 pub struct SubagentHost {
     client: Arc<dyn coda_llm::LlmClient>,
     permission_prompt: Arc<dyn PermissionPrompt>,
+    /// Instead of the one above.
+    permissions_for_work: Option<PermissionsForWork>,
     permission_mode: Arc<PermissionModeState>,
     /// Shared with the run that spawned this host, so a subagent waits out an
     /// outage on the same terms as its parent. A goal run is unattended for
@@ -122,6 +127,7 @@ impl SubagentHost {
         Arc::new(Self {
             client,
             permission_prompt,
+            permissions_for_work: None,
             permission_mode,
             outage_policy: None,
             tools,
@@ -221,6 +227,12 @@ impl SubagentHost {
     pub fn with_readable_directories(self: Arc<Self>, dirs: std::collections::HashSet<String>) -> Arc<Self> {
         let mut host = self.clone_for_background();
         host.readable_directories = if dirs.is_empty() { None } else { Some(dirs) };
+        Arc::new(host)
+    }
+
+    pub fn with_permissions_for_work(self: Arc<Self>, permissions: PermissionsForWork) -> Arc<Self> {
+        let mut host = self.clone_for_background();
+        host.permissions_for_work = Some(permissions);
         Arc::new(host)
     }
 
@@ -453,9 +465,13 @@ impl SubagentHost {
 
         let mut builder = AgentLoopBuilder::new(
             self.client.clone(),
-            self.permission_prompt.clone(),
+            match &self.permissions_for_work {
+                Some(permissions) => permissions(&request.work),
+                None => self.permission_prompt.clone(),
+            },
             Arc::new(child_tools),
         )
+        .with_work(request.work.clone())
         .with_permission_mode_state(Arc::clone(&self.permission_mode))
         .with_model(model)
         .with_system_prompt(final_system)
@@ -637,6 +653,7 @@ impl SubagentFactory for SubagentHost {
                 request.caller_task_id.as_deref(),
                 TaskExecutionMode::Background,
             ).map_err(|e| e)?;
+            task.set_work(request.work.clone());
 
             let task_id = task.id.clone();
             // The background run's identity is the task just registered — not
@@ -799,6 +816,8 @@ impl SubagentHost {
             foreground: cp.spec.foreground,
             caller_task_id: cp.owner_task_id.clone(),
             schedule_origin: cp.spec.schedule_origin(),
+            // Nobody knows any more who had a hand in it.
+            work: OwnWork::default(),
         };
         let run = RestoredRun {
             spec: cp.spec,
@@ -821,6 +840,7 @@ impl SubagentHost {
         Self {
             client: self.client.clone(),
             permission_prompt: self.permission_prompt.clone(),
+            permissions_for_work: self.permissions_for_work.clone(),
             permission_mode: self.permission_mode.clone(),
             tools: self.tools.clone(),
             quarantine: self.quarantine.clone(),
@@ -1053,6 +1073,7 @@ mod tests {
             model: None,
             foreground: true,
             caller_task_id: None,
+            work: OwnWork::default(),
             schedule_origin: None,
         };
         let result = factory.spawn(bad_request, Arc::new(crate::events::NullSink), CancellationToken::new()).await;

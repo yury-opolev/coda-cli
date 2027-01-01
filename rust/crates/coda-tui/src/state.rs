@@ -1781,6 +1781,7 @@ impl UiState {
                 self.close_open_and_flush();
                 self.notice(message, NoticeLevel::Error);
             }
+            Event::Notice { message, .. } => self.notice(message, NoticeLevel::Warning),
             Event::LimitReached { message, .. } => {
                 self.close_open_and_flush();
                 self.notice(message, NoticeLevel::Warning);
@@ -3370,6 +3371,17 @@ mod tests {
             state.transcript.blocks().last(),
             Some(Block::Notice { level: NoticeLevel::Warning, .. })
         ));
+    }
+
+    #[test]
+    fn a_notice_is_one_line_and_what_streams_goes_on() {
+        let mut state = state();
+        let delta = |text: &str| UiEvent::Engine(Event::AssistantText { delta: text.into() });
+        state.apply(delta("one "));
+        state.apply(UiEvent::Engine(Event::Notice { kind: "permissionRuleRefused".into(), message: "refused".into() }));
+        state.apply(delta("two"));
+        let notices = |block: &&Block| matches!(block, Block::Notice { text, level: NoticeLevel::Warning } if text == "refused");
+        assert_eq!(state.transcript.blocks().iter().filter(notices).count(), 1);
     }
 
     /// `event/usage` reports **one response**. It must move the context gauge

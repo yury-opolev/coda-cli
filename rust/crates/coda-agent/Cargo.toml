@@ -35,6 +35,7 @@ futures.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 sha2 = "0.10"
+base64 = "0.22"
 
 [dev-dependencies]
 coda-test-home.workspace = true

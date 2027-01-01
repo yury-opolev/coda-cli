@@ -29,6 +29,7 @@ pub(crate) fn documents() -> BTreeMap<&'static str, Value> {
         "UsageEvent.json" => UsagePayload,
         "ErrorEvent.json" => MessagePayload,
         "LimitReachedEvent.json" => LimitReachedPayload,
+        "NoticeEvent.json" => NoticePayload,
         "StreamProgressEvent.json" => StreamProgressPayload,
         "SteeringDeliveredEvent.json" => SteeringDeliveredPayload,
         "TaskCompletedEvent.json" => TaskCompletedPayload,

@@ -6,6 +6,8 @@ use tokio_util::sync::CancellationToken;
 use crate::tool::Tool;
 
 pub mod classifier;
+mod own_work;
+mod command_text;
 pub mod mode_state;
 pub mod policy;
 pub mod prompts;
@@ -13,9 +15,10 @@ pub mod rules;
 
 pub use classifier::{ForkedAgent, LlmToolActionClassifier, ToolActionClassifier, ToolActionVerdict};
 pub use mode_state::PermissionModeState;
+pub use own_work::OwnWork;
 pub use policy::decide;
-pub use prompts::{ClassifierPermissionPrompt, LiveBypassClassifierPermissionPrompt, ModePermissionPrompt, RulesPermissionPrompt};
-pub use rules::{PermissionRule, PermissionRuleStore};
+pub use prompts::{AllowRules, AllowRulesClassifier, AllowRulesPrompt, ClassifierPermissionPrompt, DenyRulesPrompt, LiveBypassClassifierPermissionPrompt, ModePermissionPrompt, Refusal};
+pub use rules::{PermissionRule, PermissionRuleStore, RuleError};
 
 /// How tool-permission decisions are made for a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,11 +44,17 @@ pub enum PermissionDecision {
 
 /// A single layer of the permission prompt chain.
 ///
-/// The loop calls `request` only for **non-read-only** tools. Read-only tools
-/// bypass the chain entirely. Each implementation either makes a decision or
+/// The loop asks `refusal` for each call, and then `request` only for
+/// **non-read-only** tools. Each implementation either makes a decision or
 /// delegates to an inner prompt.
 #[async_trait]
 pub trait PermissionPrompt: Send + Sync {
+    /// What the model is told when a deny rule of the person refuses this call. No mode and no question
+    /// can lift it. Only the outermost layer is asked.
+    fn refusal(&self, _tool: &dyn Tool, _input_json: &str) -> Option<String> {
+        None
+    }
+
     /// Returns `true` (allow) or `false` (deny) for the given tool and its
     /// raw JSON input. `input_preview` is the verbatim JSON string — some
     /// implementations inspect it for rule matching.

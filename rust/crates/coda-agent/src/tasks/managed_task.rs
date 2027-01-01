@@ -228,6 +228,8 @@ pub struct ManagedTask {
     /// Opaque description of how to re-create this subagent (its spawn
     /// spec), recorded once at spawn.
     spec: std::sync::OnceLock<serde_json::Value>,
+    /// Whose work it is. Never part of a snapshot or a checkpoint.
+    work: std::sync::OnceLock<crate::permission::OwnWork>,
 }
 
 /// Stable consumer id for the main agent's cursor. The leading NUL cannot collide
@@ -319,7 +321,18 @@ impl ManagedTask {
             resumed: std::sync::atomic::AtomicBool::new(false),
             checkpoint: Mutex::new(None),
             spec: std::sync::OnceLock::new(),
+            work: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The run that started this task hands its own on. Only the first one counts.
+    pub(crate) fn set_work(&self, work: crate::permission::OwnWork) {
+        let _ = self.work.set(work);
+    }
+
+    /// Off when nobody said whose it is.
+    pub fn work(&self) -> crate::permission::OwnWork {
+        self.work.get().cloned().unwrap_or_default()
     }
 
     /// Whether suspension was explicitly requested for this task itself.

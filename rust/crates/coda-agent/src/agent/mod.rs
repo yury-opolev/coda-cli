@@ -30,7 +30,7 @@ use crate::compaction::{
 use crate::events::{AgentEvent, AgentSink};
 use crate::autonomy::{GoalStatus, AutonomySupervisor, last_assistant_text};
 use crate::lsp::LspServerManager;
-use crate::permission::{PermissionMode, PermissionModeState, PermissionPrompt};
+use crate::permission::{OwnWork, PermissionMode, PermissionModeState, PermissionPrompt};
 use crate::scheduling::ScheduledTaskStore;
 use crate::steering::SteeringInbox;
 use crate::subagents::SubagentFactory;
@@ -179,6 +179,8 @@ pub struct AgentLoop {
     message_bus: Option<Arc<crate::message::MessageBus>>,
     /// `true` only for the trusted top-level (main) conversation loop.
     is_main_context: bool,
+    /// Whose work this run does.
+    work: OwnWork,
     /// When set, a natural stop with live tasks of this agent's own parks the
     /// loop instead of ending the run (non-blocking runtime, Phase 2).
     park_policy: Option<park::ParkPolicy>,
@@ -537,6 +539,9 @@ impl AgentLoop {
             // 4b. Steering injection (§1.2 step 4).
             if let Some(steering) = &self.steering {
                 let steers = steering.take_all_for_delivery();
+                if steers.iter().any(|steer| steer.sender.is_some()) {
+                    self.work.end();
+                }
                 if !steers.is_empty() {
                     // Arrival order is kept, but each maximal run of operator
                     // messages or runtime items (`[task-completed]`,
@@ -592,6 +597,11 @@ impl AgentLoop {
                 if let Some(bus) = &self.message_bus {
                     let drained = bus.take_main_for_delivery();
                     for item in &drained {
+                        let task = item.task_id.as_deref().zip(self.task_manager.as_ref());
+                        let task = task.and_then(|(id, manager)| manager.find_task(id));
+                        if !task.is_some_and(|task| task.work().is_own()) {
+                            self.work.end();
+                        }
                         history.push(Message::user(item.injected_text()).with_origin(item.origin()));
                     }
                 }
@@ -933,6 +943,7 @@ impl AgentLoop {
                     subagent_factory: self.subagent_factory.clone(),
                     message_bus: self.message_bus.clone(),
                     is_main_context: self.is_main_context,
+                    work: self.work.clone(),
                 };
 
                 let ToolBatchResult { result_blocks, abort_reason, control_abort } =
@@ -1243,6 +1254,7 @@ pub struct AgentLoopBuilder {
     subagent_factory: Option<Arc<dyn SubagentFactory>>,
     message_bus: Option<Arc<crate::message::MessageBus>>,
     is_main_context: bool,
+    work: OwnWork,
     park_policy: Option<park::ParkPolicy>,
     steps_offset: usize,
     start_parked: bool,
@@ -1295,6 +1307,7 @@ impl AgentLoopBuilder {
             subagent_factory: None,
             message_bus: None,
             is_main_context: false,
+            work: OwnWork::default(),
             park_policy: None,
             steps_offset: 0,
             start_parked: false,
@@ -1528,6 +1541,12 @@ impl AgentLoopBuilder {
         self
     }
 
+    /// Whose work this run does. Without it the run is nobody's own work.
+    pub fn with_work(mut self, work: OwnWork) -> Self {
+        self.work = work;
+        self
+    }
+
     /// Park instead of ending the run while this agent's own tasks are still
     /// running (see [`park`]). Needs a task manager; without one it is inert.
     pub fn with_park_policy(mut self, policy: park::ParkPolicy) -> Self {
@@ -1574,6 +1593,7 @@ impl AgentLoopBuilder {
             subagent_factory: self.subagent_factory,
             message_bus: self.message_bus,
             is_main_context: self.is_main_context,
+            work: self.work,
             park_policy: self.park_policy,
             steps_offset: self.steps_offset,
             start_parked: self.start_parked,

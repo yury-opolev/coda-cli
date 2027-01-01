@@ -461,6 +461,10 @@ pub trait ServeBackend: Send + Sync {
     async fn initialize(&self, p: InitParams) -> Result<Value, RpcError>;
     async fn shutdown(&self) -> Result<Value, RpcError>;
     async fn session_prompt(&self, p: PromptParams) -> Result<Value, RpcError>;
+    /// The same for a text that another agent wrote (`sender`).
+    async fn session_prompt_of_another(&self, p: PromptParams) -> Result<Value, RpcError> {
+        self.session_prompt(p).await
+    }
     async fn session_interrupt(&self) -> Result<Value, RpcError>;
     async fn session_steer(&self, p: SteerParams) -> Result<Value, RpcError>;
     async fn session_recall_steering(&self, p: RecallSteeringParams) -> Result<Value, RpcError>;
@@ -728,7 +732,15 @@ pub async fn dispatch(
             backend.initialize(optional(params)).await
         }
         "shutdown" => backend.shutdown().await,
-        "session/prompt" => backend.session_prompt(optional(params)).await,
+        "session/prompt" => {
+            let is_of_another = params.as_ref().is_some_and(|params| !params["sender"].is_null());
+            let params = optional(params);
+            if is_of_another {
+                backend.session_prompt_of_another(params).await
+            } else {
+                backend.session_prompt(params).await
+            }
+        }
         "session/interrupt" => backend.session_interrupt().await,
         "session/steer" => backend.session_steer(required(params)?).await,
         "session/recallSteering" => backend.session_recall_steering(optional_strict(params)?).await,

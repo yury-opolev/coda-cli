@@ -1,96 +1,144 @@
-//! Permission rules: parse, match, and the thread-safe live rule store.
+//! Permission rules of `settings.json`: what they say, and which calls they match.
 //!
-//! # Rule syntax
+//! - `web_fetch` is each call of that tool. `*` in the name stands for any text: `mcp__github_*`.
+//! - `run_command(git push*)` is each command that the pattern covers; `*` stands for any text.
+//! - `run_command(git:*)` is `git` alone or with arguments, but not `gitk`. `git *` is the same.
+//! - `run_command(git)`, without a star, is each command that starts so, also `gitk`.
 //!
-//! - `toolName` — matches any call to that tool.
-//! - `toolName(prefix:*)` — word-boundary glob: matches `command == prefix`
-//!   **or** `command` starts with `prefix + " "`. So `git:*` matches `git`
-//!   and `git push` but **not** `gitk`.
-//! - `toolName(prefix)` — bare `StartsWith`: `git` matches `gitk` too.
-//!
-//! Tool-name comparison is case-insensitive. When the `"command"` JSON property
-//! is absent, matching falls back to the raw `inputJson` string.
+//! A pattern is compared with each part of a command line, see [`super::command_text`]. Deny takes the
+//! widest reading of it and allow the narrowest.
 
-use std::sync::RwLock;
+use std::cell::OnceCell;
+use std::fmt;
+use std::sync::{PoisonError, RwLock};
 
-use serde_json;
+use serde_json::Value;
+
+use super::command_text::{self, Shell};
+
+/// The one tool whose rules can have a pattern.
+pub const COMMAND_TOOL: &str = "run_command";
 
 /// A single allow or deny rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionRule {
     pub tool_name: String,
-    /// `None` → match any input. `Some("prefix:*")` → word-boundary glob.
-    /// `Some("prefix")` → bare StartsWith.
+    /// `None`: each call.
     pub arg_pattern: Option<String>,
 }
 
+/// Why a text is no rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleError {
+    /// The tool that it names all the same.
+    pub tool_name: Option<String>,
+    pub reason: &'static str,
+}
+
 impl PermissionRule {
-    /// Parse a rule string. Inverse of `to_rule_string`; the two round-trip cleanly.
-    pub fn parse(rule: &str) -> Self {
-        let Some(paren) = rule.find('(') else {
-            return Self { tool_name: rule.to_owned(), arg_pattern: None };
+    pub fn parse(rule: &str) -> Result<Self, RuleError> {
+        let rule = rule.trim();
+        let (name, pattern) = match rule.split_once('(') {
+            Some((name, rest)) => (name.trim(), Some(rest)),
+            None => (rule, None),
         };
-        let tool_name = rule[..paren].to_owned();
-        let close = rule.rfind(')');
-        let arg_pattern = if let Some(close) = close.filter(|&c| c > paren) {
-            &rule[paren + 1..close]
-        } else {
-            &rule[paren + 1..]
+        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c.is_control() || c == ')') {
+            return Err(RuleError { tool_name: None, reason: "it has no usable tool name" });
+        }
+        let wrong = |reason| RuleError { tool_name: Some(name.to_owned()), reason };
+        let arg_pattern = match pattern {
+            None => None,
+            Some(_) if !name.eq_ignore_ascii_case(COMMAND_TOOL) => {
+                return Err(wrong("only run_command can have a pattern in brackets"));
+            }
+            Some(rest) => {
+                let pattern = rest.strip_suffix(')').ok_or_else(|| wrong("it does not end with \")\""))?;
+                let pattern = command_text::collapse(pattern);
+                if pattern.is_empty() {
+                    return Err(wrong("the brackets are empty"));
+                }
+                Some(pattern)
+            }
         };
-        Self { tool_name, arg_pattern: Some(arg_pattern.to_owned()) }
+        Ok(Self { tool_name: name.to_owned(), arg_pattern })
     }
 
-    /// The canonical string form; always round-trips through `parse`.
+    /// The canonical text.
     pub fn to_rule_string(&self) -> String {
+        self.to_string()
+    }
+
+    /// Whether the rule is about this tool.
+    pub fn names(&self, tool_name: &str) -> bool {
+        covers(&self.tool_name.to_lowercase(), &tool_name.to_lowercase())
+    }
+
+    /// `None`: the rule holds for each command.
+    fn pattern(&self) -> Option<&str> {
+        self.arg_pattern.as_deref().filter(|pattern| !["*", ":*"].contains(pattern))
+    }
+}
+
+impl fmt::Display for PermissionRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.arg_pattern {
-            None => self.tool_name.clone(),
-            Some(pat) => format!("{}({})", self.tool_name, pat),
-        }
-    }
-
-    /// Returns `true` when this rule matches `tool_name` and `input_json`.
-    pub fn matches(&self, tool_name: &str, input_json: &str) -> bool {
-        if !self.tool_name.eq_ignore_ascii_case(tool_name) {
-            return false;
-        }
-        let Some(pattern) = &self.arg_pattern else {
-            return true;
-        };
-        let command = extract_command_text(input_json);
-        let command = command.trim();
-        if let Some(prefix) = pattern.strip_suffix(":*") {
-            // Word-boundary glob: exact match OR starts with `prefix + " "`.
-            command.eq_ignore_ascii_case(prefix)
-                || command.to_lowercase().starts_with(&format!("{} ", prefix.to_lowercase()))
-        } else {
-            // Bare StartsWith — no word boundary.
-            command.to_lowercase().starts_with(&pattern.to_lowercase())
+            None => f.write_str(&self.tool_name),
+            Some(pattern) => write!(f, "{}({pattern})", self.tool_name),
         }
     }
 }
 
-/// Extract the value of the `"command"` JSON property, or fall back to the raw string.
-fn extract_command_text(input_json: &str) -> String {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(input_json) {
-        if let Some(s) = v.get("command").and_then(|c| c.as_str()) {
-            return s.to_owned();
-        }
+/// Is `text` what `glob` says? `*` stands for any text, also for none.
+fn covers(glob: &str, text: &str) -> bool {
+    let mut pieces = glob.split('*');
+    let first = pieces.next().unwrap_or_default();
+    let Some(mut rest) = text.strip_prefix(first) else { return false };
+    let Some(last) = pieces.next_back() else { return rest.is_empty() };
+    for piece in pieces {
+        let Some(at) = rest.find(piece) else { return false };
+        rest = &rest[at + piece.len()..];
     }
-    // Not valid JSON, or no "command" property — fall back to the raw string.
-    input_json.to_owned()
+    rest.ends_with(last)
 }
 
-// ── Rule store ──────────────────────────────────────────────────────────────
-
-/// Session-scoped, mutable, thread-safe store of permission rules.
-///
-/// Read on every permission decision; rules added mid-session take effect on
-/// the very next tool call. Deny rules are always checked before allow rules.
-pub struct PermissionRuleStore {
-    inner: RwLock<RuleSet>,
+/// The globs for what a pattern says.
+fn globs(pattern: &str) -> Vec<String> {
+    let words = pattern.strip_suffix(":*").or_else(|| pattern.strip_suffix(" *"));
+    match words {
+        Some(words) => vec![words.to_owned(), format!("{words} *")],
+        None if pattern.contains('*') => vec![pattern.to_owned()],
+        None => vec![format!("{pattern}*")],
+    }
 }
 
-struct RuleSet {
+/// A deny pattern, also without its quotes and with the bare name of its program. In lower case.
+fn spellings(pattern: &str) -> Vec<String> {
+    let pattern = pattern.to_lowercase();
+    let bare = pattern.replace(['"', '\''], "");
+    let end = [" ", "*", ":*"].iter().filter_map(|end| bare.find(end)).min().unwrap_or(bare.len());
+    let (first, rest) = bare.split_at(end);
+    let mut all = vec![command_text::program(first) + rest, bare, pattern];
+    all.dedup();
+    all
+}
+
+fn lower_first_word(text: &str) -> String {
+    let (first, rest) = text.split_at(text.find(' ').unwrap_or(text.len()));
+    first.to_lowercase() + rest
+}
+
+/// What the tool would run.
+fn command_of(input_json: &str) -> Option<String> {
+    let input: Value = serde_json::from_str(input_json).ok()?;
+    Some(input.get("command")?.as_str()?.to_owned())
+}
+
+/// The rules that hold in a session. Rules can come, but none can go.
+#[derive(Default)]
+pub struct PermissionRuleStore(RwLock<Rules>);
+
+#[derive(Default)]
+struct Rules {
     allow: Vec<PermissionRule>,
     deny: Vec<PermissionRule>,
 }
@@ -100,215 +148,65 @@ impl PermissionRuleStore {
         allow: impl IntoIterator<Item = PermissionRule>,
         deny: impl IntoIterator<Item = PermissionRule>,
     ) -> Self {
-        Self {
-            inner: RwLock::new(RuleSet {
-                allow: allow.into_iter().collect(),
-                deny: deny.into_iter().collect(),
-            }),
-        }
-    }
-
-    /// Snapshot both lists atomically (single lock acquisition).
-    pub fn snapshot(&self) -> (Vec<PermissionRule>, Vec<PermissionRule>) {
-        let guard = self.inner.read().unwrap();
-        (guard.deny.clone(), guard.allow.clone())
-    }
-
-    pub fn allow_rules(&self) -> Vec<PermissionRule> {
-        self.inner.read().unwrap().allow.clone()
-    }
-
-    pub fn deny_rules(&self) -> Vec<PermissionRule> {
-        self.inner.read().unwrap().deny.clone()
+        Self(RwLock::new(Rules { allow: allow.into_iter().collect(), deny: deny.into_iter().collect() }))
     }
 
     pub fn add_allow(&self, rules: impl IntoIterator<Item = PermissionRule>) {
-        self.inner.write().unwrap().allow.extend(rules);
+        self.0.write().unwrap_or_else(PoisonError::into_inner).allow.extend(rules);
     }
 
     pub fn add_deny(&self, rules: impl IntoIterator<Item = PermissionRule>) {
-        self.inner.write().unwrap().deny.extend(rules);
+        self.0.write().unwrap_or_else(PoisonError::into_inner).deny.extend(rules);
     }
 
-    /// Returns the first matching rule prefixed with its list name, or `None`.
-    ///
-    /// Deny is checked first — deny always wins.
-    pub fn find_matched_rule(&self, tool_name: &str, input_json: &str) -> Option<String> {
-        let (deny, allow) = self.snapshot();
-        for rule in &deny {
-            if rule.matches(tool_name, input_json) {
-                return Some(format!("deny:{}", rule.to_rule_string()));
-            }
-        }
-        for rule in &allow {
-            if rule.matches(tool_name, input_json) {
-                return Some(format!("allow:{}", rule.to_rule_string()));
-            }
-        }
-        None
+    /// The deny rule that refuses this call.
+    pub fn refused_by(&self, tool_name: &str, input_json: &str) -> Option<String> {
+        self.refused_in(Shell::of_the_tool(), tool_name, input_json)
     }
-}
 
-impl Default for PermissionRuleStore {
-    fn default() -> Self {
-        Self::new([], [])
+    /// Whether the allow rules cover all of this call. A deny rule still wins.
+    pub fn allows(&self, tool_name: &str, input_json: &str) -> bool {
+        self.allows_in(Shell::of_the_tool(), tool_name, input_json)
+    }
+
+    fn refused_in(&self, shell: Shell, tool_name: &str, input_json: &str) -> Option<String> {
+        let rules = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        // Read once, and only for a rule that needs it.
+        let commands = OnceCell::new();
+        rules.deny.iter().filter(|rule| rule.names(tool_name)).find_map(|rule| {
+            let Some(pattern) = rule.pattern() else { return Some(rule.to_string()) };
+            let read = || command_of(input_json).map(|command| command_text::every_command(&command, shell));
+            let commands = commands.get_or_init(read).as_ref()?;
+            let globs: Vec<_> = spellings(pattern).iter().flat_map(|pattern| globs(pattern)).collect();
+            let is_covered = |text: &String| globs.iter().any(|glob| covers(glob, text));
+            // A star does not reach over the end of a command, unless the rule itself names two.
+            let lines = if command_text::has_separator(pattern) { &commands.lines[..] } else { &[] };
+            if commands.texts.iter().chain(lines).any(is_covered) {
+                Some(rule.to_string())
+            } else {
+                (!commands.is_complete).then(|| format!("{rule}, because this command line cannot be checked"))
+            }
+        })
+    }
+
+    fn allows_in(&self, shell: Shell, tool_name: &str, input_json: &str) -> bool {
+        let rules = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        let rules: Vec<_> = rules.allow.iter().filter(|rule| rule.names(tool_name)).collect();
+        if rules.iter().any(|rule| rule.pattern().is_none()) {
+            return true;
+        }
+        let globs: Vec<_> = rules.iter().filter_map(|rule| rule.pattern()).flat_map(globs).collect();
+        let globs: Vec<_> = globs.iter().map(|glob| lower_first_word(glob)).collect();
+        let is_covered = |command: &String| {
+            let command = lower_first_word(command);
+            globs.iter().any(|glob| covers(glob, &command))
+        };
+        !globs.is_empty()
+            && command_of(input_json)
+                .and_then(|command| command_text::plain_commands(&command, shell))
+                .is_some_and(|commands| commands.iter().all(is_covered))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    // ── PermissionRule parse / to_rule_string ──────────────────────────────
-
-    #[test]
-    fn plain_tool_name_parses_with_no_pattern() {
-        let rule = PermissionRule::parse("run_command");
-        assert_eq!(rule.tool_name, "run_command");
-        assert_eq!(rule.arg_pattern, None);
-    }
-
-    #[test]
-    fn rule_with_pattern_parses_correctly() {
-        let rule = PermissionRule::parse("run_command(git:*)");
-        assert_eq!(rule.tool_name, "run_command");
-        assert_eq!(rule.arg_pattern.as_deref(), Some("git:*"));
-    }
-
-    #[test]
-    fn bare_prefix_pattern_parses_correctly() {
-        let rule = PermissionRule::parse("run_command(git)");
-        assert_eq!(rule.arg_pattern.as_deref(), Some("git"));
-    }
-
-    #[test]
-    fn rule_string_round_trips() {
-        for s in ["run_command", "run_command(git:*)", "run_command(git)", "danger(safe:*)"] {
-            assert_eq!(PermissionRule::parse(s).to_rule_string(), s, "round-trip failed for {s}");
-        }
-    }
-
-    // ── Rule matching: spec §8 item 11 ────────────────────────────────────
-
-    // `git:*` matches "git" (exact) and "git push" (word boundary), but NOT "gitk".
-    #[test]
-    fn glob_pattern_matches_exact_command() {
-        let rule = PermissionRule::parse("run_command(git:*)");
-        assert!(rule.matches("run_command", r#"{"command":"git"}"#));
-    }
-
-    #[test]
-    fn glob_pattern_matches_command_with_args() {
-        let rule = PermissionRule::parse("run_command(git:*)");
-        assert!(rule.matches("run_command", r#"{"command":"git push"}"#));
-        assert!(rule.matches("run_command", r#"{"command":"git commit -m msg"}"#));
-    }
-
-    #[test]
-    fn glob_pattern_does_not_match_gitk() {
-        let rule = PermissionRule::parse("run_command(git:*)");
-        // "gitk" starts with "git" but there is no word boundary.
-        assert!(!rule.matches("run_command", r#"{"command":"gitk"}"#));
-    }
-
-    // Bare prefix has no word boundary — "git" matches "gitk".
-    #[test]
-    fn bare_prefix_matches_any_command_starting_with_prefix() {
-        let rule = PermissionRule::parse("run_command(git)");
-        assert!(rule.matches("run_command", r#"{"command":"git"}"#));
-        assert!(rule.matches("run_command", r#"{"command":"git push"}"#));
-        assert!(rule.matches("run_command", r#"{"command":"gitk"}"#));
-    }
-
-    // Plain tool name (no pattern) matches regardless of input.
-    #[test]
-    fn plain_rule_matches_any_input() {
-        let rule = PermissionRule::parse("run_command");
-        assert!(rule.matches("run_command", r#"{"command":"anything"}"#));
-        assert!(rule.matches("run_command", "{}"));
-    }
-
-    // "command" field extraction vs raw fallback.
-    #[test]
-    fn command_field_is_extracted_from_json() {
-        let rule = PermissionRule::parse("run_command(git:*)");
-        // "command" property present → use its value.
-        assert!(rule.matches("run_command", r#"{"command":"git status","cwd":"/tmp"}"#));
-    }
-
-    #[test]
-    fn falls_back_to_raw_json_when_command_absent() {
-        let rule = PermissionRule::parse("run_command(git)");
-        // No "command" field; raw JSON is `{"args":"git push"}` which does NOT start with "git".
-        assert!(!rule.matches("run_command", r#"{"args":"git push"}"#));
-    }
-
-    #[test]
-    fn falls_back_to_raw_string_for_invalid_json() {
-        let rule = PermissionRule::parse("run_command(git)");
-        // Non-JSON input is used verbatim.
-        assert!(rule.matches("run_command", "git push args"));
-    }
-
-    // Tool name comparison is case-insensitive.
-    #[test]
-    fn tool_name_match_is_case_insensitive() {
-        let rule = PermissionRule::parse("Run_Command(git:*)");
-        assert!(rule.matches("run_command", r#"{"command":"git"}"#));
-        assert!(!rule.matches("other_tool", r#"{"command":"git"}"#));
-    }
-
-    // ── PermissionRuleStore ────────────────────────────────────────────────
-
-    // Spec §8 item 12: deny beats allow.
-    #[test]
-    fn deny_beats_allow_in_rule_store() {
-        let store = PermissionRuleStore::new(
-            [PermissionRule::parse("run_command")], // allow
-            [PermissionRule::parse("run_command")], // deny
-        );
-        assert_eq!(
-            store.find_matched_rule("run_command", "{}"),
-            Some("deny:run_command".to_string())
-        );
-    }
-
-    #[test]
-    fn allow_rule_matched_when_no_deny() {
-        let store = PermissionRuleStore::new(
-            [PermissionRule::parse("safe_tool")],
-            [],
-        );
-        assert_eq!(
-            store.find_matched_rule("safe_tool", "{}"),
-            Some("allow:safe_tool".to_string())
-        );
-    }
-
-    #[test]
-    fn no_match_returns_none() {
-        let store = PermissionRuleStore::new(
-            [PermissionRule::parse("other")],
-            [PermissionRule::parse("another")],
-        );
-        assert_eq!(store.find_matched_rule("unknown", "{}"), None);
-    }
-
-    #[test]
-    fn rules_added_after_construction_take_effect() {
-        let store = PermissionRuleStore::default();
-        store.add_deny([PermissionRule::parse("dangerous")]);
-        assert!(store.find_matched_rule("dangerous", "{}").unwrap().starts_with("deny:"));
-    }
-
-    #[test]
-    fn snapshot_returns_deny_then_allow() {
-        let store = PermissionRuleStore::new(
-            [PermissionRule::parse("allow_tool")],
-            [PermissionRule::parse("deny_tool")],
-        );
-        let (deny, allow) = store.snapshot();
-        assert_eq!(deny[0].tool_name, "deny_tool");
-        assert_eq!(allow[0].tool_name, "allow_tool");
-    }
-}
+mod tests;
