@@ -1,0 +1,369 @@
+use serde_json::json;
+
+use super::Shell::{Posix, Pwsh};
+use super::*;
+
+const BOTH: [Shell; 2] = [Posix, Pwsh];
+
+fn rules<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<PermissionRule> {
+    texts.into_iter().map(|text| PermissionRule::parse(text).unwrap()).collect()
+}
+
+fn refuses(rule: &str, command: &str, shell: Shell) -> bool {
+    let store = PermissionRuleStore::new([], rules([rule]));
+    store.refused_in(shell, "run_command", &json!({ "command": command }).to_string()).is_some()
+}
+
+fn allows(allowed: &[&str], command: &str, shell: Shell) -> bool {
+    let store = PermissionRuleStore::new(rules(allowed.iter().copied()), []);
+    store.allows_in(shell, "run_command", &json!({ "command": command }).to_string())
+}
+
+// ── The text of a rule ──────────────────────────────────────────────────────
+
+#[test]
+fn a_rule_names_a_tool_and_a_command() {
+    assert_eq!(
+        PermissionRule::parse(" run_command( git   push* ) ").unwrap(),
+        PermissionRule { tool_name: "run_command".into(), arg_pattern: Some("git push*".into()) },
+    );
+    assert_eq!(PermissionRule::parse("web_fetch").unwrap().arg_pattern, None);
+    for text in ["run_command", "run_command(git:*)", "run_command(git push*)", "run_command(echo (a))"] {
+        assert_eq!(PermissionRule::parse(text).unwrap().to_rule_string(), text);
+    }
+}
+
+#[test]
+fn a_broken_rule_says_what_is_wrong_and_which_tool_it_names() {
+    for (text, tool, part) in [
+        ("run_command(git push*", Some("run_command"), "\")\""),
+        ("run_command(git) push", Some("run_command"), "\")\""),
+        ("run_command()", Some("run_command"), "empty"),
+        ("write_file(src/*)", Some("write_file"), "run_command"),
+        ("mcp__push_send_message(bob)", Some("mcp__push_send_message"), "run_command"),
+        ("run command", None, "name"),
+        ("(git push)", None, "name"),
+        ("", None, "name"),
+        ("git push)", None, "name"),
+    ] {
+        let error = PermissionRule::parse(text).unwrap_err();
+        assert_eq!(error.tool_name.as_deref(), tool, "{text}");
+        assert!(error.reason.contains(part), "{text}: {}", error.reason);
+    }
+}
+
+#[test]
+fn a_tool_is_known_by_its_name_in_any_case_and_by_a_star() {
+    let store = PermissionRuleStore::new([], rules(["Web_Fetch", "mcp__push_*"]));
+    for tool in ["web_fetch", "WEB_FETCH", "mcp__push_send_message"] {
+        assert!(store.refused_by(tool, "{}").is_some(), "{tool}");
+    }
+    for tool in ["web_fetch2", "my_web_fetch", "mcp__other_send", "run_command"] {
+        assert!(store.refused_by(tool, "{}").is_none(), "{tool}");
+    }
+    assert_eq!(store.refused_by("mcp__push_x", "{}").unwrap(), "mcp__push_*");
+}
+
+#[test]
+fn a_pattern_is_a_start_or_whole_words_or_has_stars() {
+    for (pattern, yes, no) in [
+        ("git push", &["git push", "git push origin", "git pushx"][..], &["git pull", "git"][..]),
+        ("git:*", &["git", "git push", "GIT push"], &["gitk", "gh"]),
+        ("git push*", &["git push", "git push origin", "git pushx"], &["git pull"]),
+        ("git push *", &["git push", "git push origin"], &["git pushx"]),
+        ("git*--force*", &["git push --force", "git push --force-with-lease x"], &["git push"]),
+        ("*secret*", &["cat my-secret.txt"], &["cat x"]),
+        ("git * main", &["git push main", "git push origin main"], &["git push main x"]),
+    ] {
+        for shell in BOTH {
+            for command in yes {
+                assert!(refuses(&format!("run_command({pattern})"), command, shell), "{pattern}: {command}");
+            }
+            for command in no {
+                assert!(!refuses(&format!("run_command({pattern})"), command, shell), "{pattern}: {command}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rule_without_a_pattern_holds_for_each_call() {
+    for input in ["{}", "", "no json", r#"{"command":"$(x"}"#] {
+        for rule in ["run_command", "run_command(*)", "run_command(:*)"] {
+            assert!(PermissionRuleStore::new([], rules([rule])).refused_by("run_command", input).is_some());
+            assert!(PermissionRuleStore::new(rules([rule]), []).allows("run_command", input), "{rule} {input}");
+        }
+    }
+    // Without a command nothing runs.
+    let store = PermissionRuleStore::new(rules(["run_command(git:*)"]), rules(["run_command(git:*)"]));
+    assert!(store.refused_by("run_command", "{}").is_none());
+    assert!(!store.allows("run_command", "{}"));
+}
+
+// ── Deny: each way to write it ──────────────────────────────────────────────
+
+#[test]
+fn a_denied_command_is_found_however_it_is_written() {
+    for command in [
+        "echo a && git push",
+        "echo a; git push",
+        "echo a\ngit push",
+        "echo a\r\ngit push",
+        "echo a | git push",
+        "echo a || git push",
+        "git push&& echo a",
+        "echo a;git push;echo b",
+        "  git   push  origin",
+        "GIT Push",
+        "\"git\" 'push'",
+        "gi''t pu\"s\"h",
+        "git.exe push",
+        "/usr/bin/git push",
+        "'C:\\Program Files\\Git\\cmd\\git.exe' push",
+        "& \"C:\\Program Files\\Git\\cmd\\git.exe\" push",
+        "git -C some/where push",
+        "git -C $(pwd) push",
+        "git -C \"${HOME}/a b\" push",
+        "git -c user.name=x --no-pager push",
+        "git --git-dir=x push",
+        "(git push)",
+        "$(git push)",
+        "echo $(git push)",
+        "echo \"now $(git push)\"",
+        "echo \"$(echo \")\"; git push)\"",
+        "{ git push; }",
+        "if true; then git push; fi",
+        "if ($?) { git push }",
+        "1..3 | % { git push }",
+        "! git push",
+        "git push > out.txt 2>&1",
+        "> out.txt git push",
+        "git > out.txt push",
+        "cmd /c git push",
+        "cmd.exe /d /s /c \"echo a & git push\"",
+        "cmd //c git push",
+        "cmd /c gi^t push",
+        "env -S \"git push\"",
+        "powershell -Command git push",
+        "powershell -Command \"git push\"",
+        "powershell.exe -NoProfile -ExecutionPolicy Bypass -c \"echo a; git push\"",
+        "pwsh -c 'git push'",
+        "powershell git push",
+        "powershell -ep bypass \"& { git push }\"",
+        // git push
+        "powershell -enc ZwBpAHQAIABwAHUAcwBoAA==",
+        "powershell /EncodedCommand ZwBpAHQAIABwAHUAcwBoAA==",
+        "bash -c 'git push'",
+        "bash -lc \"cd x && git push\"",
+        "sh -c \"powershell -c 'cmd /c git push'\"",
+        "echo 'git push' | bash",
+        "echo git push | sh",
+        "iex 'git push'",
+        "Invoke-Expression \"git push\"",
+        "'git push' | iex",
+        "eval \"git push\"",
+        "sudo -u root git push",
+        "env A=1 B=2 git push",
+        "nohup git push &",
+        "timeout 60 git push",
+        "timeout -k 5 60 git push",
+        "time git push",
+        "xargs -n 1 git push",
+        "wsl -d Ubuntu -- git push",
+        "start /b git push",
+        "start \"a title\" git push",
+        "Start-Process git push",
+        "Start-Process -Wait -FilePath git -ArgumentList 'push', 'origin'",
+        "Start-Process git -ArgumentList \"push origin\" -NoNewWindow",
+        "find . -name x -exec git push ;",
+        "echo \"open\" ' ; git push",
+    ] {
+        for shell in BOTH {
+            assert!(refuses("run_command(git push*)", command, shell), "{shell:?}: {command}");
+        }
+    }
+    for command in [
+        "A=1 git push", "A=\"x y\" git push", "gi\\t push", "git \\\n push", "echo `git push`",
+        "echo \"`git push`\"", "bash <<EOF\ngit push\nEOF", "bash <<< 'git push'", "case x in a) git push;; esac",
+        "f() { git push; }; f", "echo it\\'s; git push", "# don't\ngit push",
+    ] {
+        assert!(refuses("run_command(git push*)", command, Posix), "{command}");
+    }
+    for command in [
+        "C:\\Windows\\System32\\cmd.exe /cgit push", "gi`t push", "git `\n push", "$x = git push", "$x=git push", "[void] $(git push)", "“git” push",
+        "git “push”", "@'\ngit push\n'@ | bash", "@\"\n$(git push)\n\"@", "# don't\ngit push",
+        "<# it's #> git push", "git –C x push", "echo 'it''s'; git push", "echo \"a\\\"; git push",
+    ] {
+        assert!(refuses("run_command(git push*)", command, Pwsh), "{command}");
+    }
+}
+
+#[test]
+fn a_command_that_only_talks_about_a_denied_one_runs() {
+    for command in [
+        "git status",
+        "git pull",
+        "echo \"git push\"",
+        "git commit -m \"git push is broken\"",
+        "git commit -m 'a; git push'",
+        "rg -n \"git push\" README.md",
+        "git log --grep push",
+        "gitk push",
+        "echo a # git push",
+        "cat git push",
+        "git stash push",
+        "powershell -enc ZQBjAGgAbwAgAGEA",
+        "powershell -File build.ps1",
+        "bash build.sh",
+    ] {
+        for shell in BOTH {
+            assert!(!refuses("run_command(git push*)", command, shell), "{shell:?}: {command}");
+        }
+    }
+    assert!(!refuses("run_command(git push*)", "@'\ngit push\n'@ | git commit -F -", Pwsh));
+}
+
+#[test]
+fn the_rule_itself_may_name_the_program_in_another_way() {
+    for rule in ["run_command(git.exe push*)", "run_command(\"git\" push*)", "run_command(C:\\Git\\git.exe push*)"] {
+        for shell in BOTH {
+            assert!(refuses(rule, "git push", shell), "{rule}");
+        }
+    }
+    assert!(refuses("run_command(*&& git push*)", "echo a && git push", Posix), "the whole text counts too");
+}
+
+#[test]
+fn a_script_that_an_interpreter_runs_is_a_command_too() {
+    for command in ["bash deploy.sh now", "powershell -File .\\deploy.sh now", "./deploy.sh now", "sh -x ./deploy.sh"] {
+        assert!(refuses("run_command(deploy.sh*)", command, Pwsh), "{command}");
+    }
+}
+
+#[test]
+fn what_cannot_be_checked_is_refused() {
+    let deep = format!("{}git status{}", "$(".repeat(40), ")".repeat(40));
+    let long = "sudo -a ".repeat(20_000);
+    for command in ["powershell -enc ???", &deep, &long] {
+        for shell in BOTH {
+            let start = std::time::Instant::now();
+            assert!(refuses("run_command(git push*)", command, shell));
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        }
+    }
+    // Only a rule about commands needs the text.
+    assert!(!refuses("web_fetch", &deep, Posix));
+}
+
+// ── Allow: every part, and nothing that is not plain ────────────────────────
+
+#[test]
+fn an_allowed_command_runs_when_every_part_is_allowed() {
+    let allowed = ["run_command(git status*)", "run_command(npm test:*)", "run_command(echo *)"];
+    for command in [
+        "git status",
+        "git status --short",
+        "git status; npm test",
+        "git status && npm test -- --all",
+        "git status | echo \"a b\"",
+        "git status\nnpm test\r\n",
+        "git   status",
+        "Git status",
+        "git 'status'",
+        "git status 2>&1",
+        "echo a;",
+    ] {
+        for shell in BOTH {
+            assert!(allows(&allowed, command, shell), "{shell:?}: {command}");
+        }
+    }
+    assert!(allows(&allowed, "git status 2>/dev/null", Posix));
+    assert!(allows(&allowed, "git status > $null", Pwsh));
+    assert!(allows(&["run_command(type .\\a\\*)"], "type .\\a\\b.txt", Pwsh));
+}
+
+#[test]
+fn one_part_that_is_not_allowed_is_asked_for() {
+    let allowed = ["run_command(git status*)", "run_command(echo *)"];
+    for command in [
+        "git status && rm -rf x",
+        "git status; rm x",
+        "git status | sh",
+        "git status\nrm x",
+        "git status & rm x",
+        "rm x",
+        "git push",
+        "",
+        "   ",
+        ";",
+    ] {
+        for shell in BOTH {
+            assert!(!allows(&allowed, command, shell), "{shell:?}: {command}");
+        }
+    }
+}
+
+#[test]
+fn what_is_not_plain_is_asked_for() {
+    for command in [
+        "echo $(rm x)",
+        "echo \"$(rm x)\"",
+        "echo $HOME",
+        "echo `rm x`",
+        "echo (rm x)",
+        "echo { rm x }",
+        "echo a > file.txt",
+        "echo a >> file.txt",
+        "echo < file.txt",
+        "echo \"a",
+        "echo 'a",
+        "echo a # b",
+        "echo a\u{a0}b",
+        "echo a\u{1b}b",
+        "echo a\rrm x",
+        "echo \"a`\"; rm x; `\"\"",
+    ] {
+        for shell in BOTH {
+            assert!(!allows(&["run_command(echo*)"], command, shell), "{shell:?}: {command:?}");
+        }
+    }
+    for command in ["echo a\\;b", "echo \"a\\\"; rm x; \\\"\"", "echo a 2>$null"] {
+        assert!(!allows(&["run_command(echo*)"], command, Posix), "{command}");
+    }
+    for command in [
+        "echo a”; rm x; “", "echo @args", "echo --% a", "echo 'a\" b'", "& echo", "echo a & rm x", "echo \"a\"\"b\"",
+        "echo \"a\\\"",
+    ] {
+        assert!(!allows(&["run_command(echo*)"], command, Pwsh), "{command}");
+    }
+}
+
+#[test]
+fn an_allowed_program_is_exactly_that_program() {
+    for command in ["./git status", "C:\\temp\\git.exe status", "'git status' x", "A=1 git status", "sudo git status"] {
+        for shell in BOTH {
+            assert!(!allows(&["run_command(git status*)"], command, shell), "{command}");
+        }
+    }
+    // An option in another case is another option.
+    assert!(allows(&["run_command(git branch -d *)"], "git branch -d x", Posix));
+    assert!(!allows(&["run_command(git branch -d *)"], "git branch -D x", Posix));
+}
+
+#[test]
+fn an_allowed_shell_runs_no_second_command() {
+    let allowed = ["run_command(cmd:*)", "run_command(powershell:*)", "run_command(bash:*)", "run_command(iex:*)"];
+    for command in [
+        "cmd /c \"git status & del x\"",
+        "powershell -Command \"git status; del x\"",
+        "powershell -enc ZwBpAHQAIABwAHUAcwBoAA==",
+        "bash -c 'git status && rm x'",
+        "bash -c 'echo $(rm x)'",
+        "iex 'a | b'",
+    ] {
+        for shell in BOTH {
+            assert!(!allows(&allowed, command, shell), "{command}");
+        }
+    }
+    assert!(allows(&allowed, "powershell -ExecutionPolicy Bypass -File build.ps1 -Fast", Pwsh));
+}

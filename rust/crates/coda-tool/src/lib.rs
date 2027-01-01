@@ -181,14 +181,12 @@ pub trait ToolSource: Send + Sync {
     fn tools(&self) -> Vec<std::sync::Arc<dyn Tool>>;
 }
 
-/// The host's own word about the approval of one call.
+/// The host's own word about the approval of one call. The person's deny rules come before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostApproval {
     /// As for each tool.
     Usual,
-    /// The person's deny rules refuse it. Otherwise as for each tool.
-    DenyRules,
-    /// The person's deny rules refuse it. Otherwise the main agent needs no approval.
+    /// The main agent needs no approval.
     Free,
 }
 
@@ -201,7 +199,7 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &str;
     /// JSON Schema for the tool's arguments, as a JSON string.
     fn input_schema_json(&self) -> &str;
-    /// Read-only tools bypass the permission gate entirely.
+    /// Read-only tools need no approval. A deny rule of the person refuses them all the same.
     fn is_read_only(&self) -> bool;
     /// What the host says about the approval of this call. What a tool server says about itself must
     /// never come in here.

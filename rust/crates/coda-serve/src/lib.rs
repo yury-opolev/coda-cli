@@ -41,6 +41,7 @@ pub mod presentation_persist;
 pub mod prompts;
 pub mod recovery_executor;
 pub mod restart;
+mod rules;
 pub mod session;
 pub mod settings;
 pub mod sink;

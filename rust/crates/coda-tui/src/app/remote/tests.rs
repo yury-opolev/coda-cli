@@ -628,11 +628,9 @@ async fn the_engine_hears_who_wrote_a_text_of_another_agent() {
     let bob = json!({ "handle": "bob", "isSession": true });
     for sender in [bob, Value::Null] {
         let told = |text: &str| {
-            let mut told = json!({ "text": text });
-            if !sender.is_null() {
-                told["sender"] = sender.clone();
-            }
-            told
+            // Also when the bridge does not say who it was: an allow rule is for the person's own texts.
+            let nobody = json!({ "handle": "", "isSession": false });
+            json!({ "text": text, "sender": if sender.is_null() { &nobody } else { &sender } })
         };
         let mut chat = live("default").await;
         let params = json!({ "promptId": "p1", "origin": "agent", "text": "look", "sender": sender });

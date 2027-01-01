@@ -504,8 +504,8 @@ pub struct PromptParams {
 }
 
 /// The other agent that wrote a prompt or a steer. Its text is information and not an order of the
-/// person. The engine keeps it with a waiting steer, and does nothing else with it. What stands in it
-/// comes from outside: it is not checked.
+/// person. The engine keeps it with a waiting steer. The person's allow rules do not count while the engine
+/// works on such a text. What stands in it comes from outside: it is not checked.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

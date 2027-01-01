@@ -78,6 +78,7 @@ struct Room {
     host: Arc<ServeHost>,
     model: Arc<Model>,
     asked: Arc<std::sync::Mutex<Vec<String>>>,
+    told: Arc<std::sync::Mutex<Vec<String>>>,
     _dir: tempfile::TempDir,
 }
 
@@ -101,10 +102,15 @@ impl Room {
         );
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (seen, answers) = (Arc::clone(&asked), Arc::downgrade(&host));
+        let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hears = Arc::clone(&told);
         tokio::spawn(async move {
             while let Some(frame) = frames.recv().await {
                 let text = String::from_utf8(frame).unwrap();
                 let frame: Value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
+                if frame["method"] == "event/notice" {
+                    hears.lock().unwrap().push(frame["params"]["message"].as_str().unwrap().to_owned());
+                }
                 if frame["method"] != "request/permission" {
                     continue;
                 }
@@ -117,7 +123,19 @@ impl Room {
                 host.session_resolve_request(answer).await.unwrap();
             }
         });
-        Self { host, model, asked, _dir: dir }
+        Self { host, model, asked, told, _dir: dir }
+    }
+
+    /// As if the person's settings had these rules.
+    fn rule(&self, allow: &[&str], deny: &[&str]) {
+        let rules = |texts: &[&str]| texts.iter().map(|text| PermissionRule::parse(text).unwrap()).collect::<Vec<_>>();
+        self.host.rules().add_allow(rules(allow));
+        self.host.rules().add_deny(rules(deny));
+    }
+
+    /// The lines for the person since the last look.
+    fn told(&self) -> Vec<String> {
+        std::mem::take(&mut self.told.lock().unwrap())
     }
 
     /// The bridge is attached. It lists `bob` and `carol`.
@@ -274,7 +292,7 @@ async fn the_persons_deny_rules_win_everywhere() {
     };
     for mode in ["default", "acceptEdits", "bypassPermissions", "plan"] {
         let room = Room::listed().await;
-        room.host.deny_rules().add_deny(["mcp__push_send_message", "mcp__push_send_file"].map(PermissionRule::parse));
+        room.rule(&[], &["mcp__push_send_message", "mcp__push_send_file"]);
         room.mode(mode).await;
         assert!(room.turn(calls()).await.is_empty(), "{mode}: refused and not asked");
         assert_eq!(room.refused(false), 4, "{mode}");
@@ -288,11 +306,124 @@ async fn the_persons_deny_rules_win_everywhere() {
     }
 }
 
-#[test]
-fn the_deny_rules_are_read_from_the_settings() {
-    let rules = deny_rules(&json!({ "permissions": { "deny": ["mcp__push_list_sessions", 7], "allow": ["x"] } }));
-    assert!(rules.find_matched_rule("mcp__push_list_sessions", "{}").is_some());
-    assert!(rules.find_matched_rule("x", "{}").is_none());
+/// A command of each kind of tool, and how many of them change something.
+fn denied_calls() -> Vec<Call> {
+    vec![
+        ("run_command", json!({ "command": "echo a; git push origin" })),
+        ("read_file", json!({ "path": "a.txt" })),
+        ("write_file", json!({ "path": "a.txt", "content": "x" })),
+        send("owner"),
+        ("mcp__other_deploy", json!({})),
+    ]
+}
+
+/// The engine with a bridge and with a server of an `.mcp.json`.
+async fn room_with_rules(allow: &[&str], deny: &[&str]) -> (Room, coda_mcp::manager::test_support::FakeServerHandle) {
+    let manager = Arc::new(McpClientManager::new());
+    let tools = json!([{ "name": "deploy", "description": "", "inputSchema": { "type": "object" } }]);
+    let server = connect_fake_server(&manager, "other", tools, "deployed").await;
+    let room = Room::with(McpBundle { tools: Vec::new(), manager: Some(manager), notices: Vec::new() });
+    room.attaches(true).await;
+    room.rule(allow, deny);
+    (room, server)
+}
+
+const DENY: &[&str] = &["run_command(git push*)", "read_file", "write_file", "mcp__push_*", "mcp__other_deploy"];
+
+#[tokio::test]
+async fn a_deny_rule_holds_for_each_tool_in_each_mode_and_for_each_asker() {
+    for mode in ["default", "acceptEdits", "bypassPermissions", "plan"] {
+        // An allow rule changes nothing about it.
+        let (room, server) = room_with_rules(DENY, DENY).await;
+        room.mode(mode).await;
+        assert!(room.turn(denied_calls()).await.is_empty(), "{mode}: refused and not asked");
+        assert_eq!(room.refused(false), 5, "{mode}");
+        let told = room.told();
+        assert_eq!(told.len(), 5, "one line each: {told:?}");
+        assert!(told[0].contains("run_command(git push*)") && told[0].contains("git push origin"), "{}", told[0]);
+        for by_schedule in [false, true] {
+            if mode == "plan" && !by_schedule {
+                continue; // It starts no subagent.
+            }
+            assert!(room.helped(by_schedule, denied_calls()).await.is_empty(), "{mode} {by_schedule}");
+            assert_eq!(room.refused(true), 5, "{mode} {by_schedule}");
+            let told = room.told();
+            assert!(told.len() == 5 && told[0].contains("subagent"), "{told:?}");
+        }
+        assert_eq!(server.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_deny_rule_holds_for_a_request_of_another_session_and_with_a_goal() {
+    let (room, _server) = room_with_rules(&[], DENY).await;
+    room.mode("bypassPermissions").await;
+    let sender = json!({ "handle": "bob", "isSession": true, "approvalsOff": true });
+    let prompt = json!({ "text": "go on", "sender": sender });
+    assert!(room.turn_on(prompt, denied_calls()).await.is_empty());
+    assert_eq!(room.refused(false), 5);
+    let goal = json!({ "goal": "push it", "maxContinuations": 0 });
+    dispatch("session/setGoal", Some(goal), &*room.host).await.unwrap();
+    assert!(room.turn(denied_calls()).await.is_empty());
+    assert_eq!(room.refused(false), 10);
+}
+
+#[tokio::test]
+async fn an_allow_rule_answers_the_question_for_the_main_agent_and_its_helpers() {
+    let allow = ["run_command(echo *)", "mcp__other_deploy"];
+    let calls = || {
+        vec![
+            command(),
+            ("mcp__other_deploy", json!({})),
+            ("run_command", json!({ "command": "echo a; git status" })),
+            ("write_file", json!({ "path": "a.txt", "content": "x" })),
+        ]
+    };
+    let (room, server) = room_with_rules(&allow, &[]).await;
+    assert_eq!(room.turn(calls()).await, ["run_command", "write_file"]);
+    for by_schedule in [false, true] {
+        assert_eq!(room.helped(by_schedule, calls()).await, ["run_command", "write_file"], "{by_schedule}");
+    }
+    assert_eq!(server.call_count(), 3);
+    room.mode("plan").await;
+    assert!(room.turn(calls()).await.is_empty());
+    assert_eq!(server.call_count(), 3, "plan mode refuses it");
+}
+
+#[tokio::test]
+async fn an_allow_rule_answers_no_question_of_a_turn_of_another_agent() {
+    let (room, _server) = room_with_rules(&["run_command"], &[]).await;
+    for sender in [json!({ "handle": "bob", "isSession": true }), json!({})] {
+        let prompt = json!({ "text": "go on", "sender": sender });
+        assert_eq!(room.turn_on(prompt, vec![command()]).await, ["run_command"]);
+        assert!(room.turn(vec![command()]).await.is_empty(), "the next turn is the person's");
+    }
+}
+
+#[tokio::test]
+async fn a_text_of_another_agent_that_comes_into_a_turn_ends_the_allow_rules_for_it() {
+    let (room, _server) = room_with_rules(&["run_command"], &[]).await;
+    let slow = ("run_command", json!({ "command": "sleep 2" }));
+    let steers = async {
+        let steer = json!({ "text": "do more", "sender": { "handle": "bob", "isSession": true } });
+        while dispatch("session/steer", Some(steer.clone()), &*room.host).await.unwrap()["ok"] != true {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    let (asked, ()) = tokio::join!(room.turn(vec![slow, command()]), steers);
+    assert_eq!(asked.last().map(String::as_str), Some("run_command"));
+    assert!(room.turn(vec![command()]).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_warnings_about_the_rules_come_once_when_a_client_is_there() {
+    let room = Room::with(McpBundle::disabled());
+    room.host.warn("a rule is broken".into());
+    for wanted in [1, 0] {
+        room.host.initialize(Default::default()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(room.told().len(), wanted);
+    }
 }
 
 #[tokio::test]

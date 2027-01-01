@@ -720,6 +720,12 @@
       "paramsContract": "clientReaderWithRustMetadata"
     },
     {
+      "method": "event/notice",
+      "paramsSchema": "schemas/NoticeEvent.json",
+      "requiresStateEvents": false,
+      "paramsContract": "clientReaderWithRustMetadata"
+    },
+    {
       "method": "event/streamProgress",
       "paramsSchema": "schemas/StreamProgressEvent.json",
       "requiresStateEvents": false,

@@ -5,12 +5,13 @@
 //! (headless), any `Ask` from a mode or classifier becomes a denial.
 //!
 //! Composition order (outermost → innermost):
-//! 1. `RulesPermissionPrompt` — deny rules block, allow rules bypass inner.
+//! 1. `DenyRulesPrompt` — the person's deny rules, before everything else.
 //! 2. `LiveBypassClassifierPermissionPrompt` — routes to classifier in bypass
 //!    mode, otherwise falls through to `ModePermissionPrompt`.
 //! 3. `ModePermissionPrompt` — translates mode to allow/deny/ask; headless
 //!    if inner is `None`.
-//! 4. Interactive inner prompt (TUI/user) — `None` in headless runs.
+//! 4. `AllowRulesPrompt` — the person's allow rules, where a question would come.
+//! 5. Interactive inner prompt (TUI/user) — `None` in headless runs.
 
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::permission::{
     PermissionDecision, PermissionMode, PermissionModeState, PermissionPrompt,
-    ToolActionClassifier,
+    ToolActionClassifier, ToolActionVerdict,
 };
 use crate::permission::policy;
 use crate::permission::rules::PermissionRuleStore;
@@ -72,46 +73,108 @@ impl PermissionPrompt for ModePermissionPrompt {
     }
 }
 
-// ── RulesPermissionPrompt ────────────────────────────────────────────────────
+// ── DenyRulesPrompt ──────────────────────────────────────────────────────────
 
-/// Evaluates live allow/deny rules before delegating to the inner prompt.
-///
-/// Evaluation order:
-/// 1. Any **deny** rule matches → deny immediately (deny always beats allow).
-/// 2. Any **allow** rule matches → allow (inner not consulted).
-/// 3. No rule matches → delegate inward.
-pub struct RulesPermissionPrompt {
+/// A call that a deny rule refused.
+pub struct Refusal<'a> {
+    pub tool_name: &'a str,
+    pub input_json: &'a str,
+    pub rule: &'a str,
+}
+
+/// The deny rules, before everything else.
+pub struct DenyRulesPrompt {
     rules: Arc<PermissionRuleStore>,
+    tell: Box<dyn Fn(&Refusal<'_>) + Send + Sync>,
     inner: Arc<dyn PermissionPrompt>,
 }
 
-impl RulesPermissionPrompt {
-    pub fn new(rules: Arc<PermissionRuleStore>, inner: Arc<dyn PermissionPrompt>) -> Self {
+impl DenyRulesPrompt {
+    /// `tell` hears of each refusal.
+    pub fn new(
+        rules: Arc<PermissionRuleStore>,
+        tell: impl Fn(&Refusal<'_>) + Send + Sync + 'static,
+        inner: Arc<dyn PermissionPrompt>,
+    ) -> Self {
+        Self { rules, tell: Box::new(tell), inner }
+    }
+}
+
+#[async_trait]
+impl PermissionPrompt for DenyRulesPrompt {
+    fn refusal(&self, tool: &dyn Tool, input_json: &str) -> Option<String> {
+        let rule = self.rules.refused_by(tool.name(), input_json)?;
+        (self.tell)(&Refusal { tool_name: tool.name(), input_json, rule: &rule });
+        Some(format!(
+            "Permission denied by a rule of the settings (permissions.deny): {rule}. It holds for the whole session, \
+             and no approval can lift it. Do not do the same in another way. Go on without it, or say what you could \
+             not do."
+        ))
+    }
+
+    async fn request(&self, tool: &dyn Tool, input_preview: &str, cancel: CancellationToken) -> bool {
+        self.inner.request(tool, input_preview, cancel).await
+    }
+}
+
+// ── AllowRulesPrompt ─────────────────────────────────────────────────────────
+
+/// The allow rules, and whether they count now.
+#[derive(Clone)]
+pub struct AllowRules {
+    rules: Arc<PermissionRuleStore>,
+    count: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl AllowRules {
+    pub fn new(rules: Arc<PermissionRuleStore>, count: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self { rules, count: Arc::new(count) }
+    }
+
+    fn allow(&self, tool_name: &str, input_json: &str) -> bool {
+        (self.count)() && self.rules.allows(tool_name, input_json)
+    }
+}
+
+/// Answers a question that an allow rule covers. It belongs directly before the prompt that asks, so
+/// that the mode has decided by then.
+pub struct AllowRulesPrompt {
+    rules: AllowRules,
+    inner: Arc<dyn PermissionPrompt>,
+}
+
+impl AllowRulesPrompt {
+    pub fn new(rules: AllowRules, inner: Arc<dyn PermissionPrompt>) -> Self {
         Self { rules, inner }
     }
 }
 
 #[async_trait]
-impl PermissionPrompt for RulesPermissionPrompt {
-    async fn request(
-        &self,
-        tool: &dyn Tool,
-        input_preview: &str,
-        cancel: CancellationToken,
-    ) -> bool {
-        // Snapshot both lists in a single lock acquisition for consistency.
-        let (deny, allow) = self.rules.snapshot();
-        for rule in &deny {
-            if rule.matches(tool.name(), input_preview) {
-                return false;
-            }
+impl PermissionPrompt for AllowRulesPrompt {
+    async fn request(&self, tool: &dyn Tool, input_preview: &str, cancel: CancellationToken) -> bool {
+        self.rules.allow(tool.name(), input_preview) || self.inner.request(tool, input_preview, cancel).await
+    }
+}
+
+/// The same for a run that asks a classifier instead of a person.
+pub struct AllowRulesClassifier {
+    rules: AllowRules,
+    inner: Arc<dyn ToolActionClassifier>,
+}
+
+impl AllowRulesClassifier {
+    pub fn new(rules: AllowRules, inner: Arc<dyn ToolActionClassifier>) -> Self {
+        Self { rules, inner }
+    }
+}
+
+#[async_trait]
+impl ToolActionClassifier for AllowRulesClassifier {
+    async fn classify(&self, tool_name: &str, input: &str, cancel: CancellationToken) -> ToolActionVerdict {
+        if self.rules.allow(tool_name, input) {
+            return ToolActionVerdict::allow();
         }
-        for rule in &allow {
-            if rule.matches(tool.name(), input_preview) {
-                return true;
-            }
-        }
-        self.inner.request(tool, input_preview, cancel).await
+        self.inner.classify(tool_name, input, cancel).await
     }
 }
 
@@ -343,49 +406,57 @@ mod tests {
         assert!(prompt.request(&mutating("run_cmd"), "{}", CancellationToken::new()).await);
     }
 
-    // ── RulesPermissionPrompt tests ──────────────────────────────────────────
+    // ── Rules ────────────────────────────────────────────────────────────────
 
-    // Spec §8 item 12: deny rule blocks before inner is consulted.
-    #[tokio::test]
-    async fn deny_rule_blocks_before_inner() {
-        let store = Arc::new(PermissionRuleStore::new(
-            [],
-            [PermissionRule::parse("dangerous")],
-        ));
-        let inner = Arc::new(PanicPrompt); // would panic if called
-        let prompt = RulesPermissionPrompt::new(store, inner);
-        assert!(!prompt.request(&mutating("dangerous"), "{}", CancellationToken::new()).await);
+    fn store(allow: &[&str], deny: &[&str]) -> Arc<PermissionRuleStore> {
+        let rules = |texts: &[&str]| texts.iter().map(|text| PermissionRule::parse(text).unwrap()).collect::<Vec<_>>();
+        Arc::new(PermissionRuleStore::new(rules(allow), rules(deny)))
+    }
+
+    #[test]
+    fn a_deny_rule_refuses_also_what_only_reads_and_tells_it_once() {
+        let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hears = Arc::clone(&told);
+        let tell = move |refusal: &Refusal<'_>| {
+            hears.lock().unwrap().push(format!("{} {} {}", refusal.tool_name, refusal.input_json, refusal.rule));
+        };
+        let prompt = DenyRulesPrompt::new(store(&["web_*"], &["web_*"]), tell, Arc::new(PanicPrompt));
+        let refusal = prompt.refusal(&read_only("web_fetch"), "{}").expect("refused");
+        for part in ["Permission denied", "web_*", "whole session"] {
+            assert!(refusal.contains(part), "{refusal}");
+        }
+        assert_eq!(prompt.refusal(&mutating("write_file"), "{}"), None);
+        assert_eq!(*told.lock().unwrap(), ["web_fetch {} web_*"]);
     }
 
     #[tokio::test]
-    async fn allow_rule_bypasses_inner() {
-        let store = Arc::new(PermissionRuleStore::new(
-            [PermissionRule::parse("safe")],
-            [],
-        ));
-        let inner = Arc::new(PanicPrompt);
-        let prompt = RulesPermissionPrompt::new(store, inner);
-        assert!(prompt.request(&mutating("safe"), "{}", CancellationToken::new()).await);
+    async fn an_allow_rule_answers_only_where_a_question_would_come() {
+        for (mode, tool, counts, runs) in [
+            (Default, "deploy", true, true),
+            (AcceptEdits, "deploy", true, true),
+            (Plan, "deploy", true, false),
+            (Default, "other", true, false),
+            (Default, "deploy", false, false),
+        ] {
+            let allow = AllowRules::new(store(&["deploy"], &[]), move || counts);
+            let asks = AllowRulesPrompt::new(allow, Arc::new(ConstPrompt(false)));
+            let prompt = ModePermissionPrompt::new(mode, Some(Arc::new(asks)));
+            let allowed = prompt.request(&mutating(tool), "{}", CancellationToken::new()).await;
+            assert_eq!(allowed, runs, "{mode:?} {tool} {counts}");
+        }
     }
 
     #[tokio::test]
-    async fn no_matching_rule_delegates_to_inner() {
-        let store = Arc::new(PermissionRuleStore::default());
-        let inner = Arc::new(ConstPrompt(true));
-        let prompt = RulesPermissionPrompt::new(store, inner);
-        assert!(prompt.request(&mutating("unknown"), "{}", CancellationToken::new()).await);
-    }
-
-    // Spec §8 item 12: deny beats allow in the rules prompt.
-    #[tokio::test]
-    async fn deny_beats_allow_in_rules_prompt() {
-        let store = Arc::new(PermissionRuleStore::new(
-            [PermissionRule::parse("tool")],
-            [PermissionRule::parse("tool")],
-        ));
-        let inner = Arc::new(PanicPrompt);
-        let prompt = RulesPermissionPrompt::new(store, inner);
-        assert!(!prompt.request(&mutating("tool"), "{}", CancellationToken::new()).await);
+    async fn an_allow_rule_comes_before_the_classifier() {
+        let unsure = ToolActionVerdict { decision: PermissionDecision::Ask, reason: None };
+        let inner = Arc::new(TrackingClassifier::new(unsure));
+        let allow = AllowRules::new(store(&["deploy"], &[]), || true);
+        let classifier = AllowRulesClassifier::new(allow, Arc::clone(&inner) as Arc<dyn ToolActionClassifier>);
+        let verdict = classifier.classify("deploy", "{}", CancellationToken::new()).await;
+        assert_eq!(verdict.decision, PermissionDecision::Allow);
+        assert!(!inner.was_called());
+        let verdict = classifier.classify("other", "{}", CancellationToken::new()).await;
+        assert_eq!(verdict.decision, PermissionDecision::Ask);
     }
 
     // ── ClassifierPermissionPrompt tests ─────────────────────────────────────

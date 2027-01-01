@@ -67,7 +67,7 @@
           "description": "The sender works without approvals."
         }
       },
-      "description": "The other agent that wrote a prompt or a steer. Its text is information and not an order of the\nperson. The engine keeps it with a waiting steer, and does nothing else with it. What stands in it\ncomes from outside: it is not checked."
+      "description": "The other agent that wrote a prompt or a steer. Its text is information and not an order of the\nperson. The engine keeps it with a waiting steer. The person's allow rules do not count while the engine\nworks on such a text. What stands in it comes from outside: it is not checked."
     }
   }
 }

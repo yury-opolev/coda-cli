@@ -25,6 +25,8 @@ pub mod event_method {
     pub const USAGE: &str = "event/usage";
     pub const ERROR: &str = "event/error";
     pub const LIMIT_REACHED: &str = "event/limitReached";
+    /// One line for the person. It is no error, and the turn goes on.
+    pub const NOTICE: &str = "event/notice";
     pub const STREAM_PROGRESS: &str = "event/streamProgress";
     pub const STEERING_DELIVERED: &str = "event/steeringDelivered";
     pub const TASK_COMPLETED: &str = "event/taskCompleted";
@@ -201,6 +203,8 @@ pub enum Event {
     Usage(crate::state::UsagePair),
     Error { message: String },
     LimitReached { kind: String, message: String },
+    /// One line for the person. `kind` is `permissionRuleRefused` or `permissionRuleInvalid`.
+    Notice { kind: String, message: String },
     StreamProgress {
         /// `"first-token"`, `"progress"` or `"complete"`.
         phase: String,
@@ -578,6 +582,16 @@ struct UsagePayload {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 struct MessagePayload {
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+struct NoticePayload {
+    #[serde(default)]
+    kind: String,
     #[serde(default)]
     message: String,
 }
@@ -998,6 +1012,10 @@ impl Event {
                     message: p.message,
                 }
             }
+            m::NOTICE => {
+                let p: NoticePayload = parse(params);
+                Event::Notice { kind: p.kind, message: p.message }
+            }
             m::STREAM_PROGRESS => {
                 let p: StreamProgressPayload = parse(params);
                 Event::StreamProgress {
@@ -1275,6 +1293,10 @@ impl Event {
             Event::Error { message } => (m::ERROR, serde_json::json!({ "message": message })),
             Event::LimitReached { kind, message } => (
                 m::LIMIT_REACHED,
+                serde_json::json!({ "kind": kind, "message": message }),
+            ),
+            Event::Notice { kind, message } => (
+                m::NOTICE,
                 serde_json::json!({ "kind": kind, "message": message }),
             ),
             Event::StreamProgress { phase, chunks, chars, elapsed_ms } => (
@@ -1652,6 +1674,7 @@ mod tests {
                 kind: "context".into(),
                 message: "full".into(),
             });
+            assert_round_trips(Event::Notice { kind: "permissionRuleRefused".into(), message: "no".into() });
             assert_round_trips(Event::StreamProgress {
                 phase: "progress".into(),
                 chunks: 3,

@@ -18,7 +18,7 @@ use coda_client::Responder;
 use coda_proto::events::event_method;
 use coda_proto::jsonrpc::error_codes;
 use coda_proto::state::StateSnapshot;
-use coda_proto::messages::{method, server_method, PromptParams, SetPermissionModeParams, SteerResult};
+use coda_proto::messages::{method, server_method, PromptParams, PromptSender, SetPermissionModeParams, SteerResult};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
@@ -1002,7 +1002,8 @@ impl App {
         let from = self.remote_source(&prompt);
         let session = prompt.session();
         let joins = joins(&prompt);
-        let RemotePrompt { id, text, images, origin, sender, is_steer, responder, .. } = prompt;
+        let sender = writer(&prompt);
+        let RemotePrompt { id, text, images, origin, is_steer, responder, .. } = prompt;
         let shown = shown_text(origin, session.is_some(), &text, images.len());
         let key = text_key(&text);
         let params = serde_json::to_value(PromptParams { text: Some(text), images, sender }).unwrap_or_default();
@@ -1034,7 +1035,7 @@ impl App {
         if !prompt.images.is_empty() {
             params["images"] = json!(prompt.images);
         }
-        if let Some(sender) = &prompt.sender {
+        if let Some(sender) = writer(&prompt) {
             params["sender"] = json!(sender);
         }
         let answer = self.ask::<Value>(method::STEER, Some(params)).await.ok();
@@ -1240,6 +1241,11 @@ fn joins(prompt: &RemotePrompt) -> Option<Joins> {
         behind: prompt.standing.behind.clone(),
         is_answer: prompt.standing.pass == Pass::Answer,
     })
+}
+
+/// For the engine: who wrote it, when it was not the person. Its allow rules do not count for such a text.
+fn writer(prompt: &RemotePrompt) -> Option<PromptSender> {
+    prompt.sender.clone().or_else(|| (prompt.origin == Origin::Agent).then(PromptSender::default))
 }
 
 fn who_is(prompt: &RemotePrompt) -> String {

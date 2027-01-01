@@ -10,7 +10,7 @@
 //! - **`permission`**: `PermissionMode`, `PermissionDecision`,
 //!   `PermissionPrompt`, `PermissionPolicy::decide`, `PermissionModeState`,
 //!   `PermissionRule`, `PermissionRuleStore`, and the full prompt chain
-//!   (`ModePermissionPrompt`, `RulesPermissionPrompt`,
+//!   (`DenyRulesPrompt`, `ModePermissionPrompt`, `AllowRulesPrompt`,
 //!   `LiveBypassClassifierPermissionPrompt`, `ClassifierPermissionPrompt`),
 //!   plus the `ToolActionClassifier` trait and its LLM-backed implementation.
 //! - **`autonomy`**: `AutonomySupervisor`, `GoalBudget`, `GoalVerdict`, `GoalStatus`,

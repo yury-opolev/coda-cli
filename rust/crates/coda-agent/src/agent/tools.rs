@@ -272,6 +272,19 @@ async fn run_tools_body(
             correlation: correlation.clone(),
         });
 
+        // --- The person's deny rules, for each tool and in each mode ---
+        if let Some(refusal) = ctx.permission_prompt.refusal(&*tool, &effective_input) {
+            sink.emit(AgentEvent::ToolResult {
+                tool_name: name.clone(),
+                content: refusal.clone(),
+                is_error: true,
+                status: ToolCallStatus::Failed,
+                correlation: correlation.clone(),
+            });
+            results.push(make_result_block(id, &refusal, true, ToolCallStatus::Failed, correlation.clone()));
+            continue;
+        }
+
         // --- Permission gate (non-read-only tools only) ---
         if !tool.is_read_only() {
             sink.emit(AgentEvent::ToolStatus {
@@ -1065,6 +1078,45 @@ mod tests {
         async fn execute(&self, _: &serde_json::Value, _: &ToolContext, _: CancellationToken) -> ToolResult {
             self.result.clone()
         }
+    }
+
+    /// A person whose rules refuse one tool, and who says yes to each question.
+    struct Refuses(&'static str);
+    #[async_trait::async_trait]
+    impl PermissionPrompt for Refuses {
+        fn refusal(&self, tool: &dyn crate::tool::Tool, input_json: &str) -> Option<String> {
+            (tool.name() == self.0).then(|| format!("refused {input_json}"))
+        }
+        async fn request(&self, _: &dyn crate::tool::Tool, _: &str, _: CancellationToken) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_call_does_not_run_even_when_it_only_reads() {
+        let tool = |name, text| Arc::new(FixedTool { name, result: ToolResult::ok(text) }) as Arc<dyn crate::tool::Tool>;
+        let registry = ToolRegistry::new(vec![tool("secret", "it ran"), tool("plain", "plain")]);
+        let call = |id: &str, name: &str| Content::ToolUse {
+            id: id.into(),
+            name: name.into(),
+            input_json: "{}".into(),
+            correlation: LlmCorrelation::default(),
+        };
+        let calls = [call("a", "secret"), call("b", "plain")];
+        let manager = TaskManager::new("s", None, 4096, 10);
+        let ctx = BatchContext { permission_prompt: &Refuses("secret"), ..test_ctx(&registry, &manager, None) };
+        let sink = crate::events::CollectingSink::new();
+        let activity = ToolActivity::new();
+        let result = run_tools(&calls, &activity, &sink, &ctx, CancellationToken::new()).await.unwrap();
+        let results: Vec<_> = result
+            .result_blocks
+            .iter()
+            .filter_map(|block| match block {
+                Content::ToolResult { content, is_error, .. } => Some((content.as_str(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, [("refused {}", true), ("plain", false)]);
     }
 
     #[tokio::test]
