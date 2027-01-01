@@ -168,7 +168,7 @@ async fn a_stop_from_the_chat_does_not_wait_behind_what_the_person_typed() {
     let mut chat = live("default").await;
     chat.turn_works(11, "t1", "preparing");
     chat.lifecycle(EngineLifecycle::Busy);
-    let typed = crate::app::settle::Deferred::Submit { text: "next".into(), pastes: 0 };
+    let typed = crate::app::settle::Deferred::Submit { text: "next".into(), pastes: 0, engine: None };
     chat.harness.app.deferred.push_back(typed);
     assert_eq!(chat.stops().await["stopped"], true);
     assert_eq!(chat.engine_was_asked("session/interrupt"), [json!({ "turnId": "t1" })]);

@@ -399,9 +399,14 @@ impl App {
     }
 
     /// Ctrl+C while only a question of a task is open: nothing runs, so it is the key that quits.
-    pub(in crate::app) fn quits_over_a_question(&self, key: KeyEvent) -> bool {
+    pub(in crate::app) fn quits_over_a_question(&mut self, key: KeyEvent) -> bool {
         let is_chord = key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL;
-        is_chord && !self.state.is_busy() && self.has_prompt_surface()
+        let quits = is_chord && !self.state.is_busy() && self.has_prompt_surface();
+        if quits {
+            // No chord is an answer, and a letter that waits there is none any more.
+            self.surfaces.handle_key(key);
+        }
+        quits
     }
 
     /// The engine waits for another decision than before.

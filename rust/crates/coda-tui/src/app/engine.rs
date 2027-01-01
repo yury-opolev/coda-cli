@@ -457,6 +457,7 @@ impl App {
         // Last, and once: the engine is initialised and this session is
         // talking to it again.
         self.set_engine_connected(true);
+        self.tasks_are_of_another_engine();
     }
 
     /// Records whether an engine is answering, and tells the screen.

@@ -87,6 +87,20 @@ async fn keys_that_stop_a_turn_stop_no_later_one() {
     assert!(chat.harness.app.state.prompt.is_some());
 }
 
+#[tokio::test]
+async fn ctrl_c_over_the_dialog_takes_back_the_letter_before_it() {
+    let mut chat = idle(true).await;
+    chat.inspect_dialog();
+    chat.prompt().unwrap().time_stands_still();
+    chat.last_key_was(900);
+    chat.presses(KeyCode::Char('y')).await;
+    chat.presses_with_ctrl('c').await;
+    chat.prompt().expect("the question is still open").hold_is_over();
+    chat.steps().await;
+    assert!(chat.decision().await.is_none());
+    assert!(chat.harness.app.state.prompt.is_some());
+}
+
 impl Chat {
     fn inspect_dialog(&self) {
         self.dialog();

@@ -17,7 +17,7 @@ use crate::surface::browser::{BrowserKind, BrowserSurface, RowActions};
 use crate::surface::SurfaceAction;
 use crate::transcript::NoticeLevel;
 
-fn is_tasks_browser(surface: &dyn crate::surface::Surface) -> bool {
+pub(super) fn is_tasks_browser(surface: &dyn crate::surface::Surface) -> bool {
     surface
         .as_any()
         .downcast_ref::<BrowserSurface>()

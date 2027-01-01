@@ -99,6 +99,51 @@ async fn a_question_goes_with_its_engine_and_the_next_one_is_shown_and_answered(
     }
 }
 
+/// An engine gives its tasks the same numbers as the one before.
+#[cfg(windows)]
+#[tokio::test]
+async fn what_was_meant_for_a_task_of_the_old_engine_reaches_none_of_the_new_one() {
+    use crate::app::settle::Deferred;
+    use crate::surface::browser::BrowserKind;
+    use crate::surface::SurfaceAction;
+    for how in ["adopted", "replaced"] {
+        let mut chat = live("default").await;
+        let app = &mut chat.harness.app;
+        let listing = serde_json::from_value(json!({ "sessionId": "s1", "tasks": [] })).unwrap();
+        let list = crate::browsers::tasks(&listing, crate::browsers::TaskView::Active);
+        app.surfaces.push(Box::new(App::browser_surface(BrowserKind::Tasks, list)));
+        app.deferred.push_back(Deferred::BackgroundNow);
+        app.surface_action(SurfaceAction::StopTask("s1/task-0003".into())).await;
+        app.defer_submission("/send task-0003 use the dry run".into(), 0);
+        assert_eq!(app.deferred.len(), 3);
+        app.deferred.pop_front();
+        app.composer.set_text("/send task-0003 go on");
+        if how == "adopted" {
+            adopts(&mut chat).await;
+        } else {
+            let params = json!({ "delta": "x", "seq": 1, "engineInstanceId": "e2" });
+            let event = Inbound::Notification { method: "event/assistantText".into(), params: Some(params) };
+            chat.harness.app.on_inbound(event);
+        }
+        let app = &mut chat.harness.app;
+        assert!(app.surfaces.is_empty(), "{how}: the list is of the old engine");
+        app.run_held_now().await;
+        assert!(app.deferred.is_empty());
+        let lines = notices(app);
+        assert!(lines.iter().any(|line| line.contains("task-0003") && line.contains("not stopped")), "{how} {lines:?}");
+        assert_eq!(app.composer.text(), "/send task-0003 use the dry run\n/send task-0003 go on");
+        // The draft too, once: then the person knows.
+        app.composer.clear();
+        let mut is_sent = Vec::new();
+        for _ in 0..2 {
+            app.submit_text("/send task-0003 go on".into(), 0).await;
+            is_sent.push(!notices(app).last().unwrap().contains("not sent"));
+            app.composer.clear();
+        }
+        assert_eq!(is_sent, [false, true], "{how}");
+    }
+}
+
 #[tokio::test]
 async fn an_answer_to_a_question_that_is_not_the_current_one_approves_nothing() {
     let mut chat = open_question().await;

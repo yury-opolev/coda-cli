@@ -13,7 +13,7 @@ use super::App;
 use crate::transcript::NoticeLevel;
 
 /// The task id inside a `/tasks` row id (`<session>/<task>`).
-fn task_id_of(row_id: &str) -> &str {
+pub(super) fn task_id_of(row_id: &str) -> &str {
     row_id.rsplit_once('/').map(|(_, task)| task).unwrap_or(row_id)
 }
 
@@ -22,6 +22,12 @@ fn parse_send_args(args: &str) -> Option<(String, String)> {
     let (task_id, text) = args.trim().split_once(char::is_whitespace)?;
     let text = text.trim();
     (!text.is_empty()).then(|| (task_id.to_owned(), text.to_owned()))
+}
+
+/// The task that a `/send` names.
+pub(super) fn task_of_send(text: &str) -> Option<&str> {
+    let mut words = text.split_whitespace();
+    (words.next() == Some("/send")).then(|| words.next())?
 }
 
 fn refusal(task_id: &str, reason: Option<&str>) -> String {
@@ -107,6 +113,24 @@ impl App {
         self.dirty = true;
     }
 
+    /// Another engine answers now, and its tasks have the same numbers. The list of the old ones closes, and a
+    /// draft that names one of them is not sent without a word.
+    pub(super) fn tasks_are_of_another_engine(&mut self) {
+        self.surfaces.close(super::browsers::is_tasks_browser);
+        self.task_of_old_engine = task_of_send(self.composer.text()).map(str::to_owned);
+        self.dirty = true;
+    }
+
+    /// Whether what was held for the tasks of `engine` would reach those of another one.
+    pub(super) fn is_another_engine(&self, engine: Option<&str>) -> bool {
+        engine.is_some() && engine != self.view.engine_instance_id()
+    }
+
+    pub(super) fn task_is_of_the_old_engine(&mut self, task: &str, what: &str) {
+        let text = format!("Task {task} belonged to the engine before this one, so {what}. /tasks shows the tasks that run now.");
+        self.notice(text, NoticeLevel::Warning);
+    }
+
     /// `/tasks` `h`: switch between the active and history views, keeping
     /// the selected task where it is still listed.
     pub(super) async fn toggle_task_history(&mut self) {
@@ -157,6 +181,10 @@ impl App {
             self.notice("Usage: /send <task-id> <message>", NoticeLevel::Warning);
             return;
         };
+        if self.task_of_old_engine.take().is_some_and(|task| task == task_id) {
+            self.composer.set_text(format!("/send {task_id} {text}"));
+            return self.task_is_of_the_old_engine(&task_id, "your message was not sent. It is back in the input");
+        }
         if !self.require_engine("Messaging a task") {
             return;
         }

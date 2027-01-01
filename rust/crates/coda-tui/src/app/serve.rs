@@ -325,6 +325,7 @@ impl App {
         self.needs_model_refresh = true;
         // Tasks die with the process that ran them.
         self.state.running_tasks.clear();
+        self.tasks_are_of_another_engine();
         // The message bus's own cursor is engine-scoped and does not survive
         // a replacement: a new process starts its notifications from cursor
         // 0 again, so the previous process's dedup ids must not linger and
@@ -633,11 +634,13 @@ impl App {
             }
         };
         self.resync_recovery.on_success();
+        let before = self.view.engine_instance_id().map(str::to_owned);
         let replay = self.view.apply_snapshot(&snapshot);
+        if self.is_another_engine(before.as_deref()) {
+            self.tasks_are_of_another_engine();
+        }
 
         let instance = Some(snapshot.engine_instance_id.clone());
-        // Which decision the operator is actually looking at, captured before
-        // the registry changes underneath it.
         // The engine's own answer to "what are you still waiting for?", at
         // the point in its event stream the snapshot was taken. A handle only
         // means anything to the process that minted it; and a request this
@@ -1736,6 +1739,7 @@ impl App {
             detached_anchor: None,
             turn: None,
             interrupt_ack: None,
+            task_of_old_engine: None,
             view,
             pending: Default::default(),
             needs_resync: true,

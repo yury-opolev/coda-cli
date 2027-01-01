@@ -277,6 +277,8 @@ pub struct App {
     settle_op: Option<settle::SettleOp>,
     /// Engine-bound actions taken while that read was in flight, in order.
     deferred: std::collections::VecDeque<settle::Deferred>,
+    /// The draft names this task, and the engine that had it is gone.
+    task_of_old_engine: Option<String>,
     /// The engine's own configuration catalogue, when it has been read.
     pub(crate) config_catalog: Option<coda_proto::config::ConfigDescribeResult>,
     /// How long a deliberate stop waits for the engine to go away before it
@@ -916,25 +918,6 @@ impl App {
             Action::Confirm | Action::None => self.dirty = false,
         }
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    /// Answers an open prompt.
 
     // -- Actions ------------------------------------------------------------
 

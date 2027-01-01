@@ -1102,6 +1102,17 @@ impl RuntimeCapture {
     }
 }
 
+/// A prompt from its arrival on.
+#[derive(Default)]
+pub(crate) struct AcceptedPrompt {
+    is_stopped: std::sync::atomic::AtomicBool,
+}
+
+tokio::task_local! {
+    /// The prompt that this task runs, as the reader of the connection accepted it.
+    pub(crate) static ACCEPTED_PROMPT: Arc<AcceptedPrompt>;
+}
+
 pub struct ServeHost {
     session: Arc<Session>,
     sink: Arc<ServeSink>,
@@ -1280,6 +1291,8 @@ pub struct ServeHost {
     /// Set by `session/interrupt` when no cancel token is yet published.
     /// Cleared and applied immediately when the next turn publishes its token.
     pending_interrupt: Mutex<bool>,
+    /// The prompts that were accepted. Each says whether it was stopped before it had a turn.
+    accepted_prompts: Mutex<Vec<std::sync::Weak<AcceptedPrompt>>>,
     /// The turn that `session/interrupt` named before it had a cancel token.
     stopped_turn: Mutex<Option<String>>,
     /// Diagnostic from failed provider selection or credential setup at startup.
@@ -1831,6 +1844,7 @@ impl ServeHost {
             pending_mcp_notices: Mutex::new(mcp_notices),
             pending_interrupt: Mutex::new(false),
             stopped_turn: Mutex::new(None),
+            accepted_prompts: Mutex::new(Vec::new()),
             startup_provider_diagnostic: copilot_diagnostic,
             startup_configured_provider,
             startup_requested_provider,
@@ -6839,6 +6853,12 @@ impl ServeHost {
         p: PromptParams,
         origin: PromptOrigin,
     ) -> Result<Value, PromptRunFailure> {
+        let accepted = match origin {
+            PromptOrigin::MainInbox => None,
+            PromptOrigin::User | PromptOrigin::Another => {
+                Some(ACCEPTED_PROMPT.try_with(Arc::clone).unwrap_or_else(|_| self.accept_prompt()))
+            }
+        };
         let provider = self.connected_provider().await;
         // Mint the canonical turnId unconditionally, before any preflight
         // check (image validation, turn-slot claim): every prompt gets a
@@ -6878,6 +6898,10 @@ impl ServeHost {
                 precondition,
             )
             .map_err(PromptRunFailure::from)?;
+        // From the claim on a stop finds the turn itself.
+        if accepted.is_some_and(|prompt| prompt.is_stopped.load(std::sync::atomic::Ordering::SeqCst)) {
+            *self.stopped_turn.lock().expect("stopped_turn poisoned") = Some(turn_id.clone());
+        }
         // A prompt without a word of the person only lets the model go on with what is there.
         let has_words = p.text.as_deref().is_some_and(|text| !text.trim().is_empty())
             || p.images.as_ref().is_some_and(|images| !images.is_empty());
@@ -7369,10 +7393,29 @@ impl ServeHost {
         serde_json::to_value(&resp).map_err(|e| RpcError::internal(e.to_string()))
     }
 
-    /// A stop that names no turn while none runs: it can be for a prompt that is on its way, so the next turn is
-    /// stopped. A client that hears when turns begin has no need of that, and its late stop would hit a turn
-    /// that nobody wanted to stop.
+    /// A prompt came. The reader of the connection calls this, so a stop that the client sent after the prompt
+    /// finds it, whichever of the two is handled first.
+    pub(crate) fn accept_prompt(&self) -> Arc<AcceptedPrompt> {
+        let prompt = Arc::new(AcceptedPrompt::default());
+        let mut accepted = self.accepted_prompts.lock().expect("accepted_prompts poisoned");
+        accepted.retain(|prompt| prompt.strong_count() > 0);
+        accepted.push(Arc::downgrade(&prompt));
+        prompt
+    }
+
+    /// A stop that names no turn while none runs is for the prompts that were accepted and have no turn yet.
+    /// Without one the next turn is stopped, but not for a client that hears when turns begin: its late stop
+    /// would hit a turn that nobody wanted to stop.
     fn interrupt_the_next_turn(&self) {
+        let accepted = self.accepted_prompts.lock().expect("accepted_prompts poisoned");
+        let waiting: Vec<_> = accepted.iter().filter_map(std::sync::Weak::upgrade).collect();
+        drop(accepted);
+        for prompt in &waiting {
+            prompt.is_stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if !waiting.is_empty() {
+            return;
+        }
         if self.engine_state.bus_ref().state_events_enabled() {
             return;
         }

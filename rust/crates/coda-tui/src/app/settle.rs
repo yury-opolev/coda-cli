@@ -31,6 +31,7 @@ use coda_proto::responses::PendingMessagesResult;
 use coda_proto::state::StateSnapshot;
 
 use super::serve::ReadFailure;
+use super::task_controls::{task_id_of, task_of_send};
 use super::App;
 use crate::api;
 use crate::api::requests::RequestKey;
@@ -49,9 +50,10 @@ const WAITING: &str = "Waiting for the engine; your action will run when it answ
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::app) enum Deferred {
     /// A submitted draft, with the pastes it carried.
-    Submit { text: String, pastes: u32 },
-    /// Work a surface asked for.
-    Surface(SurfaceAction),
+    /// `engine` is the one whose tasks a `/send` in it can name.
+    Submit { text: String, pastes: u32, engine: Option<String> },
+    /// Work a surface asked for, and the engine whose rows that surface showed.
+    Surface { action: SurfaceAction, engine: Option<String> },
     /// An answer to the decision on screen when it was given, identified by
     /// its registry key and the engine instance it was given on: by the time
     /// it runs, that decision may have been taken down and another opened in
@@ -280,7 +282,8 @@ impl App {
             self.refused_deferral("your message is back in the composer");
             return;
         }
-        self.hold(Deferred::Submit { text, pastes });
+        let engine = self.view.engine_instance_id().map(str::to_owned);
+        self.hold(Deferred::Submit { text, pastes, engine });
     }
 
     /// Performs a surface's request now, or after the read in flight when it
@@ -310,7 +313,7 @@ impl App {
                 let asked = self.request_on_screen();
                 Deferred::Answer { asked, allowed, answer, images: self.prompt_images() }
             }
-            action => Deferred::Surface(action),
+            action => Deferred::Surface { action, engine: self.view.engine_instance_id().map(str::to_owned) },
         };
         if repeat_is_harmless(&action) && self.deferred.contains(&action) {
             self.hint(WAITING);
@@ -366,7 +369,7 @@ impl App {
         let mut held = Vec::new();
         let mut pastes = 0;
         self.deferred.retain(|action| match action {
-            Deferred::Submit { text, pastes: count } => {
+            Deferred::Submit { text, pastes: count, .. } => {
                 held.push(text.clone());
                 pastes += count;
                 false
@@ -429,38 +432,68 @@ impl App {
             && !self.read_due(now)
         {
             let Some(action) = self.deferred.pop_front() else { break };
-            match action {
-                Deferred::Submit { text, pastes } => {
-                    if self.names_removed_image(&text) {
+            self.run_held(action).await;
+        }
+    }
+
+    async fn run_held(&mut self, action: Deferred) {
+        match action {
+            Deferred::Submit { text, pastes, engine } => {
+                if self.is_another_engine(engine.as_deref()) {
+                    if let Some(task) = task_of_send(&text).map(str::to_owned) {
                         self.give_back(text, pastes);
-                        self.notice(
-                            "A message that was waiting for the engine refers to an image that was \
-                             removed meanwhile, so it was not sent; it is back in the input.",
-                            NoticeLevel::Warning,
-                        );
-                        continue;
-                    }
-                    // Typed while the submission waited: kept, never replaced
-                    // by a draft a failed send puts back.
-                    let newer = self.composer.text().to_owned();
-                    self.composer.clear();
-                    self.submit_text(text, pastes).await;
-                    let restored = self.composer.text().to_owned();
-                    self.composer.set_text(newer);
-                    if !restored.is_empty() {
-                        self.give_back(restored, 0);
+                        return self.task_is_of_the_old_engine(&task, "your message was not sent. It is back in the input");
                     }
                 }
-                Deferred::Surface(action) => self.apply_surface_action(action).await,
-                Deferred::Answer { asked, allowed, answer, images } => {
-                    self.answer_if_still_asked(asked, allowed, answer, images).await
+                if self.names_removed_image(&text) {
+                    self.give_back(text, pastes);
+                    self.notice(
+                        "A message that was waiting for the engine refers to an image that was \
+                         removed meanwhile, so it was not sent; it is back in the input.",
+                        NoticeLevel::Warning,
+                    );
+                    return;
                 }
-                Deferred::BackgroundNow => self.background_now().await,
-                // A turn that ended meanwhile has nothing left to stop, and an
-                // interrupt sent now could only land on the next one.
-                Deferred::Interrupt if self.state.is_busy() => self.interrupt(),
-                Deferred::Interrupt => {}
+                // Typed while the submission waited: kept, never replaced
+                // by a draft a failed send puts back.
+                let newer = self.composer.text().to_owned();
+                self.composer.clear();
+                self.submit_text(text, pastes).await;
+                let restored = self.composer.text().to_owned();
+                self.composer.set_text(newer);
+                if !restored.is_empty() {
+                    self.give_back(restored, 0);
+                }
             }
+            Deferred::Surface { action, engine } => {
+                if self.is_another_engine(engine.as_deref()) {
+                    let (row, what) = match &action {
+                        SurfaceAction::StopTask(row) => (row, "it was not stopped"),
+                        SurfaceAction::BackgroundTask(row) => (row, "it was not moved to the background"),
+                        SurfaceAction::MessageTask(row) => (row, "no message was prepared"),
+                        _ => return self.apply_surface_action(action).await,
+                    };
+                    return self.task_is_of_the_old_engine(task_id_of(row), what);
+                }
+                self.apply_surface_action(action).await
+            }
+            Deferred::Answer { asked, allowed, answer, images } => {
+                self.answer_if_still_asked(asked, allowed, answer, images).await
+            }
+            Deferred::BackgroundNow => self.background_now().await,
+            // A turn that ended meanwhile has nothing left to stop, and an
+            // interrupt sent now could only land on the next one.
+            Deferred::Interrupt if self.state.is_busy() => self.interrupt(),
+            Deferred::Interrupt => {}
+        }
+    }
+
+    /// What was held runs now, as if no read were owed.
+    #[cfg(test)]
+    pub(in crate::app) async fn run_held_now(&mut self) {
+        self.settle_op = None;
+        while let Some(action) = self.deferred.pop_front() {
+            self.run_held(action).await;
         }
     }
 
@@ -503,7 +536,7 @@ impl App {
 fn repeat_is_harmless(action: &Deferred) -> bool {
     match action {
         Deferred::BackgroundNow | Deferred::Interrupt => true,
-        Deferred::Surface(action) => matches!(
+        Deferred::Surface { action, .. } => matches!(
             action,
             SurfaceAction::SaveSettings
                 | SurfaceAction::SaveMcpServer
