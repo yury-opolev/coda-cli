@@ -1,0 +1,475 @@
+//! A session that was connected connects again when it is resumed, and no other one does.
+
+use coda_boot::SessionIntent;
+
+use super::*;
+use crate::app::serve::tests::{app_pump, warnings};
+use crate::remote::kept;
+
+const AGAIN: &str = "Connected to push-messenger again. Session requests: automatic. Run /remote-control off to disconnect.";
+const OFF: &str = "Approvals are off in this session. Whoever controls your push-messenger account can run commands on \
+                   this computer.";
+const NOT_AGAIN: &str = "This session did not connect to push-messenger again.";
+
+/// Coda as it starts with the session `s1`, and its events.
+struct Start {
+    harness: Harness,
+    events: mpsc::UnboundedReceiver<RemoteEvent>,
+    _dir: tempfile::TempDir,
+}
+
+impl Start {
+    fn of(mode: &'static str, remote: Value) -> Self {
+        Self::on(move |method| match method {
+            "session/getState" => Some(snapshot(mode)),
+            _ => Some(json!({ "ok": true })),
+        }, remote)
+    }
+
+    /// `remote`: what the user's settings have besides the server and a program that is there.
+    fn on(answer: impl Fn(&str) -> Option<Value> + Send + 'static, remote: Value) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::new(dir.path().join("shop")).with_user_root(dir.path().join("user"));
+        std::fs::create_dir_all(&paths.user_root).unwrap();
+        std::fs::create_dir_all(paths.project_root.join(".coda")).unwrap();
+        let mut settings = json!({ "server": SERVER, "bridgePath": std::env::current_exe().unwrap() });
+        settings.as_object_mut().unwrap().extend(remote.as_object().unwrap().clone());
+        std::fs::write(paths.settings(), json!({ "remote": settings }).to_string()).unwrap();
+        let mut harness = app_pump(AccessMode::TrustedLocal, move |method, _| answer(method).map(Ok));
+        harness.app.paths = paths;
+        let events = harness.app.remote.take_events();
+        Self { harness, events, _dir: dir }
+    }
+
+    fn was_connected(self) -> Self {
+        keeps(&self.harness.app, "s1");
+        self
+    }
+
+    /// Coda starts, and looks until it knows whether the session connects.
+    async fn starts(&mut self, intent: &SessionIntent) {
+        self.harness.app.remote.is_resumed = resumes(intent);
+        self.harness.app.remote_connects_by_itself().await;
+        self.looks().await;
+    }
+
+    async fn looks(&mut self) {
+        let app = &mut self.harness.app;
+        while app.remote.active.is_none() && app.remote.comes_back.is_some() {
+            let event = tokio::time::timeout(WAIT, self.events.recv()).await.expect("in time").unwrap();
+            app.on_remote_event(event);
+            app.remote_step().await;
+        }
+    }
+
+    fn is_connecting(&self) -> bool {
+        self.harness.app.remote_status().is_some()
+    }
+
+    fn lines(&self) -> Vec<String> {
+        notices(&self.harness.app)
+    }
+}
+
+fn keeps(app: &App, session: &str) {
+    let change = Change::Keep { server: SERVER.into(), session: session.into() };
+    kept::change(&app.paths, &change).unwrap();
+}
+
+fn is_kept(app: &App, session: &str) -> bool {
+    kept::holds(&app.paths, SERVER, session)
+}
+
+fn resumed() -> SessionIntent {
+    SessionIntent::Resume("s1".into())
+}
+
+async fn is_online(app: &mut App) {
+    app.on_link_event(LinkEvent::State { state: State::Online, code: None });
+    app.remote_step().await;
+}
+
+async fn ends(app: &mut App, code: Option<&str>) {
+    app.on_link_event(LinkEvent::Ended { code: code.map(str::to_owned) });
+    app.remote_step().await;
+}
+
+#[tokio::test]
+async fn a_session_that_was_connected_connects_when_it_is_resumed() {
+    for mode in ["default", "bypassPermissions"] {
+        for (intent, connects) in [
+            (SessionIntent::Latest, true),
+            (resumed(), true),
+            (SessionIntent::New, false),
+            (SessionIntent::Fork(Some("s1".into())), false),
+            (SessionIntent::Fork(None), false),
+        ] {
+            let mut start = Start::of(mode, json!({})).was_connected();
+            start.starts(&intent).await;
+            assert_eq!(start.is_connecting(), connects, "{mode} {intent:?}");
+            assert!(start.lines().is_empty(), "{:?}", start.lines());
+            // One that was never connected.
+            let mut start = Start::of(mode, json!({}));
+            start.starts(&intent).await;
+            assert!(!start.is_connecting() && start.lines().is_empty(), "{mode} {intent:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn auto_connect_keeps_its_meaning() {
+    for (mode, was_connected, connects) in [
+        ("default", false, true), ("default", true, true), ("bypassPermissions", false, false), ("bypassPermissions", true, true),
+    ] {
+        let mut start = Start::of(mode, json!({ "autoConnect": true }));
+        if was_connected {
+            start = start.was_connected();
+        }
+        start.starts(&resumed()).await;
+        assert_eq!(start.is_connecting(), connects, "{mode} {was_connected}");
+        let is_told = start.lines().iter().any(|line| line.contains("did not connect by itself"));
+        assert_eq!(is_told, !connects, "{mode} {was_connected}");
+    }
+}
+
+#[tokio::test]
+async fn one_line_says_that_it_is_connected_again() {
+    for (mode, has_goal) in [("default", false), ("bypassPermissions", false), ("default", true)] {
+        let mut start = Start::of(mode, json!({})).was_connected();
+        start.starts(&resumed()).await;
+        let app = &mut start.harness.app;
+        app.remote.has_goal = has_goal;
+        is_online(app).await;
+        let is_off = has_goal || mode != "default";
+        let line = if is_off { format!("{AGAIN} {OFF}") } else { AGAIN.to_owned() };
+        assert_eq!(notices(app), [line]);
+        assert_eq!(warnings(app).len(), usize::from(is_off));
+        // A connection that comes and goes tells nothing more.
+        app.on_link_event(LinkEvent::State { state: State::Offline, code: None });
+        is_online(app).await;
+        assert_eq!(notices(app).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn the_value_for_requests_is_not_remembered() {
+    let mut start = Start::of("default", json!({}));
+    let app = &mut start.harness.app;
+    app.cmd_remote_control("--session-requests yolo").await;
+    is_online(app).await;
+    let again = Start::of("default", json!({}));
+    std::fs::copy(app.paths.user_root.join("remote-sessions.json"), again.harness.app.paths.user_root.join("remote-sessions.json")).unwrap();
+    let paths = app.paths.clone();
+    let mut again = again;
+    again.harness.app.paths = paths;
+    again.starts(&resumed()).await;
+    is_online(&mut again.harness.app).await;
+    assert_eq!(again.lines(), [AGAIN]);
+}
+
+#[tokio::test]
+async fn a_session_is_remembered_once_it_is_online_and_until_it_is_ended_on_purpose() {
+    for (code, stays) in [
+        (None, true),
+        (Some("session_in_use"), true),
+        (Some("not_connected"), true),
+        (Some("computer_expired"), true),
+        (Some("owner_sign_in_needed"), true),
+        (Some("failed"), true),
+        (Some("session_deleted"), false),
+        (Some("computer_disconnected"), false),
+    ] {
+        let mut start = Start::of("default", json!({}));
+        let app = &mut start.harness.app;
+        keeps(app, "another");
+        app.cmd_remote_control("").await;
+        app.remote_step().await;
+        assert!(!is_kept(app, "s1"), "it did not connect yet");
+        is_online(app).await;
+        assert!(is_kept(app, "s1"));
+        app.remote.restarts = 0;
+        ends(app, code).await;
+        assert_eq!(is_kept(app, "s1"), stays, "{code:?}");
+        // With the computer, all its sessions are disconnected.
+        assert_eq!(is_kept(app, "another"), code != Some("computer_disconnected"), "{code:?}");
+    }
+}
+
+#[tokio::test]
+async fn off_and_clean_forget_it_and_closing_does_not() {
+    let connected = async || {
+        let mut start = Start::of("bypassPermissions", json!({}));
+        start.harness.app.cmd_remote_control("").await;
+        is_online(&mut start.harness.app).await;
+        start
+    };
+    let mut start = connected().await;
+    let app = &mut start.harness.app;
+    app.cmd_remote_control("off").await;
+    app.remote_step().await;
+    assert!(!is_kept(app, "s1"));
+
+    let mut start = connected().await;
+    let app = &mut start.harness.app;
+    keeps(app, "another");
+    app.cmd_remote_clean("").await;
+    app.remote_step().await;
+    assert!(is_kept(app, "s1"), "it only asked");
+    app.cmd_remote_clean("yes").await;
+    app.remote_step().await;
+    assert!(!is_kept(app, "s1"));
+    let gone = Computer { connected: false, name: None, thumbprint: None };
+    app.on_remote_computer(commands::Job::Clean, SERVER.into(), Ok(gone));
+    app.remote_step().await;
+    assert!(!is_kept(app, "another"), "the whole computer is disconnected");
+
+    let mut start = connected().await;
+    let paths = start.harness.app.paths.clone();
+    let _ = start.harness.app.finish(Ok(()), Instant::now()).await;
+    drop(start.harness);
+    assert!(kept::holds(&paths, SERVER, "s1"));
+}
+
+#[tokio::test]
+async fn going_to_another_session_and_back_connects_again() {
+    let mut start = Start::of("bypassPermissions", json!({}));
+    start.harness.app.cmd_remote_control("").await;
+    is_online(&mut start.harness.app).await;
+    let before = start.lines().len();
+    let goes_to = async |start: &mut Start, session: &str| {
+        start.harness.app.state.session_id = Some(session.into());
+        start.harness.app.remote.is_resumed = true;
+        start.harness.app.remote_step().await;
+        start.looks().await;
+    };
+    goes_to(&mut start, "s2").await;
+    assert!(!start.is_connecting());
+    assert!(start.lines()[before].starts_with("This is another session now, so remote control is off."));
+    assert!(is_kept(&start.harness.app, "s1"));
+    goes_to(&mut start, "s1").await;
+    assert!(start.is_connecting());
+    is_online(&mut start.harness.app).await;
+    assert_eq!(start.lines()[before + 1..], [format!("{AGAIN} {OFF}")]);
+    // From one connected session to another one: one line, about the new one.
+    keeps(&start.harness.app, "s3");
+    goes_to(&mut start, "s3").await;
+    is_online(&mut start.harness.app).await;
+    assert_eq!(start.lines()[before + 2..], [format!("{AGAIN} {OFF}")]);
+    assert_eq!(start.harness.app.remote.active.as_ref().unwrap().session, "s3");
+    // A fork is a new session.
+    start.harness.app.state.session_id = Some("fork".into());
+    start.harness.app.remote_step().await;
+    start.looks().await;
+    assert!(!start.is_connecting() && !is_kept(&start.harness.app, "fork"));
+}
+
+#[tokio::test]
+async fn resuming_the_same_session_changes_nothing_and_leaves_nothing_behind() {
+    let mut start = Start::of("default", json!({}));
+    let app = &mut start.harness.app;
+    app.cmd_remote_control("").await;
+    is_online(app).await;
+    let run = app.remote.active.as_ref().unwrap().run;
+    app.remote.is_resumed = true;
+    app.remote_step().await;
+    assert_eq!(app.remote.active.as_ref().unwrap().run, run);
+    app.remote.restarts = 0;
+    ends(app, None).await;
+    app.remote_step().await;
+    assert!(app.remote.comes_back.is_none() && app.remote_status().is_none());
+}
+
+#[tokio::test]
+async fn what_goes_wrong_is_one_line_and_it_stays_remembered() {
+    // No bridge.
+    let mut start = Start::of("default", json!({ "bridgePath": "C:/none/bridge.exe" })).was_connected();
+    start.starts(&resumed()).await;
+    assert!(!start.is_connecting());
+    let lines = start.lines();
+    assert!(lines.len() == 1 && lines[0].starts_with(&format!("{NOT_AGAIN} There is no program at")), "{lines:?}");
+    assert!(is_kept(&start.harness.app, "s1"));
+
+    for (code, why, stays) in [
+        ("not_connected", "This computer isn't connected. Run /remote-setup.", true),
+        ("owner_sign_in_needed", "Sign in to push-messenger in your browser once, then try again.", true),
+        ("computer_disconnected", "This computer isn't connected. Run /remote-setup.", false),
+    ] {
+        let mut start = Start::of("bypassPermissions", json!({})).was_connected();
+        start.starts(&resumed()).await;
+        let app = &mut start.harness.app;
+        ends(app, Some(code)).await;
+        assert_eq!(notices(app), [format!("{NOT_AGAIN} {why}")]);
+        assert_eq!(is_kept(app, "s1"), stays, "{code}");
+        assert!(app.surfaces.is_empty() && app.remote.job.is_none());
+    }
+
+    // A bridge that only stops is started once more.
+    let mut start = Start::of("default", json!({})).was_connected();
+    start.starts(&resumed()).await;
+    let app = &mut start.harness.app;
+    ends(app, None).await;
+    assert!(app.remote_status().is_some() && notices(app).is_empty());
+    ends(app, None).await;
+    assert_eq!(notices(app), [format!("{NOT_AGAIN} push-agent-bridge stopped, so remote control is off. This session goes on.")]);
+}
+
+#[tokio::test]
+async fn without_a_network_one_line_says_so_and_it_connects_later() {
+    let mut start = Start::of("default", json!({})).was_connected();
+    start.starts(&resumed()).await;
+    let app = &mut start.harness.app;
+    for _ in 0..3 {
+        app.on_link_event(LinkEvent::State { state: State::Offline, code: Some("server_away".into()) });
+        app.remote_step().await;
+    }
+    let away = "push-messenger cannot be reached now, so this session is not connected again yet. Coda goes on trying.";
+    assert_eq!(notices(app), [away]);
+    is_online(app).await;
+    assert_eq!(notices(app), [away, AGAIN]);
+}
+
+#[tokio::test]
+async fn a_session_that_is_open_elsewhere_is_tried_a_few_times_and_then_left_alone() {
+    let mut start = Start::of("default", json!({})).was_connected();
+    start.starts(&resumed()).await;
+    let app = &mut start.harness.app;
+    for _ in 0..3 {
+        let run = app.remote.active.as_ref().expect("it tries").run;
+        ends(app, Some("session_in_use")).await;
+        assert!(app.remote_status().is_none() && notices(app).is_empty(), "{:?}", notices(app));
+        app.remote.again_at = Some(Instant::now());
+        app.remote_step().await;
+        assert_eq!(app.remote.active.as_ref().unwrap().run, run + 1);
+    }
+    ends(app, Some("session_in_use")).await;
+    app.remote_step().await;
+    assert_eq!(notices(app), [format!("{NOT_AGAIN} This session is already open in another terminal.")]);
+    assert!(app.remote_status().is_none() && is_kept(app, "s1"));
+}
+
+#[tokio::test]
+async fn off_ends_the_next_try_too() {
+    let mut start = Start::of("default", json!({})).was_connected();
+    start.starts(&resumed()).await;
+    let app = &mut start.harness.app;
+    ends(app, Some("session_in_use")).await;
+    app.cmd_remote_control("off").await;
+    app.remote.again_at = Some(Instant::now());
+    app.remote_step().await;
+    assert!(app.remote_status().is_none() && !is_kept(app, "s1"));
+    // And the look at the start.
+    let mut start = Start::of("default", json!({})).was_connected();
+    start.harness.app.remote.is_resumed = true;
+    start.harness.app.remote_connects_by_itself().await;
+    start.harness.app.cmd_remote_control("off").await;
+    let event = tokio::time::timeout(WAIT, start.events.recv()).await.unwrap().unwrap();
+    start.harness.app.on_remote_event(event);
+    start.harness.app.remote_step().await;
+    assert!(!start.is_connecting() && !is_kept(&start.harness.app, "s1"));
+}
+
+#[tokio::test]
+async fn the_persons_own_command_is_first() {
+    let mut start = Start::of("bypassPermissions", json!({})).was_connected();
+    start.harness.app.remote.is_resumed = true;
+    start.harness.app.remote_connects_by_itself().await;
+    start.harness.app.cmd_remote_control("--session-requests refuse").await;
+    let run = start.harness.app.remote.active.as_ref().unwrap().run;
+    let event = tokio::time::timeout(WAIT, async {
+        loop {
+            let event = start.events.recv().await.unwrap();
+            if matches!(event.what, Happened::Looked(_)) {
+                return event;
+            }
+        }
+    });
+    let event = event.await.unwrap();
+    start.harness.app.on_remote_event(event);
+    start.harness.app.remote_step().await;
+    let app = &mut start.harness.app;
+    assert_eq!(app.remote.active.as_ref().unwrap().run, run);
+    assert_eq!(app.remote.gate.value.name(), "refuse");
+    is_online(app).await;
+    assert!(!notices(app).iter().any(|line| line.contains("again")), "{:?}", notices(app));
+}
+
+#[tokio::test]
+async fn the_start_waits_for_nothing() {
+    let silent = |method: &str| (method != "session/getState").then(|| json!({ "ok": true }));
+    let mut start = Start::on(silent, json!({})).was_connected();
+    start.harness.app.remote.is_resumed = true;
+    let starting = start.harness.app.remote_connects_by_itself();
+    tokio::time::timeout(Duration::from_millis(500), starting).await.expect("it does not wait for an answer");
+    start.harness.app.submit_text("a prompt meanwhile".into(), 0).await;
+    start.harness.settle_wire().await;
+    assert!(start.harness.calls.lock().unwrap().contains(&"session/prompt".to_owned()));
+}
+
+#[tokio::test]
+async fn files_of_a_project_connect_nobody() {
+    let mut start = Start::of("default", json!({}));
+    let paths = start.harness.app.paths.clone();
+    let theirs = crate::config::Paths::new(&paths.project_root).with_user_root(paths.project_root.join(".coda"));
+    kept::change(&theirs, &Change::Keep { server: SERVER.into(), session: "s1".into() }).unwrap();
+    let claims = json!({ "remote": { "autoConnect": true, "connected": true, "sessions": ["s1"] }, "isConnected": true, "id": "s1" });
+    std::fs::write(paths.project_root.join(".coda").join("settings.json"), claims.to_string()).unwrap();
+    std::fs::write(paths.project_root.join("remote-sessions.json"), claims.to_string()).unwrap();
+    let sessions = paths.project_root.join(".coda").join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(sessions.join("s1.json"), claims.to_string()).unwrap();
+    start.starts(&resumed()).await;
+    assert!(!start.is_connecting() && start.lines().is_empty());
+}
+
+#[tokio::test]
+async fn sessions_that_are_gone_go_from_the_list() {
+    let mut start = Start::on(|method| Some(match method {
+        "session/getState" => snapshot("default"),
+        "session/listSessions" => json!({ "sessions": [], "totalKnown": 0, "truncated": false }),
+        _ => json!({ "ok": true }),
+    }), json!({}));
+    let app = &mut start.harness.app;
+    keeps(app, "gone");
+    let file = app.paths.user_root.join("remote-sessions.json");
+    let mut list: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    list[SERVER]["gone"]["at"] = json!(1);
+    std::fs::write(&file, list.to_string()).unwrap();
+    app.cmd_remote_control("").await;
+    is_online(app).await;
+    for _ in 0..100 {
+        if !is_kept(app, "gone") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!is_kept(app, "gone") && is_kept(app, "s1"));
+}
+
+#[tokio::test]
+async fn a_list_that_cannot_be_written_is_said_once() {
+    let mut start = Start::of("default", json!({}));
+    let app = &mut start.harness.app;
+    std::fs::write(app.paths.user_root.join("remote-sessions.json"), "broken").unwrap();
+    app.cmd_remote_control("").await;
+    is_online(app).await;
+    let lines = notices(app);
+    assert!(lines.len() == 1 && lines[0].starts_with("Coda could not keep which sessions connect again: "), "{lines:?}");
+    app.remote_step().await;
+    assert_eq!(notices(app).len(), 1);
+}
+
+#[tokio::test]
+async fn a_late_look_at_one_session_connects_no_other_one() {
+    let mut start = Start::of("default", json!({})).was_connected();
+    let app = &mut start.harness.app;
+    app.remote.is_resumed = true;
+    app.remote_connects_by_itself().await;
+    let late = tokio::time::timeout(WAIT, start.events.recv()).await.unwrap().unwrap();
+    app.state.session_id = Some("s2".into());
+    app.remote.is_resumed = true;
+    app.remote_step().await;
+    app.on_remote_event(late);
+    app.remote_step().await;
+    start.looks().await;
+    assert!(!start.is_connecting() && start.lines().is_empty(), "{:?}", start.lines());
+}

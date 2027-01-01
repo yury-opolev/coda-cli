@@ -647,7 +647,7 @@ async fn comes_back(chat: &mut Chat) {
     };
     let (link, link_events) = Link::over(our_input, our_output, &hello);
     chat.harness.app.remote.again = None;
-    chat.harness.app.remote_begins(link, link_events, true);
+    chat.harness.app.remote_begins(link, link_events, SERVER.into(), true);
     let (bridge, inbound, _tasks) = connect(their_input, their_output);
     (chat.bridge, chat.inbound) = (bridge, inbound);
     let Inbound::Request { responder, .. } = chat.told().await else { panic!("no hello") };

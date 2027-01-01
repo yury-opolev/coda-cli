@@ -6,6 +6,7 @@
 //! requests and the state of the approvals are compared there too, so no way to change them can
 //! be forgotten.
 
+mod again;
 mod commands;
 mod gate;
 mod names;
@@ -24,11 +25,14 @@ use tokio::sync::mpsc;
 
 use super::{image, App};
 use gate::Gate;
+pub(in crate::app) use again::resumes;
+use again::Otherwise;
 pub(in crate::app) use names::named_by;
 use names::Untold;
 use news::News;
 use crate::api::view::{parse_state_frame, Frame};
 use crate::remote::history::{missed, newest, text_key, FromChat, Missed};
+use crate::remote::kept::Change;
 use crate::remote::link::{Link, LinkEvent, Origin, RemotePrompt, State};
 use coda_client::Connection;
 use coda_proto::mcp::{McpAttachResult, McpAttachedServer};
@@ -67,6 +71,8 @@ enum Happened {
     /// A time is up: the step after this looks again.
     Look,
     Computer { job: commands::Job, server: String, result: Result<Computer, Refusal> },
+    /// Whether the session of before was connected.
+    Looked(again::Looked),
     /// Whether the engine took the tools.
     Tools(Result<McpAttachResult, String>),
     /// The computer waits until its user approves the key with this thumbprint.
@@ -92,6 +98,7 @@ enum Phase {
 struct Active {
     run: u64,
     session: String,
+    server: String,
     link: Link,
     state: State,
     phase: Phase,
@@ -270,6 +277,15 @@ pub(in crate::app) struct Remote {
     restarts: u32,
     /// The session whose bridge is started again next.
     again: Option<String>,
+    /// Not before this.
+    again_at: Option<Instant>,
+    /// The user opened a session of before, and nobody looked yet whether it was connected.
+    pub(in crate::app) is_resumed: bool,
+    /// The session of before that connects again, until it did.
+    comes_back: Option<again::ComesBack>,
+    looked: Option<again::Looked>,
+    /// For the list of the sessions that connect again.
+    to_keep: Vec<Change>,
 }
 
 impl Default for Remote {
@@ -313,6 +329,11 @@ impl Default for Remote {
             tool_changes: None,
             restarts: 0,
             again: None,
+            again_at: None,
+            is_resumed: false,
+            comes_back: None,
+            looked: None,
+            to_keep: Vec::new(),
         }
     }
 }
@@ -417,7 +438,13 @@ fn decision(prompt: &PendingPrompt, answer: &Value) -> Option<(bool, Option<Stri
 
 impl App {
     /// This session is a chat from now on.
-    fn remote_begins(&mut self, link: Link, mut events: mpsc::UnboundedReceiver<LinkEvent>, takes_tools: bool) {
+    fn remote_begins(
+        &mut self,
+        link: Link,
+        mut events: mpsc::UnboundedReceiver<LinkEvent>,
+        server: String,
+        takes_tools: bool,
+    ) {
         self.remote.runs += 1;
         let (run, tx) = (self.remote.runs, self.remote.tx.clone());
         tokio::spawn(async move {
@@ -430,6 +457,7 @@ impl App {
             run,
             is_known: self.remote.chats.contains(&session).then_some(true),
             session,
+            server,
             link,
             state: State::Connecting,
             phase: Phase::Before,
@@ -458,6 +486,7 @@ impl App {
     fn remote_ends(&mut self) {
         self.remote_stops();
         self.remote.again = None;
+        self.remote.again_at = None;
         self.remote_shows();
     }
 
@@ -675,6 +704,7 @@ impl App {
     fn remote_stops(&mut self) -> Option<Active> {
         self.remote_loses_requests();
         self.remote.gate = Gate::default();
+        self.remote.comes_back = None;
         let active = self.remote.active.take()?;
         if active.tools.is_some() {
             self.remote_changes_tools(0, None);
@@ -710,6 +740,10 @@ impl App {
         if let Happened::Approve(thumbprint) = &event.what {
             return self.on_remote_approval(thumbprint);
         }
+        if let Happened::Looked(looked) = event.what {
+            self.remote.looked = Some(looked);
+            return;
+        }
         let Some(active) = self.remote.active.as_mut().filter(|active| active.run == event.run) else {
             return;
         };
@@ -718,7 +752,7 @@ impl App {
             Happened::Read { read, missed, responder } => self.remote_catches_up(read, missed, responder),
             Happened::Link(event) => self.on_link_event(event),
             Happened::Tools(result) => self.remote_has_tools(result),
-            Happened::Look | Happened::Approve(_) | Happened::Computer { .. } => {}
+            Happened::Look | Happened::Looked(_) | Happened::Approve(_) | Happened::Computer { .. } => {}
         }
     }
 
@@ -727,8 +761,14 @@ impl App {
         match event {
             LinkEvent::State { state, .. } => {
                 active.state = state;
-                if state == State::Online {
-                    self.remote.chats.insert(active.session.clone());
+                match state {
+                    State::Online => {
+                        self.remote.chats.insert(active.session.clone());
+                        self.remote_is_kept();
+                        self.remote_is_back();
+                    }
+                    State::Offline => self.remote_is_away(),
+                    State::Connecting => {}
                 }
                 self.remote_shows();
             }
@@ -763,9 +803,20 @@ impl App {
             }
             LinkEvent::Ended { code } => {
                 let session = std::mem::take(&mut active.session);
+                let server = std::mem::take(&mut active.server);
                 self.remote_loses_requests();
                 let gate = std::mem::take(&mut self.remote.gate);
+                let comes_back = self.remote.comes_back.take();
                 self.remote_ends();
+                self.remote.comes_back = comes_back;
+                match code.as_deref() {
+                    Some("computer_disconnected") => self.remote.to_keep.push(Change::DropServer { server }),
+                    Some("session_deleted") => self.remote.to_keep.push(Change::Drop { session: session.clone() }),
+                    _ => {}
+                }
+                if self.remote_waits_for_its_place(code.as_deref()) {
+                    return;
+                }
                 if code.is_none() && self.remote.restarts > 0 {
                     self.remote.gate = gate;
                     self.remote.restarts -= 1;
@@ -776,7 +827,7 @@ impl App {
                     || "push-agent-bridge stopped, so remote control is off. This session goes on.".to_owned(),
                     |code| bridge::explain(&code),
                 );
-                self.notice(why, NoticeLevel::Warning);
+                self.not_connected(why);
             }
         }
     }
@@ -862,16 +913,26 @@ impl App {
             }
         }
         self.keep_remote_server().await;
-        if let Some(session) = self.remote.again.take() {
-            self.link_session(session, None).await;
+        self.keep_remote_sessions().await;
+        self.remote_comes_back().await;
+        if self.remote.again_at.is_none_or(|time| Instant::now() >= time) {
+            self.remote.again_at = None;
+            if let Some(session) = self.remote.again.take().filter(|session| self.is_this_session(session)) {
+                self.link_session(session, None).await;
+            }
         }
-        let Some(active) = &self.remote.active else { return self.remote_shows_question() };
+        let Some(active) = &self.remote.active else {
+            self.remote_looks_back(Otherwise::Nothing);
+            return self.remote_shows_question();
+        };
         if self.state.session_id.as_deref() != Some(active.session.as_str()) {
             self.remote_ends();
-            let text = "This is another session now, so remote control is off. Run /remote-control to connect it.";
-            self.notice(text, NoticeLevel::Info);
-            return self.remote_connects_by_itself().await;
+            if !self.remote_looks_back(Otherwise::Switched) {
+                self.remote_is_another_session().await;
+            }
+            return;
         }
+        self.remote.is_resumed = false;
         while self.remote_may_act() {
             let Some((key, answer)) = self.remote.active.as_mut().and_then(|active| active.answers.pop_front()) else {
                 break;

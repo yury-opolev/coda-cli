@@ -6,6 +6,7 @@
 
 pub mod bridge;
 pub mod history;
+pub mod kept;
 pub mod link;
 pub mod requests;
 pub mod settings;

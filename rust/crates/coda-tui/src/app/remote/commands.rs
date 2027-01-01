@@ -19,7 +19,7 @@ const SIGN_OUT_WAIT: Duration = Duration::from_secs(15);
 const TITLE_CHARS: usize = 60;
 
 const NO_SERVER: &str = "Remote control needs your push-messenger server once: /remote-setup https://chat.example.com";
-const WARNING: &str = "Approvals are off in this session. Whoever controls your push-messenger account can run commands \
+pub(super) const WARNING: &str = "Approvals are off in this session. Whoever controls your push-messenger account can run commands \
                        on this computer.";
 const NOT_BY_ITSELF: &str = "Approvals are off in this session, so it did not connect by itself. Run /remote-control to \
                              connect it.";
@@ -37,7 +37,7 @@ pub(super) enum Job {
 }
 
 /// What the start of remote control needs from the disk.
-struct Ready {
+pub(super) struct Ready {
     server: String,
     bridge: PathBuf,
     reference: String,
@@ -45,7 +45,7 @@ struct Ready {
 }
 
 /// Reads the settings, and keeps the random value of the first start.
-fn ready(paths: &Paths, session: &str) -> Result<Ready, String> {
+pub(super) fn ready(paths: &Paths, session: &str) -> Result<Ready, String> {
     let mut settings = Settings::load(paths).map_err(unreadable)?;
     let mut remote = RemoteSettings::of(&settings);
     let server = remote.server.clone().ok_or(NO_SERVER)?;
@@ -144,7 +144,8 @@ impl App {
         let not_started = self.remote_takes_back().await;
         // The bridge of this session holds its files until it has signed out.
         let gone = self.remote_stops().and_then(|active| active.link.end());
-        self.remote_shows();
+        self.remote_ends();
+        self.remote_is_forgotten();
         self.tell_not_started(not_started);
         self.remote_job(Job::Clean, bridge, server, ComputerCommand::Clean, gone);
     }
@@ -205,6 +206,7 @@ impl App {
             (_, Err(Refusal(code))) => self.notice(bridge::explain(&code), NoticeLevel::Warning),
             (Job::Clean, Ok(_)) => {
                 self.remote_was_cleaned();
+                self.remote.to_keep.push(Change::DropServer { server });
                 let text = "This computer is disconnected and its key is deleted.";
                 self.notice(text, NoticeLevel::Info);
             }
@@ -236,10 +238,16 @@ impl App {
             Err(why) => return self.notice(why, NoticeLevel::Warning),
         };
         match (words, self.remote_status()) {
-            (Control::Off, None) => self.notice("Remote control is off.", NoticeLevel::Info),
+            (Control::Off, None) => {
+                // It can be about to connect again.
+                self.remote_ends();
+                self.remote_is_forgotten();
+                self.notice("Remote control is off.", NoticeLevel::Info);
+            }
             (Control::Off, Some(_)) => {
                 let not_started = self.remote_takes_back().await;
                 self.remote_ends();
+                self.remote_is_forgotten();
                 let text = "Remote control is off. This session goes on here; its chat stays in push-messenger.";
                 self.notice(text, NoticeLevel::Info);
                 self.tell_not_started(not_started);
@@ -299,8 +307,12 @@ impl App {
         self.notice(text, NoticeLevel::Info);
     }
 
-    /// For a new session, when the user's settings ask for it.
+    /// At the start of Coda, and for another session: a resumed one that was connected, and each one when the
+    /// user's settings ask for it.
     pub(in crate::app) async fn remote_connects_by_itself(&mut self) {
+        if self.remote_looks_back(Otherwise::Starts) {
+            return;
+        }
         let paths = self.paths.clone();
         let read = move || Settings::load(&paths).is_ok_and(|settings| RemoteSettings::of(&settings).auto_connect);
         if self.engine_connected && tokio::task::spawn_blocking(read).await.unwrap_or(false) {
@@ -328,6 +340,10 @@ impl App {
         let Some(session) = self.state.session_id.clone().filter(|id| !id.is_empty()) else {
             return self.notice("This session has no id yet. Try again in a moment.", NoticeLevel::Warning);
         };
+        // What the user says now counts, and not what was before.
+        self.remote.comes_back = None;
+        self.remote.again = None;
+        self.remote.again_at = None;
         self.remote.restarts = 1;
         self.remote.gate = Gate::of(value);
         self.link_session(session, name).await;
@@ -342,16 +358,20 @@ impl App {
         let read = tokio::task::spawn_blocking(move || ready(&paths, &session)).await;
         let ready = match read {
             Ok(Ok(ready)) => ready,
-            Ok(Err(why)) => return self.notice(why, NoticeLevel::Warning),
+            Ok(Err(why)) => return self.not_connected(why),
             Err(_) => return,
         };
         if let Some(name) = name {
             self.name_session(name, false).await;
         }
+        self.link(ready);
+    }
+
+    pub(super) fn link(&mut self, ready: Ready) {
         let hello = self.remote_hello(ready.reference);
         match Link::start(&ready.bridge, &ready.server, &hello) {
-            Ok((link, events)) => self.remote_begins(link, events, ready.takes_tools),
-            Err(_) => self.notice(bridge::explain("cannot_start"), NoticeLevel::Warning),
+            Ok((link, events)) => self.remote_begins(link, events, ready.server, ready.takes_tools),
+            Err(_) => self.not_connected(bridge::explain("cannot_start")),
         }
     }
 

@@ -8,8 +8,11 @@ use crate::app::serve::tests::{app_answering, notices, snapshot_value, Harness};
 use crate::local::AccessMode;
 use crate::remote::link::Hello;
 
+mod again;
 mod gate;
 mod names;
+
+const SERVER: &str = "https://chat.example.com";
 
 /// The session, and the bridge at the other end.
 struct Chat {
@@ -104,7 +107,7 @@ async fn chat_on(greeting: Value, mode: &str, steer: Value) -> Chat {
     };
     let (link, link_events) = Link::over(our_input, our_output, &hello);
     let events = harness.app.remote.take_events();
-    harness.app.remote_begins(link, link_events, true);
+    harness.app.remote_begins(link, link_events, SERVER.into(), true);
     let (bridge, inbound, _tasks) = connect(their_input, their_output);
     let mut chat = Chat { harness, events, bridge, inbound, engine, _home: home };
     let Inbound::Request { responder, .. } = chat.told().await else { panic!("no hello") };
