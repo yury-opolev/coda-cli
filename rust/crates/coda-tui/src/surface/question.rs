@@ -196,7 +196,8 @@ impl QuestionView {
 
     /// Whether this letter picks an option.
     pub fn picks(&self, letter: char) -> bool {
-        self.focus == Zone::Options && self.row_count() > 0 && (letter == ' ' || letter.is_ascii_digit())
+        let has_row = |digit: u32| (1..=self.row_count()).contains(&(digit as usize));
+        self.focus == Zone::Options && self.row_count() > 0 && (letter == ' ' || letter.to_digit(10).is_some_and(has_row))
     }
 
     fn row_count(&self) -> usize {

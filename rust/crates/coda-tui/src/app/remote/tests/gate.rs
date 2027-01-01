@@ -2360,3 +2360,71 @@ async fn a_dialog_that_cannot_open_yet_keeps_what_was_done_in_it() {
     chat.steps().await;
     assert!(chat.dialog().unwrap().contains("ok"));
 }
+
+#[tokio::test]
+async fn what_a_schedule_makes_the_turn_send_earns_nothing() {
+    for (value, later) in [("ask", "waiting"), ("refuse", "closed")] {
+        for in_the_persons_turn in [false, true] {
+            let mut chat = live(YOLO).await;
+            chat.has_tools().await;
+            chat.command(&format!("--session-requests {value}")).await;
+            if in_the_persons_turn {
+                chat.harness.app.submit_text("my own".into(), 0).await;
+            }
+            // Nobody visits. The schedule can be of a session whose work ended long ago.
+            let item = json!({ "id": "1", "seq": 1, "label": "daily", "source": "scheduledTask", "taskId": "run-1" });
+            let params = json!({ "turnId": "t9", "items": [item], "engineInstanceId": "e1" });
+            chat.harness.app.remote_passes("event/agentMessageDelivered", Some(&params));
+            // The event can come before the one that says that the engine works.
+            chat.steps().await;
+            chat.sent("c1", "@shop");
+            let before = chat.work().len();
+            let _next = chat.gets("p1", "do it", shop(false)).await;
+            assert_eq!(chat.work().len(), before, "{value} {in_the_persons_turn}");
+            assert_eq!(chat.hears().await.states, told(&[("p1", later)]));
+            if value == "ask" {
+                continue;
+            }
+            // The next turn is not marked.
+            chat.next_turn().await;
+            chat.harness.app.submit_text("ask the shop".into(), 0).await;
+            chat.sent("c2", "@shop");
+            chat.next_turn().await;
+            let _answer = chat.gets("p2", "the answer", shop(false)).await;
+            assert_eq!(chat.work().len(), before + 2, "{in_the_persons_turn}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn while_a_task_of_a_session_runs_its_answer_passes_once_in_a_turn() {
+    let mut chat = live(YOLO).await;
+    chat.has_tools().await;
+    let _first = chat.gets("p1", "one", shop(true)).await;
+    chat.task("event/taskStarted", "theirs");
+    chat.next_turn().await;
+    chat.command("--session-requests refuse").await;
+    chat.harness.app.submit_text("ask the shop".into(), 0).await;
+    chat.sent("c1", "@shop");
+    let _answer = chat.gets("p2", "the answer", shop(false)).await;
+    assert_eq!(chat.work().len(), 3, "the person asked for it");
+    chat.model_read("m1");
+    chat.sent("c2", "@shop");
+    let _next = chat.gets("p3", "and now this", shop(false)).await;
+    assert_eq!(chat.work().len(), 3, "now the turn works for the shop");
+}
+
+#[tokio::test]
+async fn a_digit_without_a_row_is_typing() {
+    for (digit, is_typing) in [('0', true), ('3', false), ('4', true), ('7', true)] {
+        let mut chat = live("default").await;
+        chat.harness.app.submit_text("my own".into(), 0).await;
+        chat.last_key_was(2_000);
+        // Two options, and the row for an answer of one's own.
+        chat.engine_asks(QUESTION).await;
+        chat.decides(KeyCode::Char(digit)).await;
+        assert_eq!(chat.decision().await, None);
+        assert_eq!(chat.harness.app.composer.text(), if is_typing { digit.to_string() } else { String::new() });
+        assert_eq!(chat.dialog().is_none(), is_typing, "{digit}");
+    }
+}

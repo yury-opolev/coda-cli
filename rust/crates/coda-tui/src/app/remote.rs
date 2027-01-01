@@ -148,6 +148,9 @@ struct WorksFor {
     who: Option<String>,
     /// The sessions behind it. What goes back to one of them answers it, and earns no free text.
     behind: BTreeSet<String>,
+    /// It got a text of a schedule. Nobody knows who wanted that one, so no message of the turn earns a free
+    /// text.
+    is_scheduled: bool,
 }
 
 /// A text of another agent on its way into a turn.
@@ -473,8 +476,11 @@ impl App {
         }
         if method == event_method::AGENT_MESSAGE_DELIVERED {
             let items = params.and_then(|params| params["items"].as_array()).into_iter().flatten();
-            for task in items.filter_map(|item| item["taskId"].as_str()) {
-                self.task_reports(task);
+            for item in items {
+                self.remote.works_for.is_scheduled |= item["source"] == "scheduledTask";
+                if let Some(task) = item["taskId"].as_str() {
+                    self.task_reports(task);
+                }
             }
         }
         self.remote_sees_messages(method, params);
@@ -833,7 +839,10 @@ impl App {
             self.remote.steered.clear();
             self.remote_rests().await;
             self.remote.unread.clear();
-            self.remote.works_for = self.remote.visit.as_ref().map(|visit| visit.works_for.clone()).unwrap_or_default();
+            // A text of a schedule can come before the engine says that its turn began.
+            let is_scheduled = self.remote.works_for.is_scheduled && !had_a_turn;
+            let works_for = self.remote.visit.as_ref().map(|visit| visit.works_for.clone()).unwrap_or_default();
+            self.remote.works_for = WorksFor { is_scheduled, ..works_for };
             self.tell_the_model(had_a_turn).await;
         } else {
             self.remote.was_busy = true;
@@ -1114,14 +1123,18 @@ impl App {
         }
     }
 
+    /// The visit, while one of its tasks runs.
+    fn visit_with_a_task(&self) -> Option<&Visit> {
+        let visit = self.remote.visit.as_ref()?;
+        self.remote.tasks.iter().any(|task| !visit.before.contains(task)).then_some(visit)
+    }
+
     /// For whom the engine asks for its decision; `None`: for the person. What asks in the background while a
     /// task of another agent runs counts as asked by that task.
     fn asks_for(&self) -> Option<&str> {
         use crate::api::requests::Asker;
-        let remote = &self.remote;
-        let visit = remote.visit.as_ref().filter(|visit| remote.tasks.iter().any(|task| !visit.before.contains(task)));
-        let of_task = visit.and_then(|visit| visit.works_for.who.as_deref());
-        let of_turn = remote.works_for.who.as_deref();
+        let of_task = self.visit_with_a_task().and_then(|visit| visit.works_for.who.as_deref());
+        let of_turn = self.remote.works_for.who.as_deref();
         match self.pending.current().map_or(Asker::Unknown, |request| request.asker) {
             Asker::Background => of_task,
             Asker::Turn => of_turn,

@@ -553,7 +553,7 @@ You need a push-messenger server that has computers turned on, and its program `
   wrote and attached in a question is there when it opens again. This holds without `/remote-control` too.
 - **In your own turns `y`, `n`, a digit and `Enter` still answer.** A letter waits for 0.3 seconds: when another one
   follows, it was a word, and both go to the message box. So a word that starts with `y` and is typed very slowly
-  still allows. `Enter` answers at once.
+  still allows. `Enter` answers at once. Where you can tick several options, digits and the space bar tick at once.
 - **In a turn of another session** these dialogs say for whom they ask, and take only the arrows and `Enter`: `Down`
   chooses, and typing goes to the message box. `Esc` leaves the dialog for later, and the turn goes on waiting.
 - **The first answer counts.** An approval, a question or a plan is open in both places. When the
@@ -676,7 +676,8 @@ or run `/yolo` in it, and then run `/remote-control`.
   text of another session starts works for that session. When it passes work on to a third session, the answer of the
   third one still counts for the session that asked first. A request that comes into your turn counts from the moment
   the model reads it. When a background task of another session ends in your turn, or sends it something, the turn
-  works for that session from then on.
+  works for that session from then on. While such a task runs, the answer of its session also makes your turn work for
+  it. A turn that a schedule writes into earns no answer at all.
 - **A session is known by its handle**, never by its title. Two sessions can have the same title, so the question
   and each line show both.
 - **When a message to another session waits or is refused there,** you read one line at once. The model learns it
