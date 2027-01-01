@@ -175,7 +175,7 @@ for limits, failure behavior, and compatibility with older logging flags.
 - **Providers** — Claude.ai subscriber OAuth, Anthropic API key, and GitHub Copilot
   (device flow), with automatic token refresh.
 - **You stay in control** — permission modes (`default` / `acceptEdits` / `plan` /
-  `bypass`), allow/deny rules and [lifecycle hooks](docs/hooks.md) from settings files, and an
+  `bypass`), [allow and deny rules](#permission-rules) and [lifecycle hooks](docs/hooks.md) from settings files, and an
   interactive approve/deny prompt for risky actions.
 - **Autonomy helpers (opt-in)** — a **safety classifier** that vets actions in
   bypass mode, and an autonomous **goal
@@ -574,8 +574,8 @@ You need a push-messenger server that has computers turned on, and its program `
   mode refuses all of it.
 - **Each message can start work** in the other session, and that costs usage. To forbid
   these messages, put `"permissions": { "deny": ["mcp__push_send_message"] }` into `~/.coda/settings.json`. Then
-  they are refused without a question, with approvals off and for subagents too. It works for each tool of
-  push-messenger, and it counts from the next start of the engine. To take the tools away from all your
+  they are refused without a question, with approvals off and for subagents too. See
+  [Permission rules](#permission-rules). To take the tools away from all your
   sessions, set `remote.tools` to `false`.
 - **After `--code`,** Coda shows the key of this computer. Approve it in push-messenger within ten minutes,
   and only when the same key is there.
@@ -665,6 +665,8 @@ or run `/yolo` in it, and then run `/remote-control`.
   wait behind it. The line stays, and `Ctrl+O` or `/remote-control` shows all of them again.
 - **One question for the whole request.** A request that you allowed with approvals off runs in the session's own
   mode. No command is asked for.
+- **Your [permission rules](#permission-rules):** a deny rule holds for requests too. An allow rule answers no question
+  while Coda works for another session.
 - **`/yolo` while a request runs** that you took with approvals on lets it go on without a question for each
   command. One line warns you then.
 - **An answer is no request.** After this session wrote to another one, the next text of that session comes in
@@ -1489,8 +1491,8 @@ project files if they exist (it never writes to them).
 
 | What | Location | Notes |
 |---|---|---|
-| User settings | `~/.coda/settings.json` | allow/deny rules, hooks, LSP servers, subagent limits, auto-compaction threshold, `mcpSchemaPolicy` |
-| Project settings | `<project>/.coda/settings.json` | overrides user settings |
+| User settings | `~/.coda/settings.json` | [permission rules](#permission-rules), hooks, LSP servers, subagent limits, auto-compaction threshold, `mcpSchemaPolicy` |
+| Project settings | `<project>/.coda/settings.json` | overrides user settings. Of its permission rules only `deny` counts |
 | Credentials | `~/.coda/credentials/` | DPAPI-encrypted (Windows) / AES-GCM (other OS) |
 | Session transcripts | `<project>/.coda/sessions/<id>.json` | for `/resume` |
 | Scheduled tasks | `<project>/.coda/scheduled_tasks.json` | C# engine only: persisted definitions, resume on next startup. The Rust engine keeps schedules **in memory only** and writes nothing here. |
@@ -1500,7 +1502,73 @@ project files if they exist (it never writes to them).
 | Session memory | `<project>/.coda/SESSION_MEMORY.md` | when enabled |
 | Telemetry logs | `~/.coda/logs/coda-<timestamp>-<pid>.log` | JSON-lines; opt-in; secrets redacted |
 
+### Permission rules
+
+Rules in `~/.coda/settings.json` say what never runs, and what runs without a question. They are a safety net
+for work without approvals:
+
+```json
+{
+  "permissions": {
+    "deny":  ["run_command(git push*)", "run_command(rm:*)", "mcp__github__delete_*"],
+    "allow": ["run_command(git status)", "run_command(cargo test:*)", "write_file"]
+  }
+}
+```
+
+- **`deny` always wins**: in each permission mode, also with `--yolo` and with a goal, for the main agent, subagents and
+  scheduled runs, in `coda run` and `coda serve`, for the tools of MCP servers and plugins, for tools that only read, and for
+  requests of your other sessions. The model is told that the call is refused, and you read one line. No question comes, and
+  nothing lifts the rule while the engine runs.
+- **`allow` answers a question** that would come. In `coda run`, where nobody can be asked, the call runs. It beats no deny
+  rule and not the plan mode. It does not count while Coda works on a text of another session or agent: there each command is asked
+  for, as you decided with `--session-requests`. It counts again with the next turn that you start, when the
+  tasks of that work have ended. With a goal it takes the place of the safety check, and not of the backup before a risky step.
+
+| Rule | Means |
+|---|---|
+| `web_fetch` | each call of this tool. Upper and lower case are the same. |
+| `mcp__github__*` | each tool whose name begins so. `*` stands for any text, also for none. |
+| `run_command` | each command |
+| `run_command(git push*)` | `git push`, `git push origin main`, and `git pushx` too. With a `*` the pattern covers the whole command. |
+| `run_command(git push *)`, `run_command(git push:*)` | the same in whole words: `git push` and `git push origin`, but not `git pushx` |
+| `run_command(git push)` | without a `*`: each command that begins so, `git pushx` too |
+| `run_command(git push*--force*)` | `git push --force`, `git push origin --force-with-lease` |
+
+Only `run_command` can have a pattern. MCP tools are called `mcp__<server>__<tool>`; those of push-messenger are
+`mcp__push_<tool>`.
+
+**How a command is compared.** A line can hold several commands, and each can be written in many ways.
+
+- **For `deny`, one match is enough.** Coda looks at each part of the line (`&&`, `||`, `;`, `|`, `&`, line breaks, brackets,
+  `$(…)`), without quotes, in any case, without folder and `.exe`, and without options before the
+  subcommand (`git -C dir push`). It looks into `cmd /c`, `powershell -Command`, `-EncodedCommand`, `bash -c`, `iex`, `eval`,
+  `Start-Process`, `sudo`, `env`, `timeout`, `xargs`, `find -exec`, and what is piped into a shell. A line that is too
+  deep or too long to check, and an encoded command that cannot be decoded, is refused when there is a deny rule with a pattern.
+- **For `allow`, each part must be allowed**, and the line must be plain. With a variable, a bracket, `$(…)`, a redirection to a
+  file, an escape character or a comment in it, you are asked. So is a program with a folder before it, unless the rule
+  has the folder too. Arguments must have the case of the rule: `-d` is not `-D`.
+
+> **A deny rule is a net for mistakes, no sandbox.** It compares text. It does not see what a script, a `Makefile` or an
+> `npm` script does, a command that a program builds itself (`python -c …`, `ssh host …`), a program in a variable
+> (`$g = 'git'; & $g push`), or another name for the same thing (a git alias; `del`, `ri` and `rm` for `Remove-Item`). A
+> model that wants to get around a rule can, and a tool that may write files can change your settings for the next start.
+> Write a rule for each name, and use an account or a container with fewer rights where it matters.
+
+**Where rules come from.** Your own file counts for both lists. `<project>/.coda/settings.json` came with a folder: its
+`deny` counts, and its `allow` never does; one line tells you. (Project hooks are trusted one by one, so there is
+no trust for such a file as a whole.)
+
+**A rule with a mistake** is told of when the engine starts. A broken `deny` rule refuses each call of its tool until you
+correct it. When not even the tool can be read, when the tool does not exist, or when the file is no valid JSON, it
+refuses nothing, and the line says so. A broken `allow` rule does not count.
+
+**A change counts from the next start of the engine**, as with hooks: start Coda again, or run `/plugin reload`.
+
 ### Agent tool filter
+
+> The Rust engine does not read `agent.tools`. This part describes the C# engine. To forbid a tool, use
+> [permission rules](#permission-rules).
 
 > **This is a workflow control, NOT a security boundary.** Subagents, scheduled roots,
 > and hook-spawned agents keep their full tool sets regardless of this setting. See the

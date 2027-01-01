@@ -233,9 +233,7 @@ a server of an `.mcp.json` with the same names, or an attached one without the m
 mark only for a program that you trust as much as the engine. Plan mode refuses both calls. Subagents and
 scheduled runs have no waiver.
 
-`permissions.deny` of the user's own `settings.json` wins for each tool of the marked server. The call is refused
-and not asked for, in each permission mode, with a goal, in subagents and in scheduled runs. The engine reads
-these rules when it starts. For other tools it does not use them.
+A deny rule of the user wins over this, as for each tool. See [Permission rules](#permission-rules-rust).
 
 `sender` of `session/prompt` and `session/steer` says that another agent wrote the text. Leave it out for a text
 of the person:
@@ -248,7 +246,9 @@ of the person:
 | `approvalsOff` | the sender works without approvals (default `false`) |
 
 The engine does not decide about such a text, and it does not change the permission mode for it. The client does
-both. The engine keeps the sender with a steer that waits:
+both. While the engine works on it, the user's allow rules do not count, so each call is asked for as the mode says.
+They count again after the next `session/prompt` without a `sender`, when the tasks that began meanwhile have ended.
+The engine keeps the sender with a steer that waits:
 
 - `steering.pending[].sender` names it in `session/getState` and `event/steeringQueue`.
 - `session/recallSteering` leaves such texts queued, so the text of another agent never becomes a draft of the
@@ -258,6 +258,24 @@ both. The engine keeps the sender with a steer that waits:
 
 While the marked server is attached, the system prompt of the main agent has a short text about the tools. It is
 not in `session.systemContext`, and it is not saved.
+
+### Permission rules (Rust)
+
+The engine reads `permissions.allow` and `permissions.deny` of `~/.coda/settings.json`, and `permissions.deny` of
+`<cwd>/.coda/settings.json`, when it starts. The [README](../README.md#permission-rules) has the syntax.
+
+- **deny**: the call is refused in each mode, also for a tool that only reads, without `request/permission`. The
+  `event/toolResult` has `isError: true` and a text that begins with `Permission denied by a rule`. This holds for the
+  main agent, subagents and scheduled runs. No request of the protocol lifts it.
+- **allow**: no `request/permission` comes where one would come. The call runs.
+
+`event/notice {kind, message}` has one line for the person. It is no error, and it ends no turn. `message` is plain text
+in one line:
+
+| `kind` | When |
+|---|---|
+| `permissionRuleRefused` | a deny rule refused a call, also one of a subagent or a scheduled run |
+| `permissionRuleInvalid` | once, before the answer to `initialize`: a rule or a settings file cannot be used as it stands |
 
 ### Host system context (Rust) — `session.systemContext` capability
 
@@ -837,7 +855,7 @@ any turn runs; the session remains idle and accepts the next prompt normally.
 `event/assistantText {delta}` · `event/assistantTextComplete {}` · `event/toolCall {toolName,
 inputJson, rootTurnId?, activityId?, callId?, sourceId?}` · `event/toolProgress {toolName,
 elapsedMs, rootTurnId?, activityId?, callId?, sourceId?}` · `event/toolResult {toolName, content,
-isError, rootTurnId?, activityId?, callId?, sourceId?, status?}` · `event/error {message}` ·
+isError, rootTurnId?, activityId?, callId?, sourceId?, status?}` · `event/error {message}` · `event/notice {kind, message}` ·
 `event/stop {stopReason?}` · `event/usage {inputTokens, outputTokens, cacheReadTokens?,
 cacheWriteTokens?, cacheWrite5mTokens?, cacheWrite1hTokens?, totalInputTokens?}` ·
 `event/turnComplete {stopReason?, interrupted, rootTurnId?, activityId?}`.

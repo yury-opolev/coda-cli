@@ -159,6 +159,9 @@ The most powerful gate: a block here means the model never sees the message.
 
 ### `PreToolUse`
 
+> **Rust engine:** the agent loop does not fire `PreToolUse`, `PostToolUse` and `PermissionRequest` yet. To forbid a
+> call, use [permission rules](../README.md#permission-rules).
+
 Fires before each tool call.  A block here prevents the tool from executing.
 
 **Default policy:** fail-closed, 10 s timeout.  `matcher` applies.
