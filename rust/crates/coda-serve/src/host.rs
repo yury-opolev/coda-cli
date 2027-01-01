@@ -4249,6 +4249,7 @@ impl ServeBackend for ServeHost {
             let store = SessionTranscriptStore::new(&self.working_dir);
             let stored = store.load_session(req_id).await;
             session_name = stored.as_ref().and_then(|stored| stored.name.clone());
+            let conversation = stored.as_ref().map(|stored| stored.conversation);
             let valid_restart = matches!(restart, Some((_, RestartFileCheck::Valid(_))));
             // A valid restart file stands in for a missing transcript: the
             // session restarts empty under its id.
@@ -4280,7 +4281,7 @@ impl ServeBackend for ServeHost {
                 }
                 _ => {}
             }
-            loaded = Some((req_id.clone(), store, messages, usage, presentation, saved_context));
+            loaded = Some((req_id.clone(), conversation, messages, usage, presentation, saved_context));
         }
 
         // Wire an explicitly provided API key; otherwise leave client as-is
@@ -4334,7 +4335,7 @@ impl ServeBackend for ServeHost {
         // Nothing below refuses the handshake (short of a racing shutdown),
         // so the restore commits here.
         let mut restart_file = None;
-        if let Some((req_id, _store, mut messages, usage, presentation, saved_context)) = loaded {
+        if let Some((req_id, conversation, mut messages, usage, presentation, saved_context)) = loaded {
             // The session's saved host context, before any turn can run. A
             // context given to this initialize replaces it just below.
             self.system_context.replace(saved_context.unwrap_or_default());
@@ -4362,6 +4363,9 @@ impl ServeBackend for ServeHost {
             }
             // Adopt the resumed id so future saves go to the right file.
             *self.current_session_id.lock().expect("session_id poisoned") = req_id.clone();
+            if let Some(conversation) = conversation {
+                self.presentation.knows(&req_id, conversation);
+            }
             resumed = true;
             // The session's recorded context tier is restored as a session
             // request, so resuming never silently changes the window (and
@@ -4925,6 +4929,14 @@ impl ServeBackend for ServeHost {
             tracing::warn!(%error, "cannot persist the system context");
         }
         Ok(json!({ "ok": true, "keys": self.system_context.snapshot().keys() }))
+    }
+
+    async fn session_check_saved(&self) -> Result<Value, RpcError> {
+        let changed = self.presentation.is_changed_elsewhere(&self.active_session_id()).await;
+        let changed_elsewhere =
+            changed.map_err(|error| RpcError::internal(format!("the session file cannot be read: {error}")))?;
+        serde_json::to_value(coda_proto::requests::CheckSavedResult { changed_elsewhere })
+            .map_err(|error| RpcError::internal(error.to_string()))
     }
 
     async fn session_set_name(
@@ -21151,6 +21163,74 @@ mod tests {
 
         async fn stored(dir: &std::path::Path, id: &str) -> Option<String> {
             SessionTranscriptStore::new(dir).load_session(id).await.expect("a transcript").name
+        }
+
+        #[tokio::test]
+        async fn an_engine_knows_when_another_one_went_on_with_the_session() {
+            let dir = tempfile::tempdir().unwrap();
+            let changed = async |host: &Arc<ServeHost>| {
+                let answer = dispatch("session/checkSaved", None, host.as_ref()).await.unwrap();
+                answer["changedElsewhere"].as_bool().unwrap()
+            };
+            let first = host_in(dir.path());
+            init(&first, json!({})).await;
+            assert!(!changed(&first).await, "there is no file yet");
+            prompt(&first).await;
+            let id = first.active_session_id();
+            assert!(!changed(&first).await, "its own save");
+
+            let second = host_in(dir.path());
+            init(&second, json!({ "sessionId": id })).await;
+            assert!(!changed(&second).await);
+            // A name, and what the other engine writes beside the conversation, is no lost work.
+            set(&first, "Shop").await.unwrap();
+            first.session_set_goal(serde_json::from_value(json!({})).unwrap()).await.unwrap();
+            assert!(!changed(&second).await);
+
+            prompt(&first).await;
+            assert!(changed(&second).await);
+            assert!(!changed(&first).await);
+            // As many messages as before, but other ones.
+            let third = host_in(dir.path());
+            init(&third, json!({ "sessionId": id })).await;
+            first.session_rewind(serde_json::from_value(json!({ "n": 1 })).unwrap()).await.unwrap();
+            first.session_prompt(PromptParams { text: Some("another".into()), images: None }).await.unwrap();
+            assert!(changed(&third).await);
+            // Read again, it has all of it.
+            let next = host_in(dir.path());
+            init(&next, json!({ "sessionId": id })).await;
+            assert!(!changed(&next).await);
+            prompt(&next).await;
+            assert!(!changed(&next).await);
+            // Without the file nothing of somebody else can get lost.
+            std::fs::remove_file(SessionTranscriptStore::new(dir.path()).sessions_dir().join(format!("{id}.json"))).unwrap();
+            assert!(!changed(&next).await);
+        }
+
+        #[tokio::test]
+        async fn the_file_is_read_only_when_it_changed() {
+            let dir = tempfile::tempdir().unwrap();
+            let changed = async |host: &Arc<ServeHost>| {
+                dispatch("session/checkSaved", None, host.as_ref()).await.unwrap()["changedElsewhere"] == true
+            };
+            let host = host_in(dir.path());
+            init(&host, json!({})).await;
+            let id = host.active_session_id();
+            host.presentation.save_transcript(&id, &[Message::user("hi")], None).await.unwrap();
+            assert!(!changed(&host).await);
+            // Another engine writes the same conversation with a name.
+            set(&host, "Shop").await.unwrap();
+            assert!(!changed(&host).await);
+
+            let file = SessionTranscriptStore::new(dir.path()).sessions_dir().join(format!("{id}.json"));
+            let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+            let other = std::fs::read_to_string(&file).unwrap().replace("\"hi\"", "\"ho\"");
+            std::fs::write(&file, &other).unwrap();
+            let handle = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+            handle.set_modified(time).unwrap();
+            assert!(!changed(&host).await, "the same time and size: it was not read again");
+            handle.set_modified(time + std::time::Duration::from_secs(1)).unwrap();
+            assert!(changed(&host).await);
         }
 
         #[tokio::test]

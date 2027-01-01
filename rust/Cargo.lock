@@ -904,6 +904,7 @@ dependencies = [
  "coda-test-home",
  "crossterm",
  "directories",
+ "fs2",
  "futures",
  "futures-lite 2.6.1",
  "insta",

@@ -28,10 +28,15 @@ use super::message_json;
 // Public types
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// When a transcript was written, and its size.
+pub type FileStamp = (std::time::SystemTime, u64);
+
 /// A loaded session: its messages plus any optional metadata.
 #[derive(Debug)]
 pub struct StoredSession {
     pub messages: Vec<Message>,
+    /// Tells this conversation from another one. Equal for equal ones, and only within one process.
+    pub conversation: u64,
     /// When present, overrides the default system prompt for the session.
     pub system_prompt_override: Option<String>,
     /// The session's usage accounting, when it was saved with one.
@@ -229,12 +234,13 @@ impl SessionTranscriptStore {
         usage: Option<&StoredUsage>,
         presentation: Option<&Value>,
     ) -> std::io::Result<()> {
-        self.save_full(session_id, messages, system_prompt_override, usage, presentation, None).await
+        self.save_full(session_id, messages, system_prompt_override, usage, presentation, None).await.map(drop)
     }
 
     /// [Self::save_with_presentation], also recording the host system
     /// context in the same atomic write. Some replaces the stored context
     /// (an empty one removes it); None keeps whatever the file holds.
+    /// Returns the number of the conversation, as [`StoredSession::conversation`]; `None`: nothing was written.
     pub async fn save_full(
         &self,
         session_id: &str,
@@ -243,9 +249,9 @@ impl SessionTranscriptStore {
         usage: Option<&StoredUsage>,
         presentation: Option<&Value>,
         system_context: Option<&SystemContext>,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<Option<u64>> {
         if messages.is_empty() || !ids::is_valid(session_id) {
-            return Ok(());
+            return Ok(None);
         }
 
         let path = self.file_path(session_id);
@@ -263,6 +269,8 @@ impl SessionTranscriptStore {
             "createdUtc": created_utc.to_rfc3339(),
             "messages": message_json::serialize_messages(messages),
         });
+
+        let conversation = digest(&root["messages"]);
 
         if let Some(override_prompt) = system_prompt_override {
             root["systemPromptOverride"] = json!(override_prompt);
@@ -299,7 +307,8 @@ impl SessionTranscriptStore {
         let text = serde_json::to_string(&root)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-        write_atomic(&path, &text).await
+        write_atomic(&path, &text).await?;
+        Ok(Some(conversation))
     }
 
     /// Records usage accounting on an **existing** transcript, leaving the
@@ -426,6 +435,35 @@ impl SessionTranscriptStore {
         load_session_from_path(&path).await
     }
 
+    /// The number of the conversation in the file now, and when the file was written and its size. `None`:
+    /// there is no file, or it is as in `known`. It reads on this thread.
+    pub fn saved_conversation(
+        &self,
+        session_id: &str,
+        known: Option<FileStamp>,
+    ) -> std::io::Result<Option<(u64, FileStamp)>> {
+        if !ids::is_valid(session_id) {
+            return Ok(None);
+        }
+        let path = self.file_path(session_id);
+        let read = || -> std::io::Result<_> {
+            // Before the text: a file that is replaced in between is read again the next time.
+            let file = std::fs::metadata(&path)?;
+            let stamp = (file.modified()?, file.len());
+            if known == Some(stamp) {
+                return Ok(None);
+            }
+            let root: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+            let messages = root.get("messages");
+            let messages = messages.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "not a transcript"))?;
+            Ok(Some((digest(messages), stamp)))
+        };
+        match read() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            result => result,
+        }
+    }
+
     // ── List ──────────────────────────────────────────────────────────────────
 
     /// Return summaries of all persisted sessions, newest first.
@@ -504,6 +542,13 @@ async fn read_root(path: &Path) -> Option<Value> {
     serde_json::from_str::<Value>(&text).ok()
 }
 
+fn digest(messages: &Value) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    messages.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// The name in a transcript or a bundle, checked as one that the person types. A wrong one counts as
 /// none.
 pub(super) fn name_of(root: &Value) -> Option<String> {
@@ -525,7 +570,7 @@ pub(super) async fn load_session_from_path(path: &Path) -> Option<StoredSession>
         .and_then(|v| serde_json::from_value::<StoredUsage>(v.clone()).ok());
     let presentation = root.get("presentation").cloned();
     let system_context = root.get("systemContext").and_then(context_from_json);
-    Some(StoredSession { messages, system_prompt_override, usage, presentation, system_context, name: name_of(&root) })
+    Some(StoredSession { messages, conversation: digest(messages_raw), system_prompt_override, usage, presentation, system_context, name: name_of(&root) })
 }
 
 /// [{key, text}, ...], or None for an empty context.

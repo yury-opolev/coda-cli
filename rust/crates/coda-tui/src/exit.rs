@@ -27,6 +27,19 @@ pub fn finish_interactive(guard: TerminalGuard, exit: InteractiveExit) -> anyhow
     conclude(exit, restoration, crate::branding::print_exit)
 }
 
+/// How long work on other threads may still take once the run has ended.
+const LAST_WORK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Ends the runtime of an interactive run.
+///
+/// What must finish was awaited before: the sign-in that is being written, the session and the engine. Other
+/// threads can still write a file. Dropping the runtime would wait for them without an end, and one on a drive
+/// that does not answer never returns. An ordinary write is done long before the time is up, and each file is
+/// replaced as a whole.
+pub fn end_runtime(runtime: tokio::runtime::Runtime) {
+    runtime.shutdown_timeout(LAST_WORK);
+}
+
 /// Decides what to print and return once terminal restoration was attempted.
 ///
 /// When restoration succeeded, the summary (if any) is handed to `print` and
@@ -67,6 +80,24 @@ pub fn conclude(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_that_hangs_does_not_hold_the_exit_and_a_slow_one_is_finished() {
+        use std::time::{Duration, Instant};
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+        let (hang, hangs) = std::sync::mpsc::channel::<()>();
+        let (wrote, written) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || hangs.recv_timeout(Duration::from_secs(20)));
+        runtime.spawn_blocking(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            wrote.send(()).unwrap();
+        });
+        let begun = Instant::now();
+        end_runtime(runtime);
+        assert!(begun.elapsed() < Duration::from_secs(10), "{:?}", begun.elapsed());
+        written.try_recv().expect("the slow write was finished");
+        drop(hang);
+    }
 
     fn exit(outcome: anyhow::Result<()>) -> InteractiveExit {
         InteractiveExit {

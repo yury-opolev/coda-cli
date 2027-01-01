@@ -474,6 +474,7 @@ impl App {
             ),
             (RestartKind::Reload, None) => {}
             (RestartKind::Resume, _) => {
+                self.remote.is_resumed = true;
                 let escaped = coda_render::text::sanitize(session_id);
                 self.notice(format!("Resumed session {escaped}."), NoticeLevel::Info);
             }

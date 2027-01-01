@@ -185,6 +185,15 @@
       "availability": "reusable"
     },
     {
+      "method": "session/checkSaved",
+      "paramsSchema": null,
+      "resultSchema": "schemas/CheckSavedResult.json",
+      "paramsContract": null,
+      "resultContract": "sharedServerDto",
+      "requiresInitialize": true,
+      "availability": "reusable"
+    },
+    {
       "method": "session/scheduleList",
       "paramsSchema": null,
       "resultSchema": "schemas/ScheduleListResult.json",

@@ -72,6 +72,7 @@ pub(super) fn document() -> Value {
         rpc(m::SET_SYSTEM_PROMPT, Some("SetSystemPromptParams"), Some("SetSystemPromptResult"), C, C),
         rpc(m::SET_SYSTEM_CONTEXT, Some("SetSystemContextParams"), Some("SetSystemContextResult"), S, S),
         rpc(m::SET_NAME, Some("SetSessionNameParams"), Some("SetSessionNameResult"), S, S),
+        rpc(m::CHECK_SAVED, None, Some("CheckSavedResult"), S, S),
         rpc(m::SCHEDULE_LIST, None, Some("ScheduleListResult"), C, C),
         rpc(m::SCHEDULE_CREATE, Some("ScheduleCreateParams"), Some("ScheduledTask"), C, C),
         rpc(m::SCHEDULE_DELETE, Some("ScheduleDeleteParams"), Some("OkResult"), C, C),

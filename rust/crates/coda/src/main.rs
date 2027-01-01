@@ -426,6 +426,7 @@ fn main() -> Result<()> {
                     std::process::exit(STARTUP_CANCELLED_EXIT);
                 }
             }
+            coda_tui::exit::end_runtime(runtime);
             ctx.record(coda_diagnostics::Event::EntrypointCompleted {
                 exit_code: if result.is_ok() { 0 } else { 1 },
             });

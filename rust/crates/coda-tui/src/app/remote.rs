@@ -6,6 +6,7 @@
 //! requests and the state of the approvals are compared there too, so no way to change them can
 //! be forgotten.
 
+mod again;
 mod commands;
 mod gate;
 mod names;
@@ -24,11 +25,14 @@ use tokio::sync::mpsc;
 
 use super::{image, App};
 use gate::Gate;
+pub(in crate::app) use again::resumes;
+use again::Otherwise;
 pub(in crate::app) use names::named_by;
 use names::Untold;
 use news::News;
 use crate::api::view::{parse_state_frame, Frame};
 use crate::remote::history::{missed, newest, text_key, FromChat, Missed};
+use crate::remote::kept::Change;
 use crate::remote::link::{Link, LinkEvent, Origin, RemotePrompt, State};
 use coda_client::Connection;
 use coda_proto::mcp::{McpAttachResult, McpAttachedServer};
@@ -67,6 +71,12 @@ enum Happened {
     /// A time is up: the step after this looks again.
     Look,
     Computer { job: commands::Job, server: String, result: Result<Computer, Refusal> },
+    /// Whether the session of before was connected.
+    Looked(again::Looked),
+    /// A change of the list of the sessions that connect again.
+    Saved { change: Change, result: Result<bool, String> },
+    /// Whether another window went on with the session.
+    Checked { check: u64, result: Result<bool, String> },
     /// Whether the engine took the tools.
     Tools(Result<McpAttachResult, String>),
     /// The computer waits until its user approves the key with this thumbprint.
@@ -92,6 +102,19 @@ enum Phase {
 struct Active {
     run: u64,
     session: String,
+    server: String,
+    /// It is in the list of the sessions that connect again.
+    is_kept: bool,
+    /// It is online, and nobody knows yet whether it may have the chat.
+    is_unsure: bool,
+    /// Counts the checks of that: only the last one is used.
+    checks: u64,
+    /// How many of them in a row had no answer.
+    failed_checks: u8,
+    /// The next one is due then, and nothing of the chat begins before it.
+    check_at: Option<Instant>,
+    /// The bridge asked for the history meanwhile.
+    history: Option<(Option<String>, usize, Responder)>,
     link: Link,
     state: State,
     phase: Phase,
@@ -262,6 +285,8 @@ pub(in crate::app) struct Remote {
     tasks: BTreeSet<String>,
     /// A command about the computer runs.
     job: Option<commands::Job>,
+    /// The last `/remote-clean` took its sessions out of the list.
+    has_forgotten: bool,
     /// The address of a new connection, to be kept.
     new_server: Option<String>,
     /// To the task that gives the engine its tools and takes them away.
@@ -270,6 +295,23 @@ pub(in crate::app) struct Remote {
     restarts: u32,
     /// The session whose bridge is started again next.
     again: Option<String>,
+    /// Not before this.
+    again_at: Option<Instant>,
+    /// The user opened a session of before, and nobody looked yet whether it was connected.
+    pub(in crate::app) is_resumed: bool,
+    /// The session of before that connects again, until it did.
+    comes_back: Option<again::ComesBack>,
+    looked: Option<again::Looked>,
+    /// Counts them: only the last one is used.
+    looks: u64,
+    /// The server of the connection whose bridge is started again.
+    again_server: Option<String>,
+    /// The connection whose bridge is started again was in the list. What was taken out since stays out.
+    was_kept: bool,
+    /// To the list of the sessions that connect again.
+    saves: Option<again::Saves>,
+    /// The user read that the list cannot be written.
+    is_loss_told: bool,
 }
 
 impl Default for Remote {
@@ -309,10 +351,20 @@ impl Default for Remote {
             is_update_told: false,
             tasks: BTreeSet::new(),
             job: None,
+            has_forgotten: false,
             new_server: None,
             tool_changes: None,
             restarts: 0,
             again: None,
+            again_at: None,
+            is_resumed: false,
+            comes_back: None,
+            looked: None,
+            looks: 0,
+            again_server: None,
+            was_kept: false,
+            saves: None,
+            is_loss_told: false,
         }
     }
 }
@@ -417,8 +469,16 @@ fn decision(prompt: &PendingPrompt, answer: &Value) -> Option<(bool, Option<Stri
 
 impl App {
     /// This session is a chat from now on.
-    fn remote_begins(&mut self, link: Link, mut events: mpsc::UnboundedReceiver<LinkEvent>, takes_tools: bool) {
+    fn remote_begins(
+        &mut self,
+        link: Link,
+        mut events: mpsc::UnboundedReceiver<LinkEvent>,
+        server: String,
+        takes_tools: bool,
+    ) {
         self.remote.runs += 1;
+        let was_kept = self.remote.was_kept;
+        self.remote_tries_no_more();
         let (run, tx) = (self.remote.runs, self.remote.tx.clone());
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
@@ -430,6 +490,13 @@ impl App {
             run,
             is_known: self.remote.chats.contains(&session).then_some(true),
             session,
+            server,
+            is_kept: was_kept,
+            is_unsure: false,
+            checks: 0,
+            failed_checks: 0,
+            check_at: None,
+            history: None,
             link,
             state: State::Connecting,
             phase: Phase::Before,
@@ -457,7 +524,7 @@ impl App {
     /// The session goes on in the terminal only.
     fn remote_ends(&mut self) {
         self.remote_stops();
-        self.remote.again = None;
+        self.remote_tries_no_more();
         self.remote_shows();
     }
 
@@ -470,6 +537,7 @@ impl App {
     fn remote_status(&self) -> Option<&'static str> {
         Some(match self.remote.active.as_ref()?.state {
             State::Connecting => "remote: connecting",
+            State::Online if self.remote.active.as_ref()?.is_unsure => "remote: connecting",
             State::Online => "remote: online",
             State::Offline => "remote: offline (retrying)",
         })
@@ -675,6 +743,7 @@ impl App {
     fn remote_stops(&mut self) -> Option<Active> {
         self.remote_loses_requests();
         self.remote.gate = Gate::default();
+        self.remote.comes_back = None;
         let active = self.remote.active.take()?;
         if active.tools.is_some() {
             self.remote_changes_tools(0, None);
@@ -710,6 +779,13 @@ impl App {
         if let Happened::Approve(thumbprint) = &event.what {
             return self.on_remote_approval(thumbprint);
         }
+        if let Happened::Looked(looked) = event.what {
+            self.remote.looked = Some(looked);
+            return;
+        }
+        if let Happened::Saved { change, result } = event.what {
+            return self.on_remote_saved(&change, result);
+        }
         let Some(active) = self.remote.active.as_mut().filter(|active| active.run == event.run) else {
             return;
         };
@@ -717,8 +793,13 @@ impl App {
             Happened::Newest(id) => active.link.entry(&id),
             Happened::Read { read, missed, responder } => self.remote_catches_up(read, missed, responder),
             Happened::Link(event) => self.on_link_event(event),
+            Happened::Checked { check, result } => self.on_remote_checked(check, result),
             Happened::Tools(result) => self.remote_has_tools(result),
-            Happened::Look | Happened::Approve(_) | Happened::Computer { .. } => {}
+            Happened::Look
+            | Happened::Looked(_)
+            | Happened::Saved { .. }
+            | Happened::Approve(_)
+            | Happened::Computer { .. } => {}
         }
     }
 
@@ -727,8 +808,13 @@ impl App {
         match event {
             LinkEvent::State { state, .. } => {
                 active.state = state;
-                if state == State::Online {
-                    self.remote.chats.insert(active.session.clone());
+                match state {
+                    State::Online => {
+                        self.remote.chats.insert(active.session.clone());
+                        self.remote_checks();
+                    }
+                    State::Offline => self.remote_is_away(),
+                    State::Connecting => {}
                 }
                 self.remote_shows();
             }
@@ -755,6 +841,13 @@ impl App {
                 }
             }
             LinkEvent::GetState(responder) => responder.respond(json!({ "model": self.state.model })),
+            LinkEvent::History { after, limit, responder } if active.is_unsure => {
+                active.history = Some((after, limit, responder));
+                // What happens now comes after the history, or is in it.
+                if !matches!(active.phase, Phase::Reading(_)) {
+                    active.phase = Phase::Reading(Vec::new());
+                }
+            }
             LinkEvent::History { after, limit, responder } => self.remote_reads(after, limit, responder),
             LinkEvent::Tools(_) if !active.takes_tools => {}
             LinkEvent::Tools(tools) => {
@@ -763,20 +856,37 @@ impl App {
             }
             LinkEvent::Ended { code } => {
                 let session = std::mem::take(&mut active.session);
+                let server = std::mem::take(&mut active.server);
+                let was_kept = active.is_kept;
                 self.remote_loses_requests();
                 let gate = std::mem::take(&mut self.remote.gate);
+                let comes_back = self.remote.comes_back.take();
                 self.remote_ends();
+                self.remote.comes_back = comes_back;
+                match code.as_deref() {
+                    Some("computer_disconnected") => {
+                        self.remote_saves(Change::DropServer { server: server.clone(), session: None }, None);
+                    }
+                    Some("session_deleted") => self.remote_saves(Change::Drop { session: session.clone() }, None),
+                    _ => {}
+                }
+                if self.remote_waits_for_its_place(code.as_deref()) {
+                    self.remote.gate = gate;
+                    return;
+                }
                 if code.is_none() && self.remote.restarts > 0 {
                     self.remote.gate = gate;
                     self.remote.restarts -= 1;
                     self.remote.again = Some(session);
+                    self.remote.was_kept = was_kept;
+                    self.remote.again_server = Some(server);
                     return;
                 }
                 let why = code.map_or_else(
                     || "push-agent-bridge stopped, so remote control is off. This session goes on.".to_owned(),
                     |code| bridge::explain(&code),
                 );
-                self.notice(why, NoticeLevel::Warning);
+                self.not_connected(why);
             }
         }
     }
@@ -862,18 +972,37 @@ impl App {
             }
         }
         self.keep_remote_server().await;
-        if let Some(session) = self.remote.again.take() {
-            self.link_session(session, None).await;
+        self.remote_comes_back().await;
+        self.remote_tells_that_it_is_away();
+        if self.remote.again_at.is_none_or(|time| Instant::now() >= time) {
+            self.remote.again_at = None;
+            let again = self.remote.again.take().filter(|session| self.is_this_session(session));
+            // A connection that is there stays.
+            match again.filter(|_| self.remote.active.is_none()) {
+                Some(_) if self.remote.comes_back.is_some() => self.remote_looks(Otherwise::Gone),
+                Some(session) => self.link_session(session, None).await,
+                None => {}
+            }
         }
-        let Some(active) = &self.remote.active else { return self.remote_shows_question() };
+        let Some(active) = &self.remote.active else {
+            self.remote_looks_back(Otherwise::Nothing);
+            return self.remote_shows_question();
+        };
         if self.state.session_id.as_deref() != Some(active.session.as_str()) {
             self.remote_ends();
-            let text = "This is another session now, so remote control is off. Run /remote-control to connect it.";
-            self.notice(text, NoticeLevel::Info);
-            return self.remote_connects_by_itself().await;
+            if !self.remote_looks_back(Otherwise::Switched) {
+                self.remote_is_another_session().await;
+            }
+            return;
+        }
+        self.remote.is_resumed = false;
+        let is_due = active.is_unsure && active.check_at.is_some_and(|time| Instant::now() >= time);
+        if is_due {
+            self.remote_checks();
         }
         while self.remote_may_act() {
-            let Some((key, answer)) = self.remote.active.as_mut().and_then(|active| active.answers.pop_front()) else {
+            let active = self.remote.active.as_mut().filter(|active| !active.is_unsure);
+            let Some((key, answer)) = active.and_then(|active| active.answers.pop_front()) else {
                 break;
             };
             self.take_remote_answer(&key, &answer).await;
@@ -882,9 +1011,19 @@ impl App {
         while self.remote_may_act() && (self.session_rests() || self.state.is_busy()) {
             let rests = self.session_rests();
             let Some(active) = &mut self.remote.active else { break };
-            if !rests && active.not_before.is_some_and(|time| Instant::now() < time) {
+            let is_later = |time: Option<Instant>| time.is_some_and(|time| Instant::now() < time);
+            if active.is_unsure || is_later(active.check_at) || !rests && is_later(active.not_before) {
                 break;
             }
+            if active.prompts.is_empty() {
+                break;
+            }
+            // A text that goes into a running turn replaces nothing.
+            let begins = self.turn.is_none() && !self.remote.outcome_is_due;
+            if begins && !self.remote_may_begin().await {
+                break;
+            }
+            let Some(active) = &mut self.remote.active else { break };
             let Some(prompt) = active.prompts.pop_front() else { break };
             active.not_before = None;
             self.run_remote_prompt(prompt).await;

@@ -1653,6 +1653,7 @@ impl App {
         app.show_history_paging_notice = crate::config::Settings::load(&app.paths)
             .map(|settings| settings.show_history_paging_notice())
             .unwrap_or(false);
+        app.remote.is_resumed = super::remote::resumes(intent);
 
         if let Some(source) = forked_from {
             let escaped = coda_render::text::sanitize(&source);

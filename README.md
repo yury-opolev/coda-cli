@@ -562,7 +562,8 @@ You need a push-messenger server that has computers turned on, and its program `
   the phone cannot change the permission mode.
 - **With approvals off** (`bypassPermissions` or a goal), whoever controls your push-messenger account
   can run commands on this computer. `/remote-control` connects at once and warns you with one line. Such a
-  session never connects by itself. A goal counts until you clear it with `/goal`, also when it was reached.
+  session connects by itself only when you resume it and it [was connected before](#a-resumed-session-connects-again).
+  A goal counts until you clear it with `/goal`, also when it was reached.
 - **`/remote-control` never changes the permission mode** of the session. In a connected session it shows the
   name, your own mode and what happens with requests of your other sessions.
 - **Your connected sessions see each other** and can write to each other. Nothing is restarted. Your sessions
@@ -579,8 +580,53 @@ You need a push-messenger server that has computers turned on, and its program `
   sessions, set `remote.tools` to `false`.
 - **After `--code`,** Coda shows the key of this computer. Approve it in push-messenger within ten minutes,
   and only when the same key is there.
-- After `coda --resume <id>`, `/remote-control` gives the same chat again, with what it missed. A fork
+- **A resumed session connects again** when it was connected, to the same chat, with what it missed. A fork
   is a new session with a new chat.
+
+#### A resumed session connects again
+
+A session that was connected when Coda closed connects again when you resume it: with `coda --continue`,
+`coda --resume <id>`, or `/resume` in Coda. This holds with approvals off too. Coda starts as always and does not wait
+for it. Then one line tells you:
+
+```
+Connected to push-messenger again. Session requests: automatic. Run /remote-control off to disconnect.
+```
+
+- **With approvals off** the same line also warns you, as `/remote-control` does.
+- **Coda remembers it** after the session was online, also when Coda or the computer crashed, when the network was
+  away, and when you went to another session with `/resume`.
+- **Coda forgets it** with `/remote-control off` and `/remote-clean`, and when the server says that the computer was
+  disconnected or that the chat was deleted. When you delete a chat in push-messenger while its session is closed,
+  Coda does not learn that, and the session gets a new chat. Run `/remote-control off` in it to end that.
+- **When `/remote-clean` fails,** the computer stays connected, but Coda has forgotten its sessions. They do not come
+  back by themselves.
+- **When Coda says "Remote control is off", that is saved.** When it cannot be saved, Coda tells you that the session
+  may connect again, and names the file.
+- **Only the connection is remembered.** `--session-requests` is `auto` again, and the permission mode is the one of the
+  command line.
+- **A new session and a fork never connect in this way,** and neither do `coda run` and `coda serve`.
+- **When it does not work,** one line says why. No browser opens, and Coda asks nothing. The next time you resume the
+  session, Coda tries again. When only the network is away, it goes on trying. It tells
+  you so after eight seconds, because the server often needs a moment.
+- **The same session in two windows:** the first one keeps the chat. The second one goes on trying for about two minutes
+  and tells you once. When you close the first one meanwhile, the second one gets the chat. Else it says at the end
+  that the session is already open in another terminal.
+- **`/remote-control off` ends the connection of its own window.** A window of the same session that waits stops trying
+  too, and one line says so. The same holds after `/remote-clean`, and when you set up another server. A window that is
+  connected already stays connected: type `off` there.
+- **No work of the first window is lost to the chat.** When the session went on there, the second window has an older
+  history and does not connect. One line gives you the command: `/resume <id>` loads the session again. Coda looks at
+  this at each connection and before each text of the chat that starts a turn. When the session went on elsewhere, that
+  text is not run, and the window disconnects. When Coda cannot find it out, it takes nothing from the chat and looks
+  again for about a minute. It does not stop you from typing in an older window: the
+  next turn there still replaces what the other window added.
+- **After a crash** push-messenger can hold the session for up to 90 seconds. Coda goes on trying in the same way and
+  then connects, also after `/remote-control`. The time without a network does not count. `/remote-control off`, another
+  session and closing Coda end that at once.
+- **Only your own profile decides:** the list is in `~/.coda/remote-sessions.json`. An entry counts for one session, one
+  server and one folder, so a session file or a project from somebody else connects nothing. Coda keeps the last 200
+  sessions. One that is gone leaves the list 30 days after its last connection.
 
 #### The name of a session
 
@@ -618,7 +664,9 @@ storage. A project file can set none of this:
 { "remote": { "server": "https://chat.example.com", "bridgePath": "C:\\tools\\push-agent-bridge.exe", "autoConnect": false, "tools": true } }
 ```
 
-`autoConnect` connects each new session by itself, except while approvals are off. `"tools": false` counts from
+`autoConnect` connects each session by itself when Coda starts, except while approvals are off. One exception: a session
+that it connected once counts as connected, so it [comes back when you resume it](#a-resumed-session-connects-again), also
+with `--yolo`. `/remote-control off` ends that. `"tools": false` counts from
 the next `/remote-control`. The session is then still a chat, but it does not see your other sessions.
 
 #### Requests of your other sessions

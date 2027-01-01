@@ -505,6 +505,11 @@ pub trait ServeBackend: Send + Sync {
     ) -> Result<Value, RpcError> {
         Err(RpcError::method_not_found("session/setName"))
     }
+    /// Whether another engine saved the session meanwhile. Defaults to "method not found" so older
+    /// backends stay valid.
+    async fn session_check_saved(&self) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("session/checkSaved"))
+    }
     async fn model_reasoning_capability(&self) -> Result<Value, RpcError>;
     /// The active model's context tiers and its requested/effective tier.
     /// Defaults to "method not found" so backends predating tiers stay valid.
@@ -761,6 +766,7 @@ pub async fn dispatch(
         }
         "session/setSystemContext" => backend.session_set_system_context(required(params)?).await,
         "session/setName" => backend.session_set_name(required(params)?).await,
+        "session/checkSaved" => backend.session_check_saved().await,
         "model/reasoningCapability" => backend.model_reasoning_capability().await,
         "model/contextCapability" => backend.model_context_capability().await,
         "session/setContextTier" => backend.session_set_context_tier(optional(params)).await,
@@ -918,6 +924,9 @@ mod tests {
             _p: coda_proto::requests::SetSystemContextParams,
         ) -> Result<Value, RpcError> {
             Ok(json!({ "ok": true, "keys": [] }))
+        }
+        async fn session_check_saved(&self) -> Result<Value, RpcError> {
+            Ok(json!({ "changedElsewhere": false }))
         }
         async fn session_set_name(
             &self,
@@ -1176,6 +1185,9 @@ mod tests {
             p: coda_proto::requests::SetSystemContextParams,
         ) -> Result<Value, RpcError> {
             self.0.session_set_system_context(p).await
+        }
+        async fn session_check_saved(&self) -> Result<Value, RpcError> {
+            self.0.session_check_saved().await
         }
         async fn session_set_name(
             &self,

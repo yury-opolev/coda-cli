@@ -37,7 +37,7 @@ impl Chat {
         let (our_input, their_output) = duplex(1 << 16);
         let (our_output, their_input) = duplex(1 << 16);
         let (link, events) = Link::over(our_input, our_output, &hello);
-        self.harness.app.remote_begins(link, events, true);
+        self.harness.app.remote_begins(link, events, SERVER.into(), true);
         (self.bridge, self.inbound, _) = connect(their_input, their_output);
         let Inbound::Request { params, responder, .. } = self.told().await else { panic!("no hello") };
         responder.respond(greeting);

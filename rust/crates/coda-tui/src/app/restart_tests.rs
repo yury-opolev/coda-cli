@@ -515,6 +515,7 @@ async fn resume_uses_the_same_non_blocking_flow() {
     let info = notices_at(app, NoticeLevel::Info).join("\n");
     assert!(info.contains("Resumed session other."), "{info}");
     assert!(outputs(app).is_empty(), "a resume does not list plugins");
+    assert!(app.remote.is_resumed, "it connects again when it was connected");
 }
 
 #[cfg(windows)]
