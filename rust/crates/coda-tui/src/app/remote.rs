@@ -11,7 +11,7 @@ mod gate;
 mod names;
 mod news;
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use coda_client::Responder;
@@ -141,16 +141,19 @@ struct Lent {
     to: &'static str,
 }
 
-/// Whom a turn works for. The default is the person.
+/// Whom a turn or a task works for.
+///
+/// The default is a turn that the engine began by itself, or one whose beginning nobody saw: it earns
+/// nothing. Only a prompt of the person and a text of another session make one that earns.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct WorksFor {
-    /// Another agent, as the person reads it; `None`: the person.
+    /// Another agent, as the person reads it; `None`: the person, or nobody knows.
     who: Option<String>,
     /// The sessions behind it. What goes back to one of them answers it, and earns no free text.
     behind: BTreeSet<String>,
-    /// It got a text of a schedule. Nobody knows who wanted that one, so no message of the turn earns a free
-    /// text.
-    is_scheduled: bool,
+    /// Where it came from is known, also of all that it got since. Then a message to a session earns one free
+    /// text of it.
+    earns: bool,
 }
 
 /// A text of another agent on its way into a turn.
@@ -162,6 +165,10 @@ struct Joins {
 }
 
 impl WorksFor {
+    fn begun_by_a_known_one() -> Self {
+        Self { earns: true, ..Self::default() }
+    }
+
     /// The model got a text in this turn. An answer adds nobody to the person's own turn but the sessions
     /// that it was fetched for.
     fn add(&mut self, text: Joins) {
@@ -177,6 +184,7 @@ impl WorksFor {
     fn join(&mut self, other: &Self) {
         self.behind.extend(other.behind.iter().cloned());
         self.who = other.who.clone().or(self.who.take());
+        self.earns &= other.earns;
     }
 }
 
@@ -188,8 +196,6 @@ struct Visit {
     works_for: WorksFor,
     /// One of the texts is from another session of the user.
     is_session: bool,
-    /// Tasks that ran before and have nothing to do with it.
-    before: BTreeSet<String>,
     /// A task began meanwhile.
     had_tasks: bool,
     quiet_since: Option<Instant>,
@@ -217,6 +223,8 @@ pub(in crate::app) struct Remote {
     visit: Option<Visit>,
     /// Whom the turn that runs works for; between turns, whom the next one of the engine's own would.
     works_for: WorksFor,
+    /// For whom each task works, by its number, also after its end.
+    owners: HashMap<String, WorksFor>,
     /// Texts in the engine's queue that the model did not read yet.
     unread: Vec<(String, Joins)>,
     gate: Gate,
@@ -282,6 +290,7 @@ impl Default for Remote {
             from_chat: FromChat::new(),
             visit: None,
             works_for: WorksFor::default(),
+            owners: HashMap::new(),
             unread: Vec::new(),
             gate: Gate::default(),
             came: 0,
@@ -474,16 +483,17 @@ impl App {
             let ids = params.and_then(|params| params["messageIds"].as_array()).cloned().unwrap_or_default();
             self.model_read(|id| ids.iter().any(|read| read == id));
         }
+        if method == event_method::TURN_ENDED {
+            // The engine can begin one of its own before anybody here sees that it rests.
+            self.remote.works_for.earns = false;
+        }
         if method == event_method::AGENT_MESSAGE_DELIVERED {
             let items = params.and_then(|params| params["items"].as_array()).into_iter().flatten();
             for item in items {
-                self.remote.works_for.is_scheduled |= item["source"] == "scheduledTask";
-                if let Some(task) = item["taskId"].as_str() {
-                    self.task_reports(task);
-                }
+                let owner = item["taskId"].as_str().and_then(|task| self.remote.owners.get(task));
+                self.remote.works_for.join(&owner.cloned().unwrap_or_default());
             }
         }
-        self.remote_sees_messages(method, params);
         let Some(active) = &mut self.remote.active else { return };
         let frame = Frame::new(method, params.cloned());
         let engine = frame.params.get("engineInstanceId").and_then(Value::as_str);
@@ -496,11 +506,13 @@ impl App {
             let has_hole = active.last_seen >= 0 && frame.seq > active.last_seen + 1;
             active.last_seen = active.last_seen.max(frame.seq);
             if has_hole {
-                // It can have told that the model read a text.
+                // It can have told that the model read a text, and of what.
+                self.remote.works_for.earns = false;
                 self.model_read(|_| true);
                 self.remote_note("Something got lost here. The terminal shows all of it.");
             }
         }
+        self.remote_sees_messages(method, params);
         let is_for_the_chat =
             !frame.method.starts_with("event/thinking") && parse_state_frame(&frame.method, &frame.params).is_none();
         if is_for_the_chat {
@@ -516,27 +528,23 @@ impl App {
         let Some(task) = params.and_then(|params| params.get("taskId")).and_then(Value::as_str) else { return };
         if has_begun {
             self.remote.tasks.insert(task.to_owned());
-            let owner = params.and_then(|params| params.get("ownerTaskId")).and_then(Value::as_str);
-            let is_the_persons = self.remote.works_for.who.is_none();
-            if let Some(visit) = &mut self.remote.visit {
-                if owner.map_or(is_the_persons, |owner| visit.before.contains(owner)) {
-                    visit.before.insert(task.to_owned());
-                } else {
-                    visit.before.remove(task);
-                    visit.had_tasks = true;
-                }
+            let text = |key: &str| params.and_then(|params| params.get(key)).and_then(Value::as_str);
+            let works_for = match text("ownerTaskId") {
+                Some(owner) => self.remote.owners.get(owner).cloned().unwrap_or_default(),
+                // It belongs to no turn, whenever it begins.
+                None if text("kind") == Some("scheduled") => WorksFor::default(),
+                None => self.remote.works_for.clone(),
+            };
+            if let Some(visit) = self.remote.visit.as_mut().filter(|_| works_for.who.is_some()) {
+                visit.had_tasks = true;
             }
+            self.remote.owners.insert(task.to_owned(), works_for);
         } else {
             self.remote.tasks.remove(task);
-            // Its result goes into the turn that runs, now or a moment later.
-            self.task_reports(task);
-        }
-    }
-
-    /// The turn gets something from `task`. When another agent is behind the task, it is behind the turn now.
-    fn task_reports(&mut self, task: &str) {
-        if let Some(visit) = self.remote.visit.as_ref().filter(|visit| !visit.before.contains(task)) {
-            self.remote.works_for.join(&visit.works_for);
+            // The turn can read the result before it is delivered. Of a run of a schedule it gets nothing.
+            if let Some(owner) = self.remote.owners.get(task).filter(|owner| owner.who.is_some()) {
+                self.remote.works_for.join(owner);
+            }
         }
     }
 
@@ -571,7 +579,7 @@ impl App {
                 self.remote.was_busy = true;
                 let origin = self.remote.writer.take().unwrap_or(Origin::Terminal);
                 if matches!(event, UiEvent::Submitted { .. }) && origin != Origin::Agent {
-                    self.remote.works_for = WorksFor::default();
+                    self.remote.works_for = WorksFor::begun_by_a_known_one();
                 }
                 self.remote.tell(Held::Prompt(origin, text.clone()));
             }
@@ -609,6 +617,7 @@ impl App {
         self.remote.goal_is_ending = false;
         self.remote.news.is_forgotten();
         self.remote.tasks.clear();
+        self.remote.owners.clear();
         let Some(active) = &mut self.remote.active else { return };
         active.last_seen = -1;
         match &mut active.phase {
@@ -839,10 +848,8 @@ impl App {
             self.remote.steered.clear();
             self.remote_rests().await;
             self.remote.unread.clear();
-            // A text of a schedule can come before the engine says that its turn began.
-            let is_scheduled = self.remote.works_for.is_scheduled && !had_a_turn;
-            let works_for = self.remote.visit.as_ref().map(|visit| visit.works_for.clone()).unwrap_or_default();
-            self.remote.works_for = WorksFor { is_scheduled, ..works_for };
+            // The next turn is the engine's own until somebody begins one. That of a visit earns nothing too.
+            self.remote.works_for = self.remote.visit.as_ref().map(|visit| visit.works_for.clone()).unwrap_or_default();
             self.tell_the_model(had_a_turn).await;
         } else {
             self.remote.was_busy = true;
@@ -1001,7 +1008,8 @@ impl App {
                 self.apply(UiEvent::Submitted { text: shown });
                 if let Some(text) = joins {
                     // The first text of a turn: also an answer makes it a turn for its session.
-                    self.remote.works_for = WorksFor::default();
+                    let is_session = text.session.is_some();
+                    self.remote.works_for = WorksFor { earns: is_session, ..WorksFor::default() };
                     self.remote_works_for(Joins { is_answer: false, ..text });
                 }
                 self.turn = Some(turn);
@@ -1123,17 +1131,17 @@ impl App {
         }
     }
 
-    /// The visit, while one of its tasks runs.
-    fn visit_with_a_task(&self) -> Option<&Visit> {
-        let visit = self.remote.visit.as_ref()?;
-        self.remote.tasks.iter().any(|task| !visit.before.contains(task)).then_some(visit)
+    /// For whom the tasks work that run for another agent.
+    fn visiting_tasks(&self) -> impl Iterator<Item = &WorksFor> {
+        let owners = self.remote.tasks.iter().filter_map(|task| self.remote.owners.get(task));
+        owners.filter(|owner| owner.who.is_some())
     }
 
     /// For whom the engine asks for its decision; `None`: for the person. What asks in the background while a
     /// task of another agent runs counts as asked by that task.
     fn asks_for(&self) -> Option<&str> {
         use crate::api::requests::Asker;
-        let of_task = self.visit_with_a_task().and_then(|visit| visit.works_for.who.as_deref());
+        let of_task = self.visiting_tasks().find_map(|owner| owner.who.as_deref());
         let of_turn = self.remote.works_for.who.as_deref();
         match self.pending.current().map_or(Asker::Unknown, |request| request.asker) {
             Asker::Background => of_task,
@@ -1145,12 +1153,10 @@ impl App {
 
     /// The engine works on the text of another agent from now on.
     fn begin_visit(&mut self, is_session: bool) {
-        let before = &self.remote.tasks;
         let visit = self.remote.visit.get_or_insert_with(|| Visit {
             lent: None,
             works_for: WorksFor::default(),
             is_session,
-            before: before.clone(),
             had_tasks: false,
             quiet_since: None,
         });
@@ -1178,8 +1184,9 @@ impl App {
     /// reports.
     async fn give_the_mode_back(&mut self) {
         let may_act = self.remote_may_act();
+        let has_a_task = self.visiting_tasks().next().is_some();
         let Some(visit) = &mut self.remote.visit else { return };
-        if self.remote.tasks.iter().any(|task| !visit.before.contains(task)) {
+        if has_a_task {
             visit.quiet_since = None;
             return;
         }

@@ -146,7 +146,42 @@ impl Chat {
     fn work(&self) -> Vec<String> {
         let engine = self.engine.lock().unwrap();
         let texts = engine.iter().filter(|(method, _)| ["session/prompt", "session/steer"].contains(&method.as_str()));
-        texts.map(|(_, params)| params["text"].as_str().unwrap().to_owned()).collect()
+        let texts = texts.map(|(_, params)| params["text"].as_str().unwrap().to_owned());
+        texts.filter(|text| text != ERRAND).collect()
+    }
+
+    /// In a turn of the person the model writes these messages.
+    async fn is_sent_to(&mut self, messages: &[(&str, &str)]) {
+        self.harness.app.submit_text(ERRAND.into(), 0).await;
+        for (call, to) in messages {
+            self.sent(call, to);
+        }
+        self.next_turn().await;
+    }
+
+    /// The engine begins a turn by itself.
+    async fn engine_begins(&mut self) {
+        self.harness.app.apply(UiEvent::CoreLifecycle(coda_proto::state::EngineLifecycle::Busy));
+        self.steps().await;
+        assert!(self.harness.app.state.is_busy());
+    }
+
+    async fn engine_ends(&mut self) {
+        self.harness.app.apply(UiEvent::CoreLifecycle(coda_proto::state::EngineLifecycle::Ready));
+        self.steps().await;
+        assert!(!self.harness.app.state.is_busy());
+    }
+
+    /// The running turn gets a text of `task`.
+    fn delivers(&mut self, source: &str, task: &str) {
+        let item = json!({ "id": "1", "seq": 1, "label": "x", "source": source, "taskId": task });
+        let params = json!({ "turnId": "t9", "items": [item], "engineInstanceId": "e1" });
+        self.harness.app.remote_passes("event/agentMessageDelivered", Some(&params));
+    }
+
+    fn starts(&mut self, kind: &str, task: &str, owner: Option<&str>) {
+        let params = json!({ "taskId": task, "kind": kind, "ownerTaskId": owner, "engineInstanceId": "e1" });
+        self.harness.app.remote_passes("event/taskStarted", Some(&params));
     }
 
     fn modes(&self) -> Vec<String> {
@@ -177,6 +212,9 @@ impl Chat {
         self.wrote(call, to, json!({ "code": "done", "detail": "sent" }), false);
     }
 }
+
+/// What the person wants in a turn that is only there to send messages.
+const ERRAND: &str = "an errand";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Wanted {
@@ -349,7 +387,7 @@ async fn the_next_text_after_a_message_is_the_answer_and_the_second_is_a_request
         let mut chat = live(mode).await;
         chat.has_tools().await;
         chat.command(&format!("--session-requests {value}")).await;
-        chat.sent("c1", "@Shop");
+        chat.is_sent_to(&[("c1", "@Shop")]).await;
         // A text of a third session is not the answer.
         let _third = chat.gets("p0", "me too", session("mail", "Mail", true)).await;
         let _answer = chat.gets("p1", "the answer", shop(false)).await;
@@ -366,9 +404,7 @@ async fn the_next_text_after_a_message_is_the_answer_and_the_second_is_a_request
 async fn several_messages_get_one_answer() {
     let mut chat = live(YOLO).await;
     chat.has_tools().await;
-    for call in ["c1", "c2", "c3", "c4", "c5"] {
-        chat.sent(call, "@shop");
-    }
+    chat.is_sent_to(&["c1", "c2", "c3", "c4", "c5"].map(|call| (call, "@shop"))).await;
     let mut answers = Vec::new();
     for id in ["p1", "p2", "p3"] {
         answers.push(chat.gets(id, id, shop(false)).await);
@@ -390,7 +426,7 @@ async fn a_message_that_did_not_go_out_or_was_refused_has_no_answer() {
     chat.harness.app.remote_passes("event/toolCall", Some(&other));
     let other = json!({ "toolName": "mcp__other_send_message", "content": "{\"code\":\"done\"}", "callId": "c4" });
     chat.harness.app.remote_passes("event/toolResult", Some(&other));
-    chat.sent("c5", "@shop");
+    chat.is_sent_to(&[("c5", "@shop")]).await;
     let refused = json!({ "handle": "shop", "title": "Shop", "state": "refused" });
     chat.bridge.notify("attach/delivery", Some(refused)).unwrap();
     chat.drain().await;
@@ -689,7 +725,7 @@ async fn rights_go_by_the_handle_of_a_session_and_never_by_its_title() {
         // The answer to a message.
         let mut chat = live(YOLO).await;
         chat.has_tools().await;
-        chat.sent("c1", "@shop");
+        chat.is_sent_to(&[("c1", "@shop")]).await;
         let _other = chat.gets("p1", "one", other.clone()).await;
         assert!(chat.work().is_empty(), "{other}");
         let _answer = chat.gets("p2", "two", shop(false)).await;
@@ -698,9 +734,10 @@ async fn rights_go_by_the_handle_of_a_session_and_never_by_its_title() {
     // The handle alone is not enough: it must be a session of the person.
     let mut chat = live(YOLO).await;
     chat.has_tools().await;
-    chat.sent("c1", "@shop");
+    chat.is_sent_to(&[("c1", "@shop")]).await;
     let _first = chat.gets("p1", "one", shop(false)).await;
-    chat.sent("c2", "@shop");
+    chat.next_turn().await;
+    chat.is_sent_to(&[("c2", "@shop")]).await;
     let agent = json!({ "handle": "shop", "title": "Shop", "isSession": false });
     let refused = chat.gets("p2", "two", agent).await;
     assert!(refused.await.unwrap().is_err());
@@ -1272,9 +1309,7 @@ async fn after_bad_news_nothing_of_that_session_passes_as_an_answer() {
         chat.has_tools().await;
         chat.command("--session-requests refuse").await;
         // The bridge tells only of the last message.
-        chat.sent("c1", "@shop");
-        chat.sent("c2", "@shop");
-        chat.sent("c3", "@mail");
+        chat.is_sent_to(&[("c1", "@shop"), ("c2", "@shop"), ("c3", "@mail")]).await;
         chat.news_of("@Shop", "Shop", state).await;
         let _new = chat.gets("p1", "a new request", shop(true)).await;
         assert!(chat.work().is_empty(), "{state}");
@@ -1287,9 +1322,9 @@ async fn after_bad_news_nothing_of_that_session_passes_as_an_answer() {
 async fn no_answer_is_expected_after_a_disconnect() {
     let mut chat = live(YOLO).await;
     chat.has_tools().await;
-    chat.sent("c1", "@shop");
+    chat.is_sent_to(&[("c1", "@shop")]).await;
     chat.harness.app.cmd_remote_control("off").await;
-    chat.sent("c2", "@shop");
+    chat.is_sent_to(&[("c2", "@shop")]).await;
     comes_back(&mut chat).await;
     let _new = chat.gets("p1", "a new request", shop(false)).await;
     assert!(chat.work().is_empty() && chat.question().is_some());
@@ -1576,7 +1611,7 @@ async fn a_request_that_crosses_a_message_passes_once_and_opens_no_door() {
     let mut chat = live(YOLO).await;
     chat.has_tools().await;
     chat.command("--session-requests refuse").await;
-    chat.sent("c1", "@shop");
+    chat.is_sent_to(&[("c1", "@shop")]).await;
     // Coda cannot know that this is no answer.
     let _crossing = chat.gets("p1", "a request", shop(false)).await;
     assert_eq!(chat.work(), ["a request"]);
@@ -2427,4 +2462,119 @@ async fn a_digit_without_a_row_is_typing() {
         assert_eq!(chat.harness.app.composer.text(), if is_typing { digit.to_string() } else { String::new() });
         assert_eq!(chat.dialog().is_none(), is_typing, "{digit}");
     }
+}
+
+/// A turn whose message to the shop must earn nothing.
+#[derive(Debug, Clone, Copy)]
+enum NotKnown {
+    /// A schedule started a subagent, and the engine begins a turn when that one ends.
+    AfterASchedule,
+    /// The same report comes into a turn of the person.
+    IntoTheirTurn,
+    /// A run of the schedule and its own subagent write to the main agent.
+    OfARun,
+    /// A task that was there before this engine, or whose start got lost.
+    Resumed,
+    /// The engine began it, and nobody knows why.
+    NoPrompt,
+    /// It began so soon after the person's turn that nobody here saw a rest.
+    NoRest,
+    /// No turn runs at all.
+    NoTurn,
+}
+
+#[tokio::test]
+async fn a_turn_that_nobody_known_began_earns_nothing() {
+    use NotKnown::*;
+    for case in [AfterASchedule, IntoTheirTurn, OfARun, Resumed, NoPrompt, NoRest, NoTurn] {
+        for (value, sender_is_off, later) in
+            [("ask", false, "waiting"), ("refuse", false, "closed"), ("auto", false, "waiting"), ("auto", true, "taken")]
+        {
+            let mut chat = live(YOLO).await;
+            chat.has_tools().await;
+            chat.command(&format!("--session-requests {value}")).await;
+            let persons = |chat: &mut Chat| chat.starts("subagent", "mine", None);
+            match case {
+                AfterASchedule | IntoTheirTurn => {
+                    chat.engine_begins().await;
+                    chat.delivers("scheduledTask", "run-1");
+                    chat.starts("subagent", "child", None);
+                    chat.engine_ends().await;
+                    if matches!(case, AfterASchedule) {
+                        chat.engine_begins().await;
+                    } else {
+                        chat.harness.app.submit_text(ERRAND.into(), 0).await;
+                        persons(&mut chat);
+                    }
+                    chat.task("event/taskCompleted", "child");
+                    chat.delivers("taskCompletion", "child");
+                }
+                OfARun => {
+                    chat.harness.app.submit_text(ERRAND.into(), 0).await;
+                    // It begins during the person's turn, and is not of that turn.
+                    chat.starts("scheduled", "run-1", None);
+                    chat.starts("subagent", "run-1-child", Some("run-1"));
+                    chat.delivers("subagent", "run-1-child");
+                }
+                Resumed => {
+                    chat.harness.app.submit_text(ERRAND.into(), 0).await;
+                    chat.delivers("taskCompletion", "never-seen");
+                }
+                NoPrompt => chat.engine_begins().await,
+                NoRest => {
+                    chat.harness.app.submit_text(ERRAND.into(), 0).await;
+                    let ended = json!({ "turnId": "t1", "engineInstanceId": "e1" });
+                    chat.harness.app.remote_passes("event/turnEnded", Some(&ended));
+                }
+                NoTurn => {}
+            }
+            chat.sent("c1", "@shop");
+            let _next = chat.gets("p1", "do it", shop(sender_is_off)).await;
+            assert_eq!(chat.hears().await.states, told(&[("p1", later)]), "{case:?} {value}");
+            assert_eq!(chat.question().is_some(), later == "waiting", "{case:?} {value}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_late_report_still_counts_for_the_session_behind_the_task() {
+    let mut chat = live(YOLO).await;
+    chat.has_tools().await;
+    let _first = chat.gets("p1", "one", shop(true)).await;
+    chat.task("event/taskStarted", "theirs");
+    chat.next_turn().await;
+    chat.task("event/taskCompleted", "theirs");
+    chat.steps().await;
+    chat.harness.app.remote.visit.as_mut().unwrap().quiet_since = Instant::now().checked_sub(REPORT_WAIT);
+    chat.steps().await;
+    assert!(chat.harness.app.remote.visit.is_none());
+    chat.command("--session-requests refuse").await;
+    chat.harness.app.submit_text("my own".into(), 0).await;
+    chat.delivers("taskCompletion", "theirs");
+    chat.sent("c1", "@shop");
+    let _next = chat.gets("p2", "more", shop(false)).await;
+    assert_eq!(chat.work().len(), 2);
+}
+
+#[tokio::test]
+async fn a_task_of_the_person_leaves_their_turn_as_it_is() {
+    let mut chat = live(YOLO).await;
+    chat.has_tools().await;
+    chat.command("--session-requests refuse").await;
+    chat.harness.app.submit_text("my own".into(), 0).await;
+    chat.starts("subagent", "mine", None);
+    chat.starts("subagent", "its-child", Some("mine"));
+    // A run of a schedule that ends meanwhile tells the turn nothing.
+    chat.starts("scheduled", "run-1", None);
+    chat.task("event/taskCompleted", "run-1");
+    for task in ["its-child", "mine"] {
+        chat.task("event/taskCompleted", task);
+        chat.delivers("taskCompletion", task);
+    }
+    for round in 0..2 {
+        chat.sent(&format!("c{round}"), "@shop");
+        let _answer = chat.gets(&format!("p{round}"), "an answer", shop(false)).await;
+        chat.model_read(&format!("m{}", round + 1));
+    }
+    assert_eq!(chat.work().len(), 3);
 }

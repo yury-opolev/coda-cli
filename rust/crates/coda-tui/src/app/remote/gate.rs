@@ -81,23 +81,24 @@ impl App {
         active.prompts.push_back(prompt);
     }
 
-    /// Sees the messages that the model sent to other sessions, from the engine's events. One that goes to
-    /// a session that the turn works for is an answer itself, or a question back: it earns none. While a task
-    /// of a session runs, nobody can say that a message to it is not of that task, so its answer makes the turn
-    /// work for it.
+    /// Sees the messages that the model sent to other sessions, from the engine's events. In a turn whose
+    /// origin is not known they earn nothing. One that goes to a session that the turn works for is an answer
+    /// itself, or a question back: it earns none. While a task of a session runs, nobody can say that a message
+    /// to it is not of that task, so its answer makes the turn work for it.
     pub(super) fn remote_sees_messages(&mut self, method: &str, params: Option<&Value>) {
         if ![event_method::TOOL_CALL, event_method::TOOL_RESULT].contains(&method) {
             return;
         }
         let Some(tools) = self.remote.active.as_ref().and_then(|active| active.tools.as_ref()) else { return };
         let send_message = format!("mcp__{}_send_message", tools.name);
-        let WorksFor { behind, is_scheduled, .. } = self.remote.works_for.clone();
-        let of_task = self.visit_with_a_task().map(|visit| visit.works_for.behind.clone()).unwrap_or_default();
+        let WorksFor { behind, earns, .. } = self.remote.works_for.clone();
+        let of_task: BTreeSet<_> = self.visiting_tasks().flat_map(|owner| owner.behind.iter().cloned()).collect();
         let gate = &mut self.remote.gate;
         match Event::parse(method, params) {
             Event::ToolCall { tool_name, input_json, correlation } if tool_name == send_message => {
                 let input: Value = serde_json::from_str(&input_json).unwrap_or_default();
-                let to = input["to"].as_str().and_then(plain_handle).filter(|to| to != "owner" && !is_scheduled && !behind.contains(to));
+                let to = input["to"].as_str().and_then(plain_handle);
+                let to = to.filter(|to| earns && to != "owner" && !behind.contains(to));
                 if let (Some(call), Some(to)) = (correlation.call_id, to) {
                     let of_task = of_task.contains(&to).then(|| to.clone());
                     gate.sending.insert(call, (to, behind.into_iter().chain(of_task).collect()));
