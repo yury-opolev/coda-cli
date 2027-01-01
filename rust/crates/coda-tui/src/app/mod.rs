@@ -1595,6 +1595,7 @@ impl App {
                 self.answer_open_prompt(allowed, answer).await;
             }
             SurfaceAction::AnswerSession { key, choice } => self.answer_session(&key, choice),
+            SurfaceAction::PutPromptAside => self.put_prompt_aside(),
             SurfaceAction::TypedOverSession { key, text, then } => {
                 self.remote_was_typed_over(&key, &text, then).await;
             }

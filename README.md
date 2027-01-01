@@ -547,6 +547,12 @@ You need a push-messenger server that has computers turned on, and its program `
 /remote-clean                            disconnect this computer and delete its key
 ```
 
+- **A dialog of the engine never takes your typing.** An approval, a question or a plan opens when the message box is
+  empty and you pressed no key for a second. Until then a line above the box tells of it, and `Ctrl+O` opens it at
+  once. Letters in its first 0.7 seconds, and letters that are no answer, go to the message box. This holds without
+  `/remote-control` too. In your own turns `y` and `Enter` still allow.
+- **In a turn of another session** these dialogs say for whom they ask, and take only the arrows and `Enter`: `Down`
+  chooses, and typing goes to the message box. `Esc` leaves the dialog for later, and the turn goes on waiting.
 - **The first answer counts.** An approval, a question or a plan is open in both places. When the
   connection is lost, it stays open in the terminal.
 - **Text from the phone is text for the model.** A `/` or a `!` at its start does nothing here, and
@@ -658,8 +664,10 @@ or run `/yolo` in it, and then run `/remote-control`.
   mode. No command is asked for.
 - **`/yolo` while a request runs** that you took with approvals on lets it go on without a question for each
   command. One line warns you then.
-- **An answer is no request.** After this session wrote to another one, the next text of that session comes in
-  without a question, also with `refuse`. This counts once for each message.
+- **An answer is no request.** After this session wrote to another one by itself or for you, the next text of that
+  session comes in without a question, also with `refuse`. This counts once for each message. What this session writes
+  to a session while it works on a text of that session earns nothing: it is the answer itself. A question back in
+  that turn earns nothing either, so the reply to it counts as a request.
 - **A session is known by its handle**, never by its title. Two sessions can have the same title, so the question
   and each line show both.
 - **When a message to another session waits or is refused there,** you read one line at once. The model learns it

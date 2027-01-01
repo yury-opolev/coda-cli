@@ -513,6 +513,7 @@ fn runs_locally(action: &SurfaceAction) -> bool {
         SurfaceAction::SaveSettings
         | SurfaceAction::AnswerSession { .. }
         | SurfaceAction::TypedOverSession { .. }
+        | SurfaceAction::PutPromptAside
         | SurfaceAction::PasteIntoPrompt
         | SurfaceAction::CancelAuth
         | SurfaceAction::NewMcpServer

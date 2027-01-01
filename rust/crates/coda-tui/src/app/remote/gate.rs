@@ -12,6 +12,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
 use super::*;
 use crate::remote::requests::{clean, delivery, plain_handle, Choice, Pass, SessionRequests, Shown, CHOICES};
+use crate::surface::prompt::{PromptSurface, PROMPT_KEY};
 use crate::surface::session_request::SessionRequestSurface;
 
 /// So long no key may be pressed before a question opens by itself.
@@ -78,18 +79,21 @@ impl App {
         active.prompts.push_back(prompt);
     }
 
-    /// Counts the messages that the model sent to other sessions, from the engine's events.
+    /// Counts the messages that the model sent to other sessions, from the engine's events. One that goes to
+    /// a session whose text is being worked on is an answer itself, or a question back: it earns none.
     pub(super) fn remote_counts_messages(&mut self, method: &str, params: Option<&Value>) {
         if ![event_method::TOOL_CALL, event_method::TOOL_RESULT].contains(&method) {
             return;
         }
         let Some(tools) = self.remote.active.as_ref().and_then(|active| active.tools.as_ref()) else { return };
         let send_message = format!("mcp__{}_send_message", tools.name);
+        let visit = self.remote.visit.as_ref();
+        let is_writer = |to: &String| visit.is_some_and(|visit| visit.writers.contains(to));
         let gate = &mut self.remote.gate;
         match Event::parse(method, params) {
             Event::ToolCall { tool_name, input_json, correlation } if tool_name == send_message => {
                 let input: Value = serde_json::from_str(&input_json).unwrap_or_default();
-                let to = input["to"].as_str().and_then(plain_handle).filter(|to| to != "owner");
+                let to = input["to"].as_str().and_then(plain_handle).filter(|to| to != "owner" && !is_writer(to));
                 if let (Some(call), Some(to)) = (correlation.call_id, to) {
                     gate.sending.insert(call, to);
                 }
@@ -273,6 +277,8 @@ impl App {
     /// does not take the keyboard from a person who types: until it can open, a line tells of it.
     pub(super) fn remote_shows_question(&mut self) {
         let is_called = std::mem::take(&mut self.remote.is_called);
+        // The engine waits for its decision, so that one comes first.
+        let is_asked = self.show_prompt(is_called);
         let requests = self.remote.active.as_ref().map(|active| &active.requests);
         let waits = |key: &str| {
             requests.is_some_and(|all| all.iter().any(|one| key_of(one) == key && !one.standing.is_aside))
@@ -296,15 +302,63 @@ impl App {
             self.dirty = true;
         }
         let next = self.next_question().map(|prompt| (key_of(prompt), shown(prompt)));
-        if let (Some((key, shown)), true) = (next, self.surfaces.is_empty()) {
+        if let (Some((key, shown)), true) = (next, self.surfaces.is_empty() && !is_asked) {
             if is_called || self.keyboard_rests() {
                 self.surfaces.push(Box::new(SessionRequestSurface::new(key, shown)));
                 self.remote.is_typing = false;
                 self.dirty = true;
             }
         }
-        let line = self.line_about_requests();
+        let line = self.line_about_prompt().or_else(|| self.line_about_requests());
         self.dirty |= self.state.hints.set_standing(line);
+    }
+
+    /// The dialog for the decision that the engine waits for. It opens when nobody types. `false`: there is
+    /// no such decision.
+    pub(in crate::app) fn show_prompt(&mut self, is_called: bool) -> bool {
+        let Some(prompt) = self.state.prompt.clone() else { return false };
+        if self.has_prompt_surface() {
+            return true;
+        }
+        self.remote.is_prompt_aside &= !is_called;
+        if is_called || (!self.remote.is_prompt_aside && self.keyboard_rests()) {
+            let who = self.remote.visit.as_ref().map(|visit| visit.who.as_str());
+            if self.surfaces.push(Box::new(PromptSurface::for_turn_of(who, prompt))) {
+                self.remote.is_typing = false;
+                self.dirty = true;
+            }
+        }
+        true
+    }
+
+    fn has_prompt_surface(&self) -> bool {
+        self.surfaces.any(|surface| surface.as_any().is::<PromptSurface>())
+    }
+
+    /// The engine waits for another decision than before.
+    pub(in crate::app) fn prompt_is_new(&mut self) {
+        self.remote.is_prompt_aside = false;
+        self.show_prompt(false);
+    }
+
+    /// The person answers the dialog later. The engine goes on waiting.
+    pub(in crate::app) fn put_prompt_aside(&mut self) {
+        self.retire_prompt_surface();
+        self.remote.is_prompt_aside = true;
+        self.dirty = true;
+        self.remote_shows_question();
+    }
+
+    /// For the line above the message box, while the dialog is not open.
+    fn line_about_prompt(&self) -> Option<String> {
+        let prompt = self.state.prompt.as_ref().filter(|_| !self.has_prompt_surface())?;
+        let what = match prompt {
+            PendingPrompt::Permission { tool, .. } => format!("asks for permission to use {}", untrusted_line(tool)),
+            PendingPrompt::Question { .. } => "has a question".to_owned(),
+            PendingPrompt::PlanApproval { .. } => "has a plan for you to approve".to_owned(),
+        };
+        let who = self.remote.visit.as_ref().map(|visit| format!(", for {},", visit.who)).unwrap_or_default();
+        Some(format!("Coda{who} {what}. Ctrl+O opens it."))
     }
 
     /// The first request that the person did not put aside. One that comes after such a request of the
@@ -352,6 +406,10 @@ impl App {
 
     /// The person pressed the key for the requests. `false`: none waits.
     pub(in crate::app) fn remote_opens_question(&mut self) -> bool {
+        if self.state.prompt.is_some() && !self.has_prompt_surface() {
+            self.remote.is_called = true;
+            return true;
+        }
         self.surfaces.is_empty() && self.requests_come_back() > 0
     }
 
@@ -361,14 +419,23 @@ impl App {
         let top = self.surfaces.top().and_then(|top| top.as_any().downcast_ref::<SessionRequestSurface>());
         if top.is_some_and(|open| open.key() == key) {
             self.surfaces.pop();
+        } else if key == PROMPT_KEY {
+            self.retire_prompt_surface();
         }
         self.remote.is_typing = true;
-        text.chars().for_each(|letter| self.composer.insert_char(letter));
-        self.refresh_completions();
+        if self.surfaces.is_empty() {
+            text.chars().for_each(|letter| self.composer.insert_char(letter));
+            self.refresh_completions();
+        } else {
+            // The dialog came up over another window, where the person was typing.
+            for letter in text.chars() {
+                Box::pin(self.on_key(KeyEvent::from(KeyCode::Char(letter)))).await;
+            }
+        }
         if let Some(key) = then {
             Box::pin(self.on_key(key)).await;
         }
-        self.remote.holds_enter = true;
+        self.remote.holds_enter = self.surfaces.is_empty();
         self.remote.has_held_enter = false;
         self.dirty = true;
         self.remote_shows_question();

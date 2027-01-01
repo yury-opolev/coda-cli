@@ -1222,7 +1222,8 @@ async fn a_question_that_an_approval_covered_starts_again() {
     chat.is_asked("r1");
     let request = chat.harness.next_inbound().await;
     chat.harness.app.on_inbound(request);
-    chat.steps().await;
+    chat.keyboard_rests().await;
+    assert!(chat.dialog().is_some());
     chat.harness.app.answer_open_prompt(true, None).await;
     chat.keyboard_rests().await;
     assert!(chat.question().is_some());
@@ -1516,5 +1517,368 @@ async fn keys_that_edit_do_their_work_in_the_message_box() {
         chat.presses(Char('X')).await;
         assert_eq!(chat.harness.app.composer.text(), wanted, "{key:?}");
         assert!(chat.work().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_report_to_a_session_earns_it_no_free_request() {
+    // `auto` with a sender that has approvals, `ask` and `refuse`.
+    for (value, later) in [("auto", "waiting"), ("ask", "waiting"), ("refuse", "closed")] {
+        let mut chat = live(YOLO).await;
+        chat.has_tools().await;
+        let _first = chat.gets("p1", "a request", shop(true)).await;
+        if value == "ask" {
+            chat.command("--session-requests ask").await;
+            let _asked = chat.gets("p2", "another request", session("mail", "Mail", false)).await;
+        }
+        assert_eq!(chat.work(), ["a request"]);
+        chat.command(&format!("--session-requests {value}")).await;
+        // A question back, and the report.
+        chat.sent("c1", "@Shop");
+        chat.sent("c2", "shop");
+        chat.ends_the_turn().await;
+        chat.steps().await;
+        let _next = chat.gets("p3", "the next request", shop(false)).await;
+        assert_eq!(chat.work(), ["a request"], "{value}");
+        assert_eq!(chat.hears().await.states.last().unwrap(), &("p3".to_owned(), later.to_owned()), "{value}");
+    }
+}
+
+#[tokio::test]
+async fn a_message_of_the_sessions_own_still_earns_an_answer() {
+    for value in ["ask", "refuse"] {
+        let mut chat = live(YOLO).await;
+        chat.has_tools().await;
+        let _first = chat.gets("p1", "a request", shop(true)).await;
+        chat.sent("c1", "@shop");
+        chat.ends_the_turn().await;
+        chat.steps().await;
+        chat.command(&format!("--session-requests {value}")).await;
+        // Now the person asks for something.
+        chat.harness.app.submit_text("ask the shop".into(), 0).await;
+        chat.sent("c2", "@shop");
+        chat.ends_the_turn().await;
+        chat.steps().await;
+        let _answer = chat.gets("p2", "the answer", shop(false)).await;
+        assert_eq!(chat.work(), ["a request", "ask the shop", "the answer"], "{value}");
+        // The answer is a text of that session too: what goes back in its turn earns nothing.
+        chat.sent("c3", "@shop");
+        chat.ends_the_turn().await;
+        chat.steps().await;
+        let _next = chat.gets("p3", "a request", shop(false)).await;
+        assert_eq!(chat.work().len(), 3, "{value}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_crosses_a_message_passes_once_and_opens_no_door() {
+    let mut chat = live(YOLO).await;
+    chat.has_tools().await;
+    chat.command("--session-requests refuse").await;
+    chat.sent("c1", "@shop");
+    // Coda cannot know that this is no answer.
+    let _crossing = chat.gets("p1", "a request", shop(false)).await;
+    assert_eq!(chat.work(), ["a request"]);
+    chat.sent("c2", "@shop");
+    chat.ends_the_turn().await;
+    chat.steps().await;
+    for id in ["p2", "p3"] {
+        let _next = chat.gets(id, "more", shop(false)).await;
+    }
+    assert_eq!(chat.work(), ["a request"]);
+}
+
+#[tokio::test]
+async fn work_for_one_session_earns_an_answer_of_a_third_one_only() {
+    let mut chat = live(YOLO).await;
+    chat.has_tools().await;
+    let _first = chat.gets("p1", "ask mail", shop(true)).await;
+    chat.sent("c1", "@mail");
+    chat.sent("c2", "@shop");
+    chat.ends_the_turn().await;
+    chat.steps().await;
+    chat.command("--session-requests refuse").await;
+    let _shop = chat.gets("p2", "more", shop(true)).await;
+    let _mail = chat.gets("p3", "from mail", session("mail", "Mail", false)).await;
+    assert_eq!(chat.work(), ["ask mail", "from mail"]);
+    let _again = chat.gets("p4", "more from mail", session("mail", "Mail", true)).await;
+    assert_eq!(chat.work().len(), 2);
+}
+
+const PERMISSION: &str = "request/permission";
+const QUESTION: &str = "request/question";
+const PLAN: &str = "request/planApproval";
+
+impl Chat {
+    /// The engine asks for a decision of `kind`.
+    async fn engine_asks(&mut self, kind: &str) {
+        let params = match kind {
+            PERMISSION => json!({ "toolName": "run_command", "inputPreview": "rm -rf build", "requestId": "r1" }),
+            QUESTION => json!({ "question": "Which one?", "options": ["red", "blue"], "multiSelect": false,
+                "allowFreeText": true, "requestId": "r1" }),
+            _ => json!({ "plan": "first this, then that", "requestId": "r1" }),
+        };
+        self.harness.push(json!({ "jsonrpc": "2.0", "id": 900, "method": kind, "params": params }));
+        let request = self.harness.next_inbound().await;
+        self.harness.app.on_inbound(request);
+        self.steps().await;
+    }
+
+    fn prompt(&self) -> Option<&crate::surface::prompt::PromptSurface> {
+        self.harness.app.surfaces.top()?.as_any().downcast_ref()
+    }
+
+    /// What the dialog of the engine shows.
+    fn dialog(&self) -> Option<String> {
+        let lines = self.prompt()?;
+        let lines = crate::surface::Surface::render(lines, Rect::new(0, 0, 100, 40), &coda_render::theme::Theme::default());
+        let text = |line: &ratatui::text::Line| line.spans.iter().map(|span| span.content.to_string()).collect::<String>();
+        Some(lines.iter().map(text).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// The person looked at the dialog for a while, and then pressed `key`.
+    async fn decides(&mut self, key: KeyCode) {
+        self.dialog().expect("a dialog");
+        self.prompt().unwrap().was_long_ago();
+        self.last_key_was(900);
+        self.presses(key).await;
+    }
+
+    /// What the engine was answered.
+    async fn decision(&mut self) -> Option<Value> {
+        self.harness.settle_wire().await;
+        self.harness.frames().into_iter().find(|frame| frame["id"] == 900).map(|frame| frame["result"].clone())
+    }
+
+    async fn blindly(&mut self, text: &str, slowly: bool) {
+        for letter in text.chars() {
+            if slowly {
+                self.dialog();
+                self.prompt().inspect(|open| open.was_long_ago());
+                self.last_key_was(900);
+            }
+            self.presses(if letter == '\n' { KeyCode::Enter } else { KeyCode::Char(letter) }).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn typing_answers_no_dialog_of_the_turn_of_another_session() {
+    for kind in [PERMISSION, QUESTION, PLAN] {
+        for text in ["y", "yes", "1", "no", "2 more", "x y"] {
+            for (was_read, slowly) in [(false, false), (true, false), (true, true)] {
+                let case = format!("{kind} {text} {was_read} {slowly}");
+                let mut chat = live("default").await;
+                let _first = chat.gets("p1", "one", shop(false)).await;
+                chat.engine_asks(kind).await;
+                let shown = chat.dialog().expect("nobody types, so it opens");
+                assert!(!shown.contains(glyphs::OPTION_MARKER), "{shown}");
+                if was_read {
+                    chat.prompt().unwrap().was_long_ago();
+                }
+                chat.blindly(&format!("{text}\n"), slowly).await;
+                assert_eq!(chat.decision().await, None, "{case}");
+                assert!(chat.dialog().is_none(), "{case}");
+                assert_eq!(chat.harness.app.composer.text(), text, "{case}");
+                assert!(chat.line().contains("session \"Shop\" (@shop)") && chat.line().contains("Ctrl+O"), "{}", chat.line());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_arrows_and_enter_answer_a_dialog_of_another_session() {
+    for (kind, downs, wanted) in [
+        (PERMISSION, 1, json!({ "allow": true })),
+        (PERMISSION, 2, json!({ "allow": false })),
+        (QUESTION, 2, json!({ "answer": "blue" })),
+        (PLAN, 1, json!({ "approve": true })),
+    ] {
+        let mut chat = live("default").await;
+        let _first = chat.gets("p1", "one", shop(false)).await;
+        chat.harness.app.composer.set_text("draft");
+        chat.engine_asks(kind).await;
+        assert!(chat.dialog().is_none(), "a draft is in the box");
+        chat.harness.app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)).await;
+        chat.steps().await;
+        chat.decides(KeyCode::Enter).await;
+        assert!(chat.dialog().is_some() && chat.decision().await.is_none(), "{kind}");
+        for _ in 0..downs {
+            chat.decides(KeyCode::Down).await;
+        }
+        chat.decides(KeyCode::Enter).await;
+        let given = chat.decision().await.unwrap_or_default();
+        for (key, value) in wanted.as_object().unwrap() {
+            assert_eq!(&given[key], value, "{kind} {given}");
+        }
+        assert_eq!(chat.harness.app.composer.text(), "draft");
+        assert!(chat.dialog().is_none() && chat.line().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn esc_puts_a_dialog_of_another_session_aside_and_the_chat_can_still_answer() {
+    let mut chat = live("default").await;
+    let _first = chat.gets("p1", "one", shop(false)).await;
+    chat.engine_asks(PERMISSION).await;
+    let (_, card) = chat.hears().await.cards.pop().expect("a card");
+    chat.decides(KeyCode::Esc).await;
+    chat.keyboard_rests().await;
+    assert!(chat.dialog().is_none() && chat.decision().await.is_none());
+    assert!(chat.line().contains("run_command"), "{}", chat.line());
+    card.respond(json!({ "allow": false }));
+    chat.drain().await;
+    chat.steps().await;
+    assert_eq!(chat.decision().await.unwrap()["allow"], false);
+    assert_eq!(chat.line(), "");
+}
+
+#[tokio::test]
+async fn y_and_enter_answer_the_persons_own_dialogs_once_they_rest() {
+    for (kind, key, wanted) in [
+        (PERMISSION, KeyCode::Char('y'), json!({ "allow": true })),
+        (PERMISSION, KeyCode::Enter, json!({ "allow": true })),
+        (PERMISSION, KeyCode::Char('n'), json!({ "allow": false })),
+        (PLAN, KeyCode::Char('y'), json!({ "approve": true })),
+        (QUESTION, KeyCode::Char('2'), json!({ "answer": "blue" })),
+    ] {
+        let mut chat = live("default").await;
+        chat.harness.app.submit_text("my own".into(), 0).await;
+        // The last key was the Enter of that prompt.
+        chat.last_key_was(300);
+        chat.engine_asks(kind).await;
+        assert!(chat.dialog().is_none() && chat.line().contains("Ctrl+O opens it."), "{kind} {}", chat.line());
+        chat.last_key_was(1_100);
+        chat.steps().await;
+        chat.decides(key).await;
+        let given = chat.decision().await.unwrap_or_default();
+        for (key, value) in wanted.as_object().unwrap() {
+            assert_eq!(&given[key], value, "{kind} {given}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_dialog_waits_for_a_draft_and_nothing_typed_is_lost() {
+    for kind in [PERMISSION, QUESTION, PLAN] {
+        let mut chat = live("default").await;
+        chat.harness.app.submit_text("my own".into(), 0).await;
+        chat.harness.app.composer.set_text("sa");
+        chat.engine_asks(kind).await;
+        chat.keyboard_rests().await;
+        assert!(chat.dialog().is_none(), "{kind}");
+        chat.blindly("y", true).await;
+        assert_eq!(chat.harness.app.composer.text(), "say");
+        assert_eq!(chat.decision().await, None);
+        // The box is empty and the person rests. They begin to type just when it opens.
+        chat.harness.app.composer.clear();
+        chat.keyboard_rests().await;
+        assert!(chat.dialog().is_some(), "{kind}");
+        chat.blindly("yes\n", false).await;
+        assert_eq!(chat.decision().await, None, "{kind}");
+        assert_eq!(chat.harness.app.composer.text(), "yes", "{kind}");
+        assert!(chat.dialog().is_none());
+        // A while after that, and with a letter that is no answer.
+        chat.harness.app.composer.clear();
+        chat.last_key_was(5_100);
+        chat.steps().await;
+        chat.decides(KeyCode::Char('h')).await;
+        assert_eq!(chat.decision().await, None, "{kind}");
+        assert_eq!(chat.harness.app.composer.text(), "h", "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn the_dialog_opens_by_itself_and_before_a_question_of_another_session() {
+    let mut chat = live(YOLO).await;
+    chat.harness.app.submit_text("my own".into(), 0).await;
+    chat.harness.app.remote.last_key = Some(Instant::now());
+    let _waits = chat.gets("p1", "one", shop(false)).await;
+    chat.engine_asks(PERMISSION).await;
+    assert!(chat.dialog().is_none() && chat.question().is_none());
+    assert!(chat.line().contains("run_command"));
+    chat.turn_the_loop(1).await;
+    assert!(chat.dialog().is_some());
+    chat.decides(KeyCode::Char('y')).await;
+    assert!(chat.question().is_none());
+    chat.keyboard_rests().await;
+    assert!(chat.question().is_some());
+}
+
+#[tokio::test]
+async fn an_answer_can_be_written_to_a_question_of_another_session() {
+    let mut chat = live("default").await;
+    let _first = chat.gets("p1", "one", shop(false)).await;
+    chat.engine_asks(QUESTION).await;
+    // Up on the first choice goes back to nothing chosen.
+    for key in [KeyCode::Down, KeyCode::Up, KeyCode::Enter] {
+        chat.decides(key).await;
+    }
+    assert!(chat.decision().await.is_none() && !chat.dialog().unwrap().contains(glyphs::OPTION_MARKER));
+    // The third row is the person's own answer.
+    for key in [KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Enter] {
+        chat.decides(key).await;
+    }
+    for letter in "y 2".chars() {
+        chat.decides(KeyCode::Char(letter)).await;
+    }
+    assert!(chat.dialog().is_some() && chat.harness.app.composer.is_empty());
+    chat.decides(KeyCode::Enter).await;
+    assert_eq!(chat.decision().await.unwrap()["answer"], "y 2");
+}
+
+#[tokio::test]
+async fn what_was_written_in_a_dialog_goes_to_the_message_box_when_it_closes() {
+    let mut chat = live("default").await;
+    let _first = chat.gets("p1", "one", shop(false)).await;
+    chat.engine_asks(QUESTION).await;
+    for key in [KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Enter, KeyCode::Char('o'), KeyCode::Char('k'), KeyCode::Esc] {
+        chat.decides(key).await;
+    }
+    assert!(chat.dialog().is_none() && chat.decision().await.is_none());
+    assert_eq!(chat.harness.app.composer.text(), "ok");
+}
+
+#[tokio::test]
+async fn typing_goes_back_to_the_window_under_the_dialog() {
+    let mut chat = live("default").await;
+    chat.harness.app.submit_text("my own".into(), 0).await;
+    let under = PromptFormStub::default();
+    let typed = under.typed.clone();
+    chat.harness.app.surfaces.push(Box::new(under));
+    chat.engine_asks(PERMISSION).await;
+    assert!(chat.dialog().is_some());
+    chat.blindly("yh", false).await;
+    assert!(chat.dialog().is_none() && chat.decision().await.is_none());
+    assert_eq!((typed.lock().unwrap().as_str(), chat.harness.app.composer.text()), ("yh", ""));
+}
+
+/// A window with a field.
+#[derive(Default)]
+struct PromptFormStub {
+    typed: Arc<Mutex<String>>,
+}
+
+impl crate::surface::Surface for PromptFormStub {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn title(&self) -> String {
+        "form".into()
+    }
+    fn hints(&self) -> String {
+        String::new()
+    }
+    fn placement(&self) -> crate::surface::Placement {
+        crate::surface::Placement::FitContent { preferred_width: 20 }
+    }
+    fn handle_key(&mut self, key: KeyEvent) -> crate::surface::SurfaceOutcome {
+        if let KeyCode::Char(letter) = key.code {
+            self.typed.lock().unwrap().push(letter);
+        }
+        crate::surface::SurfaceOutcome::Handled
+    }
+    fn render(&self, _: Rect, _: &coda_render::theme::Theme) -> Vec<ratatui::text::Line<'static>> {
+        Vec::new()
     }
 }

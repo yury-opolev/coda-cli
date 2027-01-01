@@ -341,7 +341,7 @@ impl App {
             .and_then(|s| s.as_any().downcast_ref::<crate::surface::prompt::PromptSurface>())
             .map(|p| p.answer_images())
             .unwrap_or_default();
-        self.surfaces.pop();
+        self.retire_prompt_surface();
         self.answer_prompt(allowed, answer, images).await;
     }
 

@@ -182,6 +182,12 @@ impl Shown {
         Self { label: label_of(&sender.title, &sender.handle), text, images: images.iter().map(picture).collect(), has_marks }
     }
 
+    /// What the engine asks about, when a text from outside is behind it.
+    pub fn of_engine(text: &str) -> Self {
+        let (text, marks) = coda_render::text::visible(text);
+        Self { label: String::new(), text, images: Vec::new(), has_marks: marks > 0 }
+    }
+
     /// The start of the text, and how many characters are missing.
     pub fn cut(&self) -> (&str, usize) {
         let end_of_lines = self.text.match_indices('\n').nth(CUT_LINES - 1).map(|(at, _)| at);

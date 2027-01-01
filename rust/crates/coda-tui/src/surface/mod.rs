@@ -133,6 +133,8 @@ pub enum SurfaceAction {
         answer: Option<String>,
     },
     /// Answer the question about a request of another session.
+    /// The dialog of the engine closes without an answer.
+    PutPromptAside,
     /// The person was typing and did not see the question: `text` belongs to the message box, and `then` is
     /// a key that does its work there.
     TypedOverSession { key: String, text: String, then: Option<crossterm::event::KeyEvent> },

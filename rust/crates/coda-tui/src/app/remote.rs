@@ -143,6 +143,10 @@ struct Lent {
 /// The engine works on the text of another agent.
 struct Visit {
     lent: Option<Lent>,
+    /// The sessions that wrote the texts. What goes back to one of them is an answer to it.
+    writers: BTreeSet<String>,
+    /// Who wrote the last one, for the person.
+    who: String,
     /// One of the texts is from another session of the user.
     is_session: bool,
     /// Tasks that ran before and have nothing to do with it.
@@ -185,6 +189,8 @@ pub(in crate::app) struct Remote {
     holds_enter: bool,
     /// That Enter came.
     has_held_enter: bool,
+    /// The person closed the dialog of the engine without an answer.
+    is_prompt_aside: bool,
     /// The person wants to see the requests that wait now.
     is_called: bool,
     /// The loop looks again at this time whether the keyboard rests.
@@ -237,6 +243,7 @@ impl Default for Remote {
             is_typing: false,
             holds_enter: false,
             has_held_enter: false,
+            is_prompt_aside: false,
             is_called: false,
             looks_at: None,
             steered: Vec::new(),
@@ -880,6 +887,10 @@ impl App {
                 }
             }
         }
+        if let (Origin::Agent, Some(visit)) = (prompt.origin, &mut self.remote.visit) {
+            visit.who = who_is(&prompt);
+            visit.writers.extend(prompt.session());
+        }
         if self.state.is_busy() {
             self.steer_remote_prompt(prompt).await;
         } else {
@@ -970,10 +981,7 @@ impl App {
         if prompt.origin != Origin::Agent {
             return "From push-messenger:".to_owned();
         }
-        let who = match prompt.sender.as_ref().filter(|_| prompt.session().is_some()) {
-            Some(sender) => format!("your session {}", label_of(&sender.title, &sender.handle)),
-            None => "another agent".to_owned(),
-        };
+        let who = who_is(prompt);
         let asks = if self.remote.approvals_are_off() { "" } else { ". Each command and each change is asked for" };
         format!("From {who}, through push-messenger{asks}:")
     }
@@ -1003,6 +1011,8 @@ impl App {
         let before = &self.remote.tasks;
         let visit = self.remote.visit.get_or_insert_with(|| Visit {
             lent: None,
+            writers: BTreeSet::new(),
+            who: String::new(),
             is_session,
             before: before.clone(),
             had_tasks: false,
@@ -1068,6 +1078,13 @@ impl App {
             self.remote.mode = Some(mode.to_owned());
         }
         agreed
+    }
+}
+
+fn who_is(prompt: &RemotePrompt) -> String {
+    match prompt.sender.as_ref().filter(|_| prompt.session().is_some()) {
+        Some(sender) => format!("your session {}", label_of(&sender.title, &sender.handle)),
+        None => "another agent".to_owned(),
     }
 }
 
