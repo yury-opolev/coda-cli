@@ -21,6 +21,8 @@ fn turned(text: &str) -> String {
     text.replace('^', &char::from_u32(0x202e).unwrap().to_string())
 }
 
+mod approvals;
+
 /// What the bridge heard.
 #[derive(Default)]
 struct News {

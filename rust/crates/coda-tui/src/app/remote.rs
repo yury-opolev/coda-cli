@@ -51,6 +51,8 @@ const ASKS: &str = "default";
 /// The mode in which nothing is changed at all.
 const PLANS: &str = "plan";
 const BYPASS: &str = "bypassPermissions";
+const NO_PROVIDER: &str = "No provider is connected in this session, so nothing can run. Your text waits until somebody \
+                           connects one at the computer, with /login. To take it back, send /stop.";
 /// A steer that came too early or too late is tried again after this.
 const STEER_AGAIN: Duration = Duration::from_millis(500);
 /// The engine reads the report of a task at once. Without a turn after this, there is none.
@@ -237,6 +239,10 @@ pub(in crate::app) struct Remote {
     goal_is_ending: bool,
     /// The outcome of a turn is on its way to the reducer.
     pub(in crate::app) outcome_is_due: bool,
+    /// The bridge knows the end of the last turn, or hears it in another way.
+    has_turn_completed: bool,
+    /// The chat was told that nothing can run now.
+    is_signed_out_told: bool,
     /// A turn ran at the last look, also one that the engine started by itself.
     was_busy: bool,
     model: Option<String>,
@@ -326,6 +332,8 @@ impl Default for Remote {
             has_goal: false,
             goal_is_ending: false,
             outcome_is_due: false,
+            has_turn_completed: true,
+            is_signed_out_told: false,
             was_busy: false,
             model: None,
             writer: None,
@@ -551,6 +559,9 @@ impl App {
             let ids = params.and_then(|params| params["messageIds"].as_array()).cloned().unwrap_or_default();
             self.model_read(|id| ids.iter().any(|read| read == id));
         }
+        if method == event_method::TURN_COMPLETE {
+            self.remote.has_turn_completed = true;
+        }
         if method == event_method::TURN_ENDED {
             // The engine can begin one of its own before anybody here sees that it rests.
             self.remote.works_for.earns = false;
@@ -639,9 +650,12 @@ impl App {
     }
 
     /// No turn runs, and none is about to be ended here. The engine says that it is ready before
-    /// it answers the prompt.
+    /// it answers the prompt. While it is ready, only the question of a task in the background makes the
+    /// session look busy.
     fn session_rests(&self) -> bool {
-        !self.state.is_busy() && self.turn.is_none() && !self.remote.outcome_is_due
+        let is_ready = self.state.core_lifecycle == Some(coda_proto::state::EngineLifecycle::Ready);
+        let is_idle = !self.state.is_busy() || (is_ready && self.state.prompt.is_some());
+        is_idle && self.turn.is_none() && !self.remote.outcome_is_due
     }
 
     /// What the reducer is about to apply.
@@ -653,10 +667,19 @@ impl App {
                 if matches!(event, UiEvent::Submitted { .. }) && origin != Origin::Agent {
                     self.remote.works_for = WorksFor::begun_by_a_known_one();
                 }
+                if matches!(event, UiEvent::Submitted { .. }) {
+                    self.remote.has_turn_completed = origin != Origin::Terminal;
+                }
                 self.remote.tell(Held::Prompt(origin, text.clone()));
             }
             UiEvent::TurnFinished { interrupted, error } => {
                 self.remote.outcome_is_due = false;
+                // The bridge heard that the prompt began. Of one that got no turn, or whose turn broke off, the
+                // engine tells no end. The bridge has an answer to each prompt of its own.
+                if !std::mem::replace(&mut self.remote.has_turn_completed, true) {
+                    let end = json!({ "interrupted": interrupted });
+                    self.remote.tell(Held::Event(Frame::new(event_method::TURN_COMPLETE, Some(end))));
+                }
                 let Some(active) = &mut self.remote.active else { return };
                 for responder in active.waiting.drain(..) {
                     responder.respond(json!({ "ok": error.is_none(), "interrupted": interrupted, "error": error }));
@@ -1028,10 +1051,34 @@ impl App {
             active.not_before = None;
             self.run_remote_prompt(prompt).await;
         }
+        self.remote_tells_that_nothing_runs();
         self.remote_compares();
         self.remote_shows_question();
         self.remote_tells_name();
         self.remote_tells_of_an_old_bridge();
+    }
+
+    /// Nobody is signed in here, so a text of the chat waits. Without this line its author would hear nothing
+    /// at all.
+    fn remote_tells_that_nothing_runs(&mut self) {
+        if self.engine_connected {
+            self.remote.is_signed_out_told = false;
+            return;
+        }
+        let Some(active) = &self.remote.active else { return };
+        if active.prompts.is_empty() || !matches!(active.phase, Phase::Live { .. }) {
+            return;
+        }
+        let sessions = active.prompts.iter().filter(|prompt| prompt.session().is_some() && !prompt.standing.is_told);
+        for id in sessions.map(|prompt| prompt.id.clone()).collect::<Vec<_>>() {
+            self.tell_request(&id, "waiting");
+        }
+        let Some(active) = &mut self.remote.active else { return };
+        active.prompts.iter_mut().for_each(|prompt| prompt.standing.is_told = true);
+        let is_persons = active.prompts.iter().any(|prompt| prompt.origin == Origin::Remote);
+        if is_persons && !std::mem::replace(&mut self.remote.is_signed_out_told, true) {
+            self.remote_note(NO_PROVIDER);
+        }
     }
 
     /// No turn runs: closes what belonged to the last one, also when the engine had started it.
@@ -1100,6 +1147,9 @@ impl App {
         }
         let Some(request) = self.pending.current().filter(|request| request.key() == key) else { return };
         let Some((allowed, answer)) = decision(&request.prompt, answer) else { return };
+        // The engine waits for it, whatever the screen shows.
+        let prompt = request.prompt.clone();
+        self.state.prompt.get_or_insert(prompt);
         // The card is closed already: nothing is left to tell about it.
         if let Some(active) = &mut self.remote.active {
             active.asked = None;

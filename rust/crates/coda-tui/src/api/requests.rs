@@ -295,6 +295,11 @@ impl PendingInteractions {
         self.entries.first()
     }
 
+    /// Whether the turn itself waits for that decision, and so has no use for it once it ended.
+    pub fn current_is_of_turn(&self) -> bool {
+        self.current().is_none_or(|request| request.asker == Asker::Turn)
+    }
+
     pub fn keys(&self) -> Vec<String> {
         self.entries.iter().map(Interaction::key).collect()
     }

@@ -496,7 +496,7 @@ impl App {
                     ),
                 );
                 let closed = self.close_retired_prompt(on_screen.as_deref(), &outcome);
-                if announced || !outcome.opened.is_empty() || closed {
+                if announced || !outcome.opened.is_empty() || closed || !outcome.retired.is_empty() {
                     self.open_current_prompt();
                 }
             }
@@ -679,7 +679,7 @@ impl App {
         // Task starts and ends the client missed (a gap, a reconnect) are in
         // no event it will see: an open `/tasks` re-reads the registry.
         self.needs_task_refresh = true;
-        if !outcome.opened.is_empty() || closed {
+        if !outcome.opened.is_empty() || closed || !outcome.retired.is_empty() {
             self.open_current_prompt();
         }
     }
@@ -1306,6 +1306,12 @@ impl App {
             // flag is armed again, at the ordinary cadence a `settle` runs.
             self.needs_pending_messages = true;
         }
+    }
+
+    /// The question on the screen, when `event` ends a turn that does not wait for it.
+    pub(in crate::app) fn prompt_that_outlives(&self, event: &UiEvent) -> Option<crate::state::PendingPrompt> {
+        let ends_turn = matches!(event, UiEvent::TurnFinished { .. } | UiEvent::Engine(Event::TurnComplete { .. }));
+        self.state.prompt.clone().filter(|_| ends_turn && !self.pending.current_is_of_turn())
     }
 
     /// Shows the oldest outstanding decision, if one is not already on screen.

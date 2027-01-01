@@ -1065,7 +1065,9 @@ impl App {
         }
         self.sync_timeline();
         self.remote_saw(&event);
+        let outlives = self.prompt_that_outlives(&event);
         self.state.apply(event);
+        self.state.prompt_outlives_turn(outlives);
         self.sync_timeline();
         self.reanchor_pending = true;
 

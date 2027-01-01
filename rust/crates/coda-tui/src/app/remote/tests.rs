@@ -248,6 +248,7 @@ async fn both_windows_have_each_prompt_once_and_in_the_same_order() {
     chat.ends_the_turn().await;
     assert_eq!(answered.await.unwrap().unwrap()["ok"], true);
     chat.turn_the_loop(1).await;
+    chat.expect("event/turnComplete").await;
     assert!(chat.expect("attach/entry").await["id"].as_str().unwrap().starts_with("1-"));
 }
 
@@ -548,6 +549,7 @@ async fn the_chat_hears_once_when_the_model_did_not_read_its_text() {
     chat.expect("attach/prompt").await;
     chat.expect("attach/prompt").await;
     chat.ends_the_turn().await;
+    chat.expect("event/turnComplete").await;
     assert!(chat.expect("attach/note").await["text"].as_str().unwrap().ends_with("still want it:\nand two"));
     chat.turn_the_loop(1).await;
     chat.expect("attach/entry").await;

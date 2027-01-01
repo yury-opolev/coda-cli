@@ -2245,6 +2245,15 @@ impl UiState {
         }
     }
 
+    /// The engine waits for the decision of a task in the background, whose question came up during the turn
+    /// that just ended. It stays on the screen: only its answer or the engine ends it.
+    pub fn prompt_outlives_turn(&mut self, prompt: Option<PendingPrompt>) {
+        if prompt.is_some() {
+            self.prompt = prompt;
+            self.activity = Activity::Waiting;
+        }
+    }
+
     /// A background task can ask while no turn runs. The engine then says nothing after the answer,
     /// so the session would look busy.
     fn activity_after_prompt(&self) -> Activity {

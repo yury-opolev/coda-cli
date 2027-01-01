@@ -791,3 +791,24 @@ async fn a_held_answer_reaches_its_decision_when_the_dialog_is_closed_meanwhile(
         assert!(!warnings(&harness.app).iter().any(|line| line.contains("taken down")));
     }
 }
+
+#[tokio::test]
+async fn a_held_answer_reaches_a_task_whose_turn_ends_meanwhile() {
+    use crate::surface::SurfaceAction;
+    let mut harness = silent_on("session/getHistory");
+    harness.app.metadata_timeout = Duration::from_millis(300);
+    harness.push(permission_request(61, "req-e1-61"));
+    let message = harness.next_inbound().await;
+    harness.app.on_inbound(message);
+    only(&mut harness.app, "history");
+    harness.app.start_settle(Instant::now()).await;
+    harness.app.surface_action(SurfaceAction::AnswerPrompt { allowed: true, answer: None }).await;
+    assert_eq!(harness.app.deferred.len(), 1);
+    harness.app.apply(crate::state::UiEvent::TurnFinished { interrupted: false, error: None });
+
+    settle_fully(&mut harness.app).await;
+    harness.settle_wire().await;
+    assert_eq!(client_answers(&harness.frames()).len(), 1);
+    assert!(harness.app.state.prompt.is_none() && harness.app.surfaces.is_empty());
+    assert!(!warnings(&harness.app).iter().any(|line| line.contains("taken down")));
+}
