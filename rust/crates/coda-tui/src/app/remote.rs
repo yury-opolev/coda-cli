@@ -828,7 +828,7 @@ impl App {
                 self.remote_ends();
                 self.remote.comes_back = comes_back;
                 match code.as_deref() {
-                    Some("computer_disconnected") => self.remote_saves(Change::DropServer { server }, None),
+                    Some("computer_disconnected") => self.remote_saves(Change::DropServer { server, session: None }, None),
                     Some("session_deleted") => self.remote_saves(Change::Drop { session: session.clone() }, None),
                     _ => {}
                 }

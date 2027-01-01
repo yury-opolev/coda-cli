@@ -148,13 +148,8 @@ impl App {
         self.tell_not_started(not_started);
         // First, so that nothing that happens to the job or to Coda brings them back.
         // This session can be connected to another server than the one of the settings.
-        let mut saved = match self.state.session_id.clone() {
-            Some(session) => self.remote_forgets(Change::Drop { session }).await,
-            None => Ok(()),
-        };
-        if saved.is_ok() {
-            saved = self.remote_forgets(Change::DropServer { server: server.clone() }).await;
-        }
+        let change = Change::DropServer { server: server.clone(), session: self.state.session_id.clone() };
+        let saved = self.remote_forgets(change).await;
         self.remote.has_forgotten = saved.is_ok();
         if let Err(why) = saved {
             self.tell_sessions_not_forgotten(&why);

@@ -92,7 +92,7 @@ async fn is_online(app: &mut App) {
 
 /// All changes of the list before this are written.
 async fn saved(app: &mut App) {
-    let nothing = Change::DropServer { server: "https://nobody.example.com".into() };
+    let nothing = Change::DropServer { server: "https://nobody.example.com".into(), session: None };
     let _ = app.remote_forgets(nothing).await;
 }
 

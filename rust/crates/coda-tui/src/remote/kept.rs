@@ -29,8 +29,8 @@ pub enum Change {
     Keep { server: String, session: String },
     /// The user ended it, or its chat was deleted.
     Drop { session: String },
-    /// This computer was disconnected from the server.
-    DropServer { server: String },
+    /// This computer was disconnected from the server. `session`: one that goes too, whatever server it is on.
+    DropServer { server: String, session: Option<String> },
 }
 
 pub fn file(paths: &Paths) -> PathBuf {
@@ -62,14 +62,21 @@ pub fn change(paths: &Paths, change: &Change) -> Result<(), SettingsError> {
             drop_the_oldest(list);
         }
         Change::Drop { session } => {
-            for sessions in list.values_mut().filter_map(Value::as_object_mut) {
-                sessions.remove(session);
+            drop_session(list, session);
+        }
+        Change::DropServer { server, session } => {
+            list.remove(server);
+            if let Some(session) = session {
+                drop_session(list, session);
             }
         }
-        Change::DropServer { server } => {
-            list.remove(server);
-        }
     })
+}
+
+fn drop_session(list: &mut Map<String, Value>, session: &str) {
+    for sessions in list.values_mut().filter_map(Value::as_object_mut) {
+        sessions.remove(session);
+    }
 }
 
 /// Only what `change` changed is written, under a lock.
@@ -170,10 +177,30 @@ mod tests {
         }
         drop("s1");
         assert!(!holds(&paths, SERVER, "s1") && holds(&paths, SERVER, "s2"));
-        change(&paths, &Change::DropServer { server: "https://other.example.com".into() }).unwrap();
+        change(&paths, &Change::DropServer { server: "https://other.example.com".into(), session: None }).unwrap();
         assert!(holds(&paths, SERVER, "s2"));
-        change(&paths, &Change::DropServer { server: SERVER.into() }).unwrap();
+        change(&paths, &Change::DropServer { server: SERVER.into(), session: None }).unwrap();
         assert!(!holds(&paths, SERVER, "s2") && !holds(&paths, SERVER, "s3"));
+    }
+
+    #[test]
+    fn a_server_and_a_session_elsewhere_go_together_or_not_at_all() {
+        use fs2::FileExt;
+        let (_dir, paths) = profile();
+        let other = "https://other.example.com";
+        for session in ["s1", "s2"] {
+            keep(&paths, session);
+            change(&paths, &Change::Keep { server: other.into(), session: session.into() }).unwrap();
+        }
+        let both = Change::DropServer { server: other.into(), session: Some("s1".into()) };
+        let lock = std::fs::File::create(paths.user_root.join(".remote-sessions.json.lock")).unwrap();
+        lock.lock_exclusive().unwrap();
+        assert!(change(&paths, &both).is_err());
+        assert!(holds(&paths, SERVER, "s1") && holds(&paths, other, "s1") && holds(&paths, other, "s2"));
+        drop(lock);
+        change(&paths, &both).unwrap();
+        assert!(!holds(&paths, SERVER, "s1") && holds(&paths, SERVER, "s2"));
+        assert!(!holds(&paths, other, "s1") && !holds(&paths, other, "s2"));
     }
 
     #[test]
