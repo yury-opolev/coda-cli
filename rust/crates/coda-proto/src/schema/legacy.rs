@@ -18,7 +18,7 @@ pub(super) fn documents() -> BTreeMap<&'static str, Value> {
     }
     contracts!(
         OkResult, PromptParams, PromptResult, SteerParams, SteerResult,
-        RecallSteeringParams, RecallSteeringResult, HistoryResult, MessagesParams, MessagesResult,
+        InterruptParams, RecallSteeringParams, RecallSteeringResult, HistoryResult, MessagesParams, MessagesResult,
         ModelsParams, ModelsResult, SetGoalParams, SetGoalResult,
         SetEffortParams, SetEffortResult, SetPermissionModeParams, SetPermissionModeResult,
         SetSystemPromptParams, SetSystemPromptResult, ModelAdjustEffortParams, ModelEffortResult,

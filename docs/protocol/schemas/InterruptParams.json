@@ -1,0 +1,14 @@
+{
+  "type": "object",
+  "properties": {
+    "turnId": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The turn to stop, as `event/activity` names it. When it is over, nothing is stopped. Without it, the\nturn that runs is stopped, or the next one when none runs."
+    }
+  },
+  "title": "InterruptParams",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

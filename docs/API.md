@@ -91,7 +91,7 @@ The transport is chosen by whether an API key is present:
 |---|---|---|
 | `initialize` | `{ protocolVersion: string, clientInfo?: string, apiKey?: string, sessionId?: string, restore?: true\|false\|"suspended" }` | `{ protocolVersion: string, sessionId: string, serverInfo: string, telemetryLogPath?: string, restored? }` |
 | `session/prompt` | `{ text?, images?: [{ mediaType, base64 }], sender?: { handle, title?, isSession, approvalsOff? } }` | `{ ok, stopReason?, interrupted, goalStatus? }` |
-| `session/interrupt` | `{}` | `{ ok }` |
+| `session/interrupt` | `{ turnId? }` | `{ ok }` |
 | `session/history` | `{}` | `{ messages: [{ role, content }] }` |
 | `session/messages` | `{ sinceIndex }` | `{ messages, nextIndex }` |
 | `session/setGoal` | `{ goal?: string\|null, maxDuration?: string, maxContinuations?: int }` | `{ ok, goal?, maxDuration?, maxContinuations? }` |

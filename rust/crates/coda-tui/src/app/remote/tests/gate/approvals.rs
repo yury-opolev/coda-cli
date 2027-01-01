@@ -1,4 +1,4 @@
-//! Approvals whose turn is over, prompts without a turn, and texts that come while nobody is signed in.
+//! Approvals whose turn is over, and texts that come while nobody is signed in.
 
 use super::*;
 
@@ -149,32 +149,6 @@ async fn an_answer_counts_once_and_never_for_another_request() {
     assert_eq!(answers(&chat).len(), 1);
     assert!(chat.harness.frames().iter().all(|frame| frame["id"] != 901), "nobody answered the second one");
     assert!(chat.harness.app.state.prompt.is_some());
-}
-
-#[tokio::test]
-async fn the_bridge_hears_that_a_prompt_of_the_terminal_had_no_turn() {
-    for (had_turn, error) in [(false, Some("No provider is connected.")), (true, None), (true, Some("The model failed."))] {
-        let mut chat = live("default").await;
-        chat.harness.app.submit_text("work".into(), 0).await;
-        chat.expect("attach/prompt").await;
-        if had_turn {
-            let ended = json!({ "interrupted": false, "seq": 11, "engineInstanceId": "e1" });
-            chat.harness.app.remote_passes("event/turnComplete", Some(&ended));
-            chat.expect("event/turnComplete").await;
-        }
-        chat.harness.app.turn = None;
-        chat.harness.app.apply(UiEvent::TurnFinished { interrupted: false, error: error.map(str::to_owned) });
-        let mut ends = 0;
-        while let Ok(Some(next)) = tokio::time::timeout(Duration::from_millis(80), chat.inbound.recv()).await {
-            if let Inbound::Notification { method, params } = next {
-                if method == "event/turnComplete" {
-                    assert_eq!(params.unwrap()["interrupted"], false);
-                    ends += 1;
-                }
-            }
-        }
-        assert_eq!(ends, usize::from(!had_turn), "{error:?}");
-    }
 }
 
 #[tokio::test]

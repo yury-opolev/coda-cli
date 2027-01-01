@@ -71,7 +71,7 @@ use crate::dispatch::{
     ServeBackend, SetEffortParams, SetGoalParams, SetModelParams, SetPermissionModeParams,
     SetSystemPromptParams, SteerParams,
 };
-use crate::dispatch::{AdjustEffortParams, McpAttachParams, McpAuthParams, RecallSteeringParams};
+use crate::dispatch::{AdjustEffortParams, InterruptParams, McpAttachParams, McpAuthParams, RecallSteeringParams};
 use crate::talk::TalkPermission;
 use crate::prompts::{ImageAwareQuestion, PromptChannel, WirePermissionPrompt, WirePlanApprover, WireUserQuestion};
 use crate::mcp::McpBundle;
@@ -1280,6 +1280,8 @@ pub struct ServeHost {
     /// Set by `session/interrupt` when no cancel token is yet published.
     /// Cleared and applied immediately when the next turn publishes its token.
     pending_interrupt: Mutex<bool>,
+    /// The turn that `session/interrupt` named before it had a cancel token.
+    stopped_turn: Mutex<Option<String>>,
     /// Diagnostic from failed provider selection or credential setup at startup.
     ///
     /// Scoped to this host instance so a failed attempt on one host cannot
@@ -1828,6 +1830,7 @@ impl ServeHost {
             attached,
             pending_mcp_notices: Mutex::new(mcp_notices),
             pending_interrupt: Mutex::new(false),
+            stopped_turn: Mutex::new(None),
             startup_provider_diagnostic: copilot_diagnostic,
             startup_configured_provider,
             startup_requested_provider,
@@ -4552,7 +4555,20 @@ impl ServeBackend for ServeHost {
             .map_err(PromptRunFailure::into_rpc_error)
     }
 
-    async fn session_interrupt(&self) -> Result<Value, RpcError> {
+    async fn session_interrupt(&self, p: InterruptParams) -> Result<Value, RpcError> {
+        if let Some(wanted) = p.turn_id {
+            // While the slot is held here, this turn cannot end and no other one can begin.
+            let busy = self.turn_active.lock().expect("turn_active poisoned");
+            if *busy && self.steering_observer.turn_id().as_deref() == Some(wanted.as_str()) {
+                let token = self.current_cancel.lock().expect("cancel poisoned");
+                match &*token {
+                    Some(cancel) => cancel.cancel(),
+                    // Read under the same lock when the turn gets its token.
+                    None => *self.stopped_turn.lock().expect("stopped_turn poisoned") = Some(wanted),
+                }
+            }
+            return Ok(json!({ "ok": true }));
+        }
         {
             let busy = self.turn_active.lock().expect("turn_active poisoned");
             if *busy && self.steering_observer.turn_id().is_none() {
@@ -5695,9 +5711,9 @@ impl ServeBackend for ServeHost {
                     .with_session(self.active_session_id())
                     .with_turn(compaction_turn_id.clone())
                     .with_provider_model(Some(provider), Some(self.current_model()));
-                coda_diagnostics::scope(ctx, self.run_compact_inner(client, p)).await
+                coda_diagnostics::scope(ctx, self.run_compact_inner(client, p, &compaction_turn_id)).await
             }
-            None => self.run_compact_inner(client, p).await,
+            None => self.run_compact_inner(client, p, &compaction_turn_id).await,
         };
         self.engine_state.end_turn(TurnEnd {
             turn_id: compaction_turn_id,
@@ -6946,9 +6962,7 @@ impl ServeHost {
             history.push(user_msg);
         }
 
-        // Per-turn cancel token.
-        let cancel = CancellationToken::new();
-        *self.current_cancel.lock().expect("cancel poisoned") = Some(cancel.clone());
+        let cancel = self.new_cancel(&turn_id);
 
         // Finding 4: apply any pending interrupt recorded before this turn's
         // token was published. A session/interrupt that arrived in the window
@@ -7364,10 +7378,22 @@ impl ServeHost {
         serde_json::to_value(&resp).map_err(|e| RpcError::internal(e.to_string()))
     }
 
+    /// The cancel token of a turn. It is cancelled already when a stop for this turn came before it.
+    fn new_cancel(&self, turn_id: &str) -> CancellationToken {
+        let cancel = CancellationToken::new();
+        let mut current = self.current_cancel.lock().expect("cancel poisoned");
+        if self.stopped_turn.lock().expect("stopped_turn poisoned").take().as_deref() == Some(turn_id) {
+            cancel.cancel();
+        }
+        *current = Some(cancel.clone());
+        cancel
+    }
+
     async fn run_compact_inner(
         &self,
         client: Arc<dyn LlmClient>,
         p: CompactParams,
+        turn_id: &str,
     ) -> Result<Value, RpcError> {
         // Snapshot current history without holding the lock.
         let history = self.session.history.lock().expect("history poisoned").clone();
@@ -7388,8 +7414,7 @@ impl ServeHost {
         let tokens_before = TokenEstimator::estimate(&history) as i64;
 
         // Per-operation cancel token — wired so session/interrupt cancels this too.
-        let cancel = CancellationToken::new();
-        *self.current_cancel.lock().expect("cancel poisoned") = Some(cancel.clone());
+        let cancel = self.new_cancel(turn_id);
 
         // The same effective limits a prompt turn would use, including the
         // system prompt and tool schemas the next request will carry.
@@ -11739,7 +11764,7 @@ mod tests {
             result = &mut initializing => panic!("initialize must wait for the client lock: {result:?}"),
             _ = std::future::ready(()) => {}
         }
-        let interrupted = host.session_interrupt().await;
+        let interrupted = host.session_interrupt(InterruptParams::default()).await;
         assert!(!*host.pending_interrupt.lock().unwrap(), "interrupting a handshake must not arm cancellation for a later turn");
         assert!(interrupted.is_err(), "unsupported handshake interruption must be explicit");
         drop(client);
@@ -11849,7 +11874,7 @@ mod tests {
         };
         tokio::time::timeout(Duration::from_secs(2), client.started.notified()).await.unwrap();
         assert_eq!(host.session_steer(SteerParams { text: "stranded-original".into(), images: None, sender: None }).await.unwrap()["ok"], true);
-        host.session_interrupt().await.unwrap();
+        host.session_interrupt(InterruptParams::default()).await.unwrap();
         let result = tokio::time::timeout(Duration::from_secs(2), first).await.unwrap().unwrap().unwrap();
         assert_eq!(result["interrupted"], true);
         assert!(!host.session.steering.has_pending(), "stranded messages must not auto-deliver later");
@@ -11894,7 +11919,7 @@ mod tests {
         // end — it must surface as a `cancelledTurnEnded` outcome, not vanish
         // silently (§2.7 F1 gap this closes).
         assert_eq!(host.session_steer(SteerParams { text: "never delivered".into(), images: None, sender: None }).await.unwrap()["ok"], true);
-        host.session_interrupt().await.unwrap();
+        host.session_interrupt(InterruptParams::default()).await.unwrap();
 
         let result = tokio::time::timeout(Duration::from_secs(2), run).await.unwrap().unwrap().unwrap();
         assert_eq!(result["interrupted"], true);
@@ -13406,11 +13431,40 @@ mod tests {
     async fn interrupt_before_turn_starts_sets_pending_flag() {
         let host = make_host();
         // No turn running; session_interrupt must set the pending flag.
-        host.session_interrupt().await.unwrap();
+        host.session_interrupt(InterruptParams::default()).await.unwrap();
         assert!(
             *host.pending_interrupt.lock().unwrap(),
             "pending_interrupt must be set when interrupt arrives before any turn"
         );
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_for_one_turn_stops_no_other() {
+        let host = make_host();
+        let for_turn = |id: &str| InterruptParams { turn_id: Some(id.into()) };
+        // Nothing runs, and nothing waits for the next turn.
+        host.session_interrupt(for_turn("t1")).await.unwrap();
+        let _turn = host.try_claim_turn("t2", "", TurnKind::Prompt).unwrap();
+        host.session_interrupt(for_turn("t1")).await.unwrap();
+        let cancel = host.new_cancel("t2");
+        host.session_interrupt(for_turn("t1")).await.unwrap();
+        assert!(!cancel.is_cancelled() && !*host.pending_interrupt.lock().unwrap());
+        host.session_interrupt(for_turn("t2")).await.unwrap();
+        assert!(cancel.is_cancelled());
+        // Once more is not kept for a later turn.
+        host.session_interrupt(for_turn("t2")).await.unwrap();
+        assert!(!*host.pending_interrupt.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_reaches_a_turn_that_has_no_cancel_token_yet() {
+        let host = make_host();
+        let turn = host.try_claim_turn("t1", "", TurnKind::Prompt).unwrap();
+        host.session_interrupt(InterruptParams { turn_id: Some("t1".into()) }).await.unwrap();
+        assert!(host.new_cancel("t1").is_cancelled());
+        drop(turn);
+        let _next = host.try_claim_turn("t2", "", TurnKind::Prompt).unwrap();
+        assert!(!host.new_cancel("t2").is_cancelled());
     }
 
     #[tokio::test]
@@ -13420,7 +13474,7 @@ mod tests {
         let cancel = CancellationToken::new();
         *host.current_cancel.lock().unwrap() = Some(cancel.clone());
         // Now interrupt cancels the token directly (not the pending flag).
-        host.session_interrupt().await.unwrap();
+        host.session_interrupt(InterruptParams::default()).await.unwrap();
         assert!(cancel.is_cancelled(), "interrupt must cancel the running token");
         assert!(
             !*host.pending_interrupt.lock().unwrap(),
@@ -18742,7 +18796,7 @@ mod tests {
             assert!(body.ends_with("Side question: are the reviews running?"), "{body}");
             assert!(*host.turn_active.lock().unwrap(), "the main turn was not disturbed");
 
-            host.session_interrupt().await.unwrap();
+            host.session_interrupt(InterruptParams::default()).await.unwrap();
             turn.await.unwrap().unwrap();
             let committed = host.session.history.lock().unwrap().clone();
             assert!(
@@ -19179,7 +19233,7 @@ mod tests {
             // The model request is in flight, so step 4c has already run.
             notified.await;
 
-            host.session_interrupt().await.expect("interrupt accepted");
+            host.session_interrupt(InterruptParams::default()).await.expect("interrupt accepted");
 
             wait_for("the interrupted turn to finish", || last_outcome(&host).is_some()).await;
             let outcome = last_outcome(&host).unwrap();

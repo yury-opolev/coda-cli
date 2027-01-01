@@ -182,11 +182,14 @@ impl App {
 
     /// The person stopped the turn: nothing that another session asked for and that has not begun runs
     /// later.
-    pub(in crate::app) fn remote_drops_requests(&mut self) {
-        for prompt in self.take_requests() {
+    pub(in crate::app) fn remote_drops_requests(&mut self) -> bool {
+        let requests = self.take_requests();
+        let had_some = !requests.is_empty();
+        for prompt in requests {
             self.turn_away(prompt, "refused");
         }
         self.remote_shows_question();
+        had_some
     }
 
     /// The connection ends. The bridge keeps the texts that were not taken and sends them again after

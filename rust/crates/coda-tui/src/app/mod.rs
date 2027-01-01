@@ -681,10 +681,12 @@ impl App {
                     error: result.error,
                 });
             }
-            Err(error) => self.apply(UiEvent::TurnFinished {
-                interrupted: false,
-                error: Some(error.to_string()),
-            }),
+            Err(error) => {
+                if matches!(error, ClientError::ConnectionClosed) {
+                    self.remote_loses_engine();
+                }
+                self.apply(UiEvent::TurnFinished { interrupted: false, error: Some(error.to_string()) });
+            }
         }
     }
 

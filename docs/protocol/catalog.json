@@ -33,9 +33,9 @@
     },
     {
       "method": "session/interrupt",
-      "paramsSchema": null,
+      "paramsSchema": "schemas/InterruptParams.json",
       "resultSchema": "schemas/OkResult.json",
-      "paramsContract": null,
+      "paramsContract": "clientWriter",
       "resultContract": "clientReader",
       "requiresInitialize": false,
       "availability": "reusable"

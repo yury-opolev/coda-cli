@@ -22,8 +22,9 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 
 use coda_client::ClientError;
-use coda_proto::messages::method;
+use coda_proto::messages::{method, InterruptParams};
 
+use super::remote::Stop;
 use super::App;
 use crate::transcript::NoticeLevel;
 use crate::state::UiEvent;
@@ -38,14 +39,22 @@ pub(super) fn request(app: &mut App) {
     }
     // Coalesce. Holding the control down, or pressing it again while the first
     // request is unanswered, must not queue a second cancellation that could
-    // outlive this turn and land on the next one.
-    if app.interrupt_ack.is_some() {
-        return;
-    }
+    // outlive this turn and land on the next one. For the same reason it names
+    // its turn: the engine can have ended that one already. Without a turn yet
+    // it goes out when the turn of the prompt begins, and not at all when none
+    // does.
+    let turn_id = match app.remote.turns.stop(app.interrupt_ack.is_some()) {
+        Stop::Again => return,
+        Stop::Turn(turn) => Some(turn),
+        Stop::NotBegun if app.state.core_lifecycle.is_some() => return app.apply(UiEvent::InterruptRequested),
+        Stop::NotBegun if app.interrupt_ack.is_some() => return,
+        Stop::NotBegun | Stop::Unknown => None,
+    };
 
     app.apply(UiEvent::InterruptRequested);
 
-    match app.connection.send_request(method::INTERRUPT, Some(serde_json::json!({}))) {
+    let params = serde_json::to_value(InterruptParams { turn_id }).unwrap_or_default();
+    match app.connection.send_request(method::INTERRUPT, Some(params)) {
         Ok(receiver) => app.interrupt_ack = Some(receiver),
         Err(error) => fail(app, &error.to_string()),
     }
