@@ -1716,6 +1716,16 @@ impl Chat {
         self.harness.frames().into_iter().find(|frame| frame["id"] == 900).map(|frame| frame["result"].clone())
     }
 
+    /// What the engine was answered, as soon as it is there.
+    async fn answer(&mut self) -> Value {
+        for _ in 0..200 {
+            if let Some(decision) = self.decision().await {
+                return decision;
+            }
+        }
+        panic!("no answer");
+    }
+
     async fn blindly(&mut self, text: &str, slowly: bool) {
         for letter in text.chars() {
             if slowly {
@@ -2207,8 +2217,8 @@ async fn a_word_that_begins_with_y_or_a_digit_answers_nothing() {
         chat.engine_asks(kind).await;
         chat.dialog().unwrap();
         chat.prompt().unwrap().was_long_ago();
+        chat.prompt().unwrap().time_stands_still();
         for letter in text.chars() {
-            tokio::time::sleep(Duration::from_millis(120)).await;
             chat.presses(KeyCode::Char(letter)).await;
         }
         assert_eq!(chat.decision().await, None, "{kind} {text}");
@@ -2225,6 +2235,7 @@ async fn a_single_y_answers_after_a_moment_and_enter_answers_at_once() {
         chat.engine_asks(PERMISSION).await;
         chat.dialog().unwrap();
         chat.prompt().unwrap().was_long_ago();
+        chat.prompt().unwrap().time_stands_still();
         chat
     };
     // The wait wakes the loop by itself. A key that is held down is the same letter again.
@@ -2236,26 +2247,22 @@ async fn a_single_y_answers_after_a_moment_and_enter_answers_at_once() {
     }
     assert_eq!(chat.decision().await, None);
     chat.turn_the_loop(1).await;
-    for _ in 0..20 {
-        if chat.decision().await.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        chat.steps().await;
-    }
-    assert_eq!(chat.decision().await.unwrap()["allow"], true);
+    chat.prompt().unwrap().hold_is_over();
+    chat.steps().await;
+    assert_eq!(chat.answer().await["allow"], true);
     assert!(chat.harness.app.composer.is_empty());
 
     // n and then Enter is still no.
     let mut chat = own().await;
     chat.presses(KeyCode::Char('n')).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    chat.prompt().unwrap().was_long_ago();
     chat.presses(KeyCode::Enter).await;
-    assert_eq!(chat.decision().await.unwrap()["allow"], false);
+    assert_eq!(chat.answer().await["allow"], false);
 
     // A pasted line that the console sends as keys.
     let mut chat = own().await;
     chat.presses(KeyCode::Char('y')).await;
+    chat.prompt().unwrap().next_key_is_fast();
     chat.harness.app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).await;
     chat.steps().await;
     assert_eq!((chat.decision().await, chat.harness.app.composer.text()), (None, "y"));
@@ -2274,10 +2281,10 @@ async fn a_single_y_answers_after_a_moment_and_enter_answers_at_once() {
     chat.presses(KeyCode::Char('y')).await;
     let (_, card) = chat.hears().await.cards.pop().unwrap();
     card.respond(json!({ "allow": false }));
-    chat.drain().await;
-    tokio::time::sleep(Duration::from_millis(350)).await;
-    chat.steps().await;
-    assert_eq!(chat.decision().await.unwrap()["allow"], false);
+    while chat.prompt().is_some() {
+        chat.turn_the_loop(1).await;
+    }
+    assert_eq!(chat.answer().await["allow"], false);
     assert_eq!(chat.harness.app.composer.text(), "y");
 }
 

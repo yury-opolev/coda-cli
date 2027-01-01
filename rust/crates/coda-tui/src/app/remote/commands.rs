@@ -145,8 +145,11 @@ impl App {
         // The bridge of this session holds its files until it has signed out.
         let gone = self.remote_stops().and_then(|active| active.link.end());
         self.remote_ends();
-        self.remote_is_forgotten();
         self.tell_not_started(not_started);
+        // First, so that nothing that happens to the job or to Coda brings them back.
+        if let Err(why) = self.remote_forgets(Change::DropServer { server: server.clone() }).await {
+            self.tell_sessions_not_forgotten(&why);
+        }
         self.remote_job(Job::Clean, bridge, server, ComputerCommand::Clean, gone);
     }
 
@@ -206,7 +209,6 @@ impl App {
             (_, Err(Refusal(code))) => self.notice(bridge::explain(&code), NoticeLevel::Warning),
             (Job::Clean, Ok(_)) => {
                 self.remote_was_cleaned();
-                self.remote.to_keep.push(Change::DropServer { server });
                 let text = "This computer is disconnected and its key is deleted.";
                 self.notice(text, NoticeLevel::Info);
             }
@@ -241,15 +243,13 @@ impl App {
             (Control::Off, None) => {
                 // It can be about to connect again.
                 self.remote_ends();
-                self.remote_is_forgotten();
-                self.notice("Remote control is off.", NoticeLevel::Info);
+                self.remote_is_off("Remote control is off.").await;
             }
             (Control::Off, Some(_)) => {
                 let not_started = self.remote_takes_back().await;
                 self.remote_ends();
-                self.remote_is_forgotten();
                 let text = "Remote control is off. This session goes on here; its chat stays in push-messenger.";
-                self.notice(text, NoticeLevel::Info);
+                self.remote_is_off(text).await;
                 self.tell_not_started(not_started);
             }
             (Control::On { name: Some(_), .. }, Some(_)) => self.notice(CONNECTED, NoticeLevel::Warning),
@@ -264,6 +264,18 @@ impl App {
                 self.tell_session_requests();
             }
             (Control::On { .. }, Some(state)) => self.show_remote_state(state).await,
+        }
+    }
+
+    /// The user reads `text` only when it also holds the next time.
+    async fn remote_is_off(&mut self, text: &str) {
+        let saved = match self.state.session_id.clone() {
+            Some(session) => self.remote_forgets(Change::Drop { session }).await,
+            None => Ok(()),
+        };
+        match saved {
+            Ok(()) => self.notice(text, NoticeLevel::Info),
+            Err(why) => self.tell_not_forgotten("Remote control is off now", &why),
         }
     }
 
@@ -342,8 +354,7 @@ impl App {
         };
         // What the user says now counts, and not what was before.
         self.remote.comes_back = None;
-        self.remote.again = None;
-        self.remote.again_at = None;
+        self.remote_tries_no_more();
         self.remote.restarts = 1;
         self.remote.gate = Gate::of(value);
         self.link_session(session, name).await;

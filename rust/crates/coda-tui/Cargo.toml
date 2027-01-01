@@ -64,6 +64,7 @@ coda-test-home.workspace = true
 insta.workspace = true
 pretty_assertions.workspace = true
 tempfile = "3"
+fs2.workspace = true
 coda-llm.workspace = true
 # Test fixtures only: `tests/` writes saved transcripts through
 # `SessionTranscriptStore::save` so the engine has something real to list and

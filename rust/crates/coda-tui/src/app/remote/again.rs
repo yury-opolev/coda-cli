@@ -2,10 +2,12 @@
 //! the event loop.
 
 use coda_boot::SessionIntent;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 use super::commands::{ready, Ready, WARNING};
 use super::*;
-use crate::config::Settings;
+use crate::config::{Paths, Settings};
 use crate::remote::{kept, RemoteSettings};
 
 const NOT_AGAIN: &str = "This session did not connect to push-messenger again.";
@@ -48,6 +50,22 @@ pub(super) enum Otherwise {
     Nothing,
 }
 
+/// How long the user waits for a change of the list that must be there.
+const SAVE_WAIT: Duration = Duration::from_secs(5);
+
+/// Writes the list of the sessions that connect again, one change after the other.
+pub(super) struct Saves {
+    changes: mpsc::UnboundedSender<Save>,
+    ends: JoinHandle<()>,
+}
+
+struct Save {
+    paths: Paths,
+    change: Change,
+    /// For who waits. Without it the event loop hears how it went.
+    done: Option<oneshot::Sender<Result<(), String>>>,
+}
+
 /// Whether Coda opens a session of before, and no new one and no fork.
 pub(in crate::app) fn resumes(intent: &SessionIntent) -> bool {
     matches!(intent, SessionIntent::Resume(_) | SessionIntent::Latest)
@@ -58,6 +76,7 @@ impl App {
     pub(super) fn remote_looks_back(&mut self, otherwise: Otherwise) -> bool {
         let session = self.state.session_id.clone().filter(|id| !id.is_empty());
         let Some(session) = session.filter(|_| std::mem::take(&mut self.remote.is_resumed)) else { return false };
+        self.remote_tries_no_more();
         self.remote.comes_back = Some(ComesBack { session: session.clone(), tries: PLACE_TRIES, is_away_told: false });
         let looked_at = session.clone();
         let (paths, engine, tx) = (self.paths.clone(), self.connection.clone(), self.remote.tx.clone());
@@ -165,31 +184,96 @@ impl App {
         true
     }
 
-    /// From now on the session connects again when the user resumes it.
+    pub(super) fn remote_tries_no_more(&mut self) {
+        self.remote.again = None;
+        self.remote.again_at = None;
+    }
+
+    /// From now on the session connects again when the user resumes it. Once for each connection.
     pub(super) fn remote_is_kept(&mut self) {
-        if let Some(active) = &self.remote.active {
-            let (server, session) = (active.server.clone(), active.session.clone());
-            self.remote.to_keep.push(Change::Keep { server, session });
-        }
+        let Some(active) = self.remote.active.as_mut().filter(|active| !active.is_kept) else { return };
+        active.is_kept = true;
+        let change = Change::Keep { server: active.server.clone(), session: active.session.clone() };
+        self.remote_saves(change, None);
     }
 
-    pub(super) fn remote_is_forgotten(&mut self) {
-        if let Some(session) = self.state.session_id.clone() {
-            self.remote.to_keep.push(Change::Drop { session });
-        }
-    }
-
-    pub(super) async fn keep_remote_sessions(&mut self) {
-        for change in std::mem::take(&mut self.remote.to_keep) {
-            let (paths, is_new) = (self.paths.clone(), matches!(change, Change::Keep { .. }));
-            match tokio::task::spawn_blocking(move || kept::change(&paths, &change)).await {
-                Ok(Ok(())) if is_new => self.clean_remote_sessions(),
-                Ok(Err(error)) => {
-                    let why = error.safe_summary();
-                    self.notice(format!("Coda could not keep which sessions connect again: {why}."), NoticeLevel::Warning);
+    /// In the background: another Coda can hold the list.
+    pub(super) fn remote_saves(&mut self, change: Change, done: Option<oneshot::Sender<Result<(), String>>>) {
+        let tx = self.remote.tx.clone();
+        let saves = self.remote.saves.get_or_insert_with(|| {
+            let (changes, mut next) = mpsc::unbounded_channel::<Save>();
+            let ends = tokio::spawn(async move {
+                while let Some(Save { paths, change, done }) = next.recv().await {
+                    let made = change.clone();
+                    let saving = tokio::task::spawn_blocking(move || {
+                        kept::change(&paths, &made).map_err(|error| error.safe_summary())
+                    });
+                    let result = saving.await.unwrap_or_else(|_| Err("it was not written".to_owned()));
+                    match done {
+                        Some(done) => drop(done.send(result)),
+                        None => drop(tx.send(RemoteEvent { run: 0, what: Happened::Saved { change, result } })),
+                    }
                 }
-                _ => {}
+            });
+            Saves { changes, ends }
+        });
+        let _ = saves.changes.send(Save { paths: self.paths.clone(), change, done });
+    }
+
+    /// The user ended it: after this it is written, or the error says why not.
+    pub(super) async fn remote_forgets(&mut self, change: Change) -> Result<(), String> {
+        let (done, saved) = oneshot::channel();
+        self.remote_saves(change, Some(done));
+        match tokio::time::timeout(SAVE_WAIT, saved).await {
+            Ok(Ok(result)) => result,
+            _ => Err("it takes too long".to_owned()),
+        }
+    }
+
+    pub(super) fn on_remote_saved(&mut self, change: &Change, result: Result<(), String>) {
+        match (change, result) {
+            (Change::Keep { .. }, Ok(())) => self.clean_remote_sessions(),
+            (_, Ok(())) => {}
+            (Change::Keep { .. }, Err(why)) => {
+                if !std::mem::replace(&mut self.remote.is_loss_told, true) {
+                    let file = kept::file(&self.paths);
+                    let text = format!(
+                        "Coda could not save that this session is connected, so it may not connect again when you \
+                         resume it: {why}. The file is {}.",
+                        file.display(),
+                    );
+                    self.notice(text, NoticeLevel::Warning);
+                }
             }
+            (Change::Drop { .. }, Err(why)) => self.tell_not_forgotten("This session is disconnected", &why),
+            (Change::DropServer { .. }, Err(why)) => self.tell_sessions_not_forgotten(&why),
+        }
+    }
+
+    /// `what` holds now, but only until the session is resumed.
+    pub(super) fn tell_not_forgotten(&mut self, what: &str, why: &str) {
+        let text = format!(
+            "{what}, but Coda could not save that: {why}. This session will connect again when you resume it. To \
+             prevent that, run /remote-control off once more, or delete {}.",
+            kept::file(&self.paths).display(),
+        );
+        self.notice(text, NoticeLevel::Warning);
+    }
+
+    pub(super) fn tell_sessions_not_forgotten(&mut self, why: &str) {
+        let text = format!(
+            "Coda could not forget the connected sessions of this computer: {why}. They will connect again when you \
+             resume them and this computer is connected. To prevent that, delete {}.",
+            kept::file(&self.paths).display(),
+        );
+        self.notice(text, NoticeLevel::Warning);
+    }
+
+    /// Coda closes: what the server ended must be written too.
+    pub(in crate::app) async fn remote_saves_the_rest(&mut self, deadline: tokio::time::Instant) {
+        if let Some(Saves { changes, ends }) = self.remote.saves.take() {
+            drop(changes);
+            let _ = tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + SAVE_WAIT), ends).await;
         }
     }
 

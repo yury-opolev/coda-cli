@@ -208,7 +208,8 @@ fn only_a_resumed_session_connects_again_and_only_until_off() {
     other.shows(AGAIN);
     other.says("/remote-control off");
     other.shows("Remote control is off. This session goes on here");
-    other.closes();
+    // The window closes at once.
+    drop(other);
     assert!(world.kept().is_empty());
     let hellos = world.hellos();
     let last = world.coda("--continue");

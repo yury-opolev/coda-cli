@@ -6,8 +6,9 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use coda_boot::settings_store::{read_document, save_changes, SettingsError};
+use coda_boot::settings_store::{read_document, save_changes_within, SettingsError};
 use serde_json::{json, Map, Value};
 
 use crate::config::Paths;
@@ -18,6 +19,8 @@ const MOST: usize = 200;
 /// The entry of a session that is gone goes this long after its last connection. Until then a drive that
 /// is away loses nothing, and a session that was not saved yet keeps its entry.
 const KEPT_SECONDS: i64 = 30 * 24 * 60 * 60;
+/// How long another Coda may hold the list.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// One change of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +33,7 @@ pub enum Change {
     DropServer { server: String },
 }
 
-fn file(paths: &Paths) -> PathBuf {
+pub fn file(paths: &Paths) -> PathBuf {
     paths.user_root.join(FILE)
 }
 
@@ -75,7 +78,7 @@ fn edit(paths: &Paths, change: impl FnOnce(&mut Map<String, Value>)) -> Result<(
     let before = read_document(&path)?.unwrap_or_else(|| json!({}));
     let mut after = before.clone();
     after.as_object_mut().map(change);
-    if after == before { Ok(()) } else { save_changes(&path, &before, &after) }
+    if after == before { Ok(()) } else { save_changes_within(&path, &before, &after, LOCK_WAIT) }
 }
 
 /// When the session connected last, in seconds.

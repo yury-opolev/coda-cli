@@ -73,6 +73,8 @@ enum Happened {
     Computer { job: commands::Job, server: String, result: Result<Computer, Refusal> },
     /// Whether the session of before was connected.
     Looked(again::Looked),
+    /// A change of the list of the sessions that connect again.
+    Saved { change: Change, result: Result<(), String> },
     /// Whether the engine took the tools.
     Tools(Result<McpAttachResult, String>),
     /// The computer waits until its user approves the key with this thumbprint.
@@ -99,6 +101,8 @@ struct Active {
     run: u64,
     session: String,
     server: String,
+    /// It is in the list of the sessions that connect again.
+    is_kept: bool,
     link: Link,
     state: State,
     phase: Phase,
@@ -284,8 +288,10 @@ pub(in crate::app) struct Remote {
     /// The session of before that connects again, until it did.
     comes_back: Option<again::ComesBack>,
     looked: Option<again::Looked>,
-    /// For the list of the sessions that connect again.
-    to_keep: Vec<Change>,
+    /// To the list of the sessions that connect again.
+    saves: Option<again::Saves>,
+    /// The user read that the list cannot be written.
+    is_loss_told: bool,
 }
 
 impl Default for Remote {
@@ -333,7 +339,8 @@ impl Default for Remote {
             is_resumed: false,
             comes_back: None,
             looked: None,
-            to_keep: Vec::new(),
+            saves: None,
+            is_loss_told: false,
         }
     }
 }
@@ -446,6 +453,7 @@ impl App {
         takes_tools: bool,
     ) {
         self.remote.runs += 1;
+        self.remote_tries_no_more();
         let (run, tx) = (self.remote.runs, self.remote.tx.clone());
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
@@ -458,6 +466,7 @@ impl App {
             is_known: self.remote.chats.contains(&session).then_some(true),
             session,
             server,
+            is_kept: false,
             link,
             state: State::Connecting,
             phase: Phase::Before,
@@ -485,8 +494,7 @@ impl App {
     /// The session goes on in the terminal only.
     fn remote_ends(&mut self) {
         self.remote_stops();
-        self.remote.again = None;
-        self.remote.again_at = None;
+        self.remote_tries_no_more();
         self.remote_shows();
     }
 
@@ -744,6 +752,9 @@ impl App {
             self.remote.looked = Some(looked);
             return;
         }
+        if let Happened::Saved { change, result } = event.what {
+            return self.on_remote_saved(&change, result);
+        }
         let Some(active) = self.remote.active.as_mut().filter(|active| active.run == event.run) else {
             return;
         };
@@ -752,7 +763,11 @@ impl App {
             Happened::Read { read, missed, responder } => self.remote_catches_up(read, missed, responder),
             Happened::Link(event) => self.on_link_event(event),
             Happened::Tools(result) => self.remote_has_tools(result),
-            Happened::Look | Happened::Looked(_) | Happened::Approve(_) | Happened::Computer { .. } => {}
+            Happened::Look
+            | Happened::Looked(_)
+            | Happened::Saved { .. }
+            | Happened::Approve(_)
+            | Happened::Computer { .. } => {}
         }
     }
 
@@ -810,8 +825,8 @@ impl App {
                 self.remote_ends();
                 self.remote.comes_back = comes_back;
                 match code.as_deref() {
-                    Some("computer_disconnected") => self.remote.to_keep.push(Change::DropServer { server }),
-                    Some("session_deleted") => self.remote.to_keep.push(Change::Drop { session: session.clone() }),
+                    Some("computer_disconnected") => self.remote_saves(Change::DropServer { server }, None),
+                    Some("session_deleted") => self.remote_saves(Change::Drop { session: session.clone() }, None),
                     _ => {}
                 }
                 if self.remote_waits_for_its_place(code.as_deref()) {
@@ -913,11 +928,12 @@ impl App {
             }
         }
         self.keep_remote_server().await;
-        self.keep_remote_sessions().await;
         self.remote_comes_back().await;
         if self.remote.again_at.is_none_or(|time| Instant::now() >= time) {
             self.remote.again_at = None;
-            if let Some(session) = self.remote.again.take().filter(|session| self.is_this_session(session)) {
+            let again = self.remote.again.take().filter(|session| self.is_this_session(session));
+            // A connection that is there stays.
+            if let Some(session) = again.filter(|_| self.remote.active.is_none()) {
                 self.link_session(session, None).await;
             }
         }

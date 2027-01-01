@@ -52,6 +52,9 @@ struct Guard {
     /// A letter that answers, as often as it came, and when it came last.
     held: String,
     held_at: Cell<Option<Instant>>,
+    /// The letter waits until the test says that its time is over.
+    #[cfg(test)]
+    is_time_still: Cell<bool>,
 }
 
 pub struct PromptSurface {
@@ -252,7 +255,24 @@ impl PromptSurface {
     #[cfg(test)]
     pub fn hold_is_over(&self) {
         if let Some(guard) = &self.guard {
+            guard.is_time_still.set(false);
             guard.held_at.set(Instant::now().checked_sub(HOLD));
+        }
+    }
+
+    /// From now on a letter waits for [`Self::hold_is_over`], however slow the computer is.
+    #[cfg(test)]
+    pub fn time_stands_still(&self) {
+        if let Some(guard) = &self.guard {
+            guard.is_time_still.set(true);
+        }
+    }
+
+    /// The next key comes right after the last one, as in a pasted line.
+    #[cfg(test)]
+    pub fn next_key_is_fast(&self) {
+        if let Some(guard) = &self.guard {
+            guard.last_key.set(Some(Instant::now() + Duration::from_secs(3600)));
         }
     }
 
@@ -441,6 +461,10 @@ impl Surface for PromptSurface {
     fn due(&mut self) -> Option<SurfaceOutcome> {
         let guard = self.guard.as_ref()?;
         let letter = guard.held.chars().next()?;
+        #[cfg(test)]
+        if guard.is_time_still.get() {
+            return None;
+        }
         let is_due = guard.held_at.get().is_none_or(|time| time.elapsed() >= HOLD);
         is_due.then(|| self.answer_with(letter))
     }

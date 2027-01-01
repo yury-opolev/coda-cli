@@ -35,6 +35,7 @@
 //! object over whatever is there.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use coda_auth::error::AuthError;
 use coda_auth::service::{AuthSettings, AuthSettingsPatch, AuthSettingsPort};
@@ -165,16 +166,28 @@ pub fn read_document(path: &Path) -> Result<Option<Value>, SettingsError> {
 /// two writers touching different rows of `modelByProvider` do not overwrite
 /// each other.
 pub fn save_changes(path: &Path, original: &Value, edited: &Value) -> Result<(), SettingsError> {
-    with_lock(path, || {
-        let mut document = read_document(path)?.unwrap_or_else(|| Value::Object(Map::new()));
-        merge_delta(&mut document, original, edited);
-        write_atomic(path, &document)
-    })
+    with_lock(path, None, || save_delta(path, original, edited))
+}
+
+/// [`save_changes`] that waits no longer than `wait` for another process that writes.
+pub fn save_changes_within(
+    path: &Path,
+    original: &Value,
+    edited: &Value,
+    wait: Duration,
+) -> Result<(), SettingsError> {
+    with_lock(path, Some(wait), || save_delta(path, original, edited))
+}
+
+fn save_delta(path: &Path, original: &Value, edited: &Value) -> Result<(), SettingsError> {
+    let mut document = read_document(path)?.unwrap_or_else(|| Value::Object(Map::new()));
+    merge_delta(&mut document, original, edited);
+    write_atomic(path, &document)
 }
 
 /// Apply a patch of the auth-owned keys to the file's current contents.
 pub fn apply_patch(path: &Path, patch: &AuthSettingsPatch) -> Result<(), SettingsError> {
-    with_lock(path, || {
+    with_lock(path, None, || {
         let mut document = read_document(path)?.unwrap_or_else(|| Value::Object(Map::new()));
         let object = document
             .as_object_mut()
@@ -308,9 +321,14 @@ fn merge_delta(document: &mut Value, original: &Value, edited: &Value) {
     }
 }
 
-/// Runs `operation` while holding the settings lock for `path`.
+/// How often a lock that another process holds is tried again.
+const LOCK_LOOK: Duration = Duration::from_millis(20);
+
+/// Runs `operation` while holding the settings lock for `path`. `wait`: how long to wait for it; `None`: as
+/// long as it takes.
 fn with_lock<T>(
     path: &Path,
+    wait: Option<Duration>,
     operation: impl FnOnce() -> Result<T, SettingsError>,
 ) -> Result<T, SettingsError> {
     use fs2::FileExt;
@@ -327,14 +345,29 @@ fn with_lock<T>(
         .truncate(false)
         .open(&lock_path)
         .map_err(|source| SettingsError::Lock { path: lock_path.clone(), source })?;
-    lock.lock_exclusive()
-        .map_err(|source| SettingsError::Lock { path: lock_path.clone(), source })?;
+    let taken = match wait {
+        None => lock.lock_exclusive(),
+        Some(wait) => {
+            let end = Instant::now() + wait;
+            loop {
+                match lock.try_lock_exclusive() {
+                    Err(error) if is_held(&error) && Instant::now() < end => std::thread::sleep(LOCK_LOOK),
+                    taken => break taken,
+                }
+            }
+        }
+    };
+    taken.map_err(|source| SettingsError::Lock { path: lock_path.clone(), source })?;
 
     let result = operation();
     // Released on drop as well; unlocking explicitly keeps the window short
     // even if the caller holds the returned value for a while.
     let _ = FileExt::unlock(&lock);
     result
+}
+
+fn is_held(error: &std::io::Error) -> bool {
+    error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
 }
 
 /// The lock file beside the settings. Named `.lock` so nothing that scans the

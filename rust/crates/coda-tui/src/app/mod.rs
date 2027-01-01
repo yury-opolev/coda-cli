@@ -475,6 +475,7 @@ impl App {
         let deadline = tokio::time::Instant::now() + self.shutdown_grace;
         self.shell_jobs.abort();
         self.close_restart(deadline).await;
+        self.remote_saves_the_rest(deadline).await;
         let close_result = self.close_out(deadline).await;
         let stop_result = self.stop_owned_engines(deadline).await;
         // Only a failed cleanup leaves the save unconfirmed; a run that failed

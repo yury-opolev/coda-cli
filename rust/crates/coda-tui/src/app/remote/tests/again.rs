@@ -87,11 +87,19 @@ fn resumed() -> SessionIntent {
 async fn is_online(app: &mut App) {
     app.on_link_event(LinkEvent::State { state: State::Online, code: None });
     app.remote_step().await;
+    saved(app).await;
+}
+
+/// All changes of the list before this are written.
+async fn saved(app: &mut App) {
+    let nothing = Change::DropServer { server: "https://nobody.example.com".into() };
+    let _ = app.remote_forgets(nothing).await;
 }
 
 async fn ends(app: &mut App, code: Option<&str>) {
     app.on_link_event(LinkEvent::Ended { code: code.map(str::to_owned) });
     app.remote_step().await;
+    saved(app).await;
 }
 
 #[tokio::test]
@@ -218,9 +226,6 @@ async fn off_and_clean_forget_it_and_closing_does_not() {
     app.cmd_remote_clean("yes").await;
     app.remote_step().await;
     assert!(!is_kept(app, "s1"));
-    let gone = Computer { connected: false, name: None, thumbprint: None };
-    app.on_remote_computer(commands::Job::Clean, SERVER.into(), Ok(gone));
-    app.remote_step().await;
     assert!(!is_kept(app, "another"), "the whole computer is disconnected");
 
     let mut start = connected().await;
@@ -436,6 +441,7 @@ async fn sessions_that_are_gone_go_from_the_list() {
     std::fs::write(&file, list.to_string()).unwrap();
     app.cmd_remote_control("").await;
     is_online(app).await;
+    hears_of_it(app, &mut start.events).await;
     for _ in 0..100 {
         if !is_kept(app, "gone") {
             break;
@@ -445,17 +451,46 @@ async fn sessions_that_are_gone_go_from_the_list() {
     assert!(!is_kept(app, "gone") && is_kept(app, "s1"));
 }
 
+/// The loop hears that the list was written, or not.
+async fn hears_of_it(app: &mut App, events: &mut mpsc::UnboundedReceiver<RemoteEvent>) {
+    loop {
+        let event = tokio::time::timeout(WAIT, events.recv()).await.expect("in time").unwrap();
+        if matches!(event.what, Happened::Saved { .. }) {
+            return app.on_remote_event(event);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_list_that_cannot_be_written_is_said_once() {
     let mut start = Start::of("default", json!({}));
     let app = &mut start.harness.app;
-    std::fs::write(app.paths.user_root.join("remote-sessions.json"), "broken").unwrap();
+    std::fs::write(list(app), "broken").unwrap();
+    for _ in 0..2 {
+        app.cmd_remote_control("").await;
+        is_online(app).await;
+        hears_of_it(app, &mut start.events).await;
+        app.remote_ends();
+    }
+    let lines = notices(app);
+    assert!(lines.len() == 1 && lines[0].contains("so it may not connect again when you resume it: "), "{lines:?}");
+    assert!(lines[0].contains(&list(app).display().to_string()));
+}
+
+#[tokio::test]
+async fn what_the_server_ended_is_written_before_coda_closes() {
+    let mut start = Start::of("default", json!({})).was_connected();
+    let app = &mut start.harness.app;
     app.cmd_remote_control("").await;
     is_online(app).await;
-    let lines = notices(app);
-    assert!(lines.len() == 1 && lines[0].starts_with("Coda could not keep which sessions connect again: "), "{lines:?}");
-    app.remote_step().await;
-    assert_eq!(notices(app).len(), 1);
+    let held = holds_the_list(app);
+    app.on_link_event(LinkEvent::Ended { code: Some("session_deleted".into()) });
+    let closes = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(held);
+    };
+    tokio::join!(app.finish(Ok(()), Instant::now()), closes);
+    assert!(!is_kept(app, "s1"));
 }
 
 #[tokio::test]
@@ -472,4 +507,121 @@ async fn a_late_look_at_one_session_connects_no_other_one() {
     app.remote_step().await;
     start.looks().await;
     assert!(!start.is_connecting() && start.lines().is_empty(), "{:?}", start.lines());
+}
+
+fn list(app: &App) -> std::path::PathBuf {
+    app.paths.user_root.join("remote-sessions.json")
+}
+
+/// Another Coda writes the list, and takes long.
+fn holds_the_list(app: &App) -> std::fs::File {
+    use fs2::FileExt;
+    let path = app.paths.user_root.join(".remote-sessions.json.lock");
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).unwrap();
+    file.lock_exclusive().unwrap();
+    file
+}
+
+#[tokio::test]
+async fn off_and_clean_are_saved_when_the_screen_says_so() {
+    for is_online_now in [true, false] {
+        for command in ["off", "clean"] {
+            let mut start = Start::of("default", json!({})).was_connected();
+            let app = &mut start.harness.app;
+            keeps(app, "another");
+            if is_online_now {
+                app.cmd_remote_control("").await;
+                is_online(app).await;
+            }
+            // The window closes right after the command: no step of the loop comes.
+            if command == "off" {
+                app.cmd_remote_control("off").await;
+                assert!(notices(app).last().unwrap().starts_with("Remote control is off."));
+            } else {
+                app.cmd_remote_clean("yes").await;
+                assert_eq!(app.remote.job, Some(commands::Job::Clean));
+            }
+            assert!(!is_kept(app, "s1"), "{command} {is_online_now}");
+            assert_eq!(is_kept(app, "another"), command == "off");
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_cannot_be_saved_is_said_plainly_with_the_file() {
+    for command in ["off", "clean"] {
+        let mut start = Start::of("default", json!({})).was_connected();
+        let app = &mut start.harness.app;
+        let held = holds_the_list(app);
+        let doing = async {
+            if command == "off" { app.cmd_remote_control("off").await } else { app.cmd_remote_clean("yes").await }
+        };
+        tokio::time::timeout(Duration::from_secs(8), doing).await.expect("the wait has an end");
+        let lines = warnings(app);
+        assert!(lines.len() == 1 && lines[0].contains(&list(app).display().to_string()), "{lines:?}");
+        let what = if command == "off" {
+            "This session will connect again when you resume it."
+        } else {
+            "They will connect again when you resume them and this computer is connected."
+        };
+        assert!(lines[0].contains(what), "{lines:?}");
+        assert!(!notices(app).iter().any(|line| line.starts_with("Remote control is off.")));
+        drop(held);
+    }
+}
+
+#[tokio::test]
+async fn a_try_that_is_left_over_starts_no_second_bridge() {
+    let mut start = Start::of("default", json!({})).was_connected();
+    start.starts(&resumed()).await;
+    ends(&mut start.harness.app, Some("session_in_use")).await;
+    // The person resumes the same session, and that connects.
+    start.harness.app.remote.is_resumed = true;
+    start.harness.app.remote_step().await;
+    let app = &mut start.harness.app;
+    assert!(app.remote.again.is_none() && app.remote.again_at.is_none());
+    start.looks().await;
+    let app = &mut start.harness.app;
+    is_online(app).await;
+    let run = app.remote.active.as_ref().unwrap().run;
+    // Whatever asks for one more, a connection that is there stays.
+    app.remote.again = Some("s1".into());
+    app.remote.again_at = Some(Instant::now());
+    app.remote_step().await;
+    assert_eq!(app.remote.active.as_ref().unwrap().run, run);
+    assert!(app.remote.again.is_none());
+}
+
+#[tokio::test]
+async fn a_connection_is_saved_once() {
+    let mut start = Start::of("default", json!({}));
+    let app = &mut start.harness.app;
+    app.cmd_remote_control("").await;
+    is_online(app).await;
+    assert!(is_kept(app, "s1"));
+    std::fs::remove_file(list(app)).unwrap();
+    for _ in 0..3 {
+        app.on_link_event(LinkEvent::State { state: State::Offline, code: None });
+        is_online(app).await;
+    }
+    assert!(!list(app).exists(), "it was written again");
+}
+
+#[tokio::test]
+async fn another_coda_that_writes_holds_nobody_up() {
+    let mut start = Start::of("default", json!({}));
+    let app = &mut start.harness.app;
+    app.cmd_remote_control("").await;
+    let held = holds_the_list(app);
+    app.on_link_event(LinkEvent::State { state: State::Online, code: None });
+    tokio::time::timeout(Duration::from_millis(1_000), app.remote_step()).await.expect("the screen goes on");
+    assert!(!is_kept(app, "s1"));
+    drop(held);
+    for _ in 0..100 {
+        if is_kept(app, "s1") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("it was not written");
 }

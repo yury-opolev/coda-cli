@@ -599,6 +599,8 @@ Connected to push-messenger again. Session requests: automatic. Run /remote-cont
 - **Coda forgets it** with `/remote-control off` and `/remote-clean`, and when the server says that the computer was
   disconnected or that the chat was deleted. When you delete a chat in push-messenger while its session is closed,
   Coda does not learn that, and the session gets a new chat. Run `/remote-control off` in it to end that.
+- **When Coda says "Remote control is off", that is saved.** When it cannot be saved, Coda tells you that the session
+  will connect again, and names the file.
 - **Only the connection is remembered.** `--session-requests` is `auto` again, and the permission mode is the one of the
   command line.
 - **A new session and a fork never connect in this way,** and neither do `coda run` and `coda serve`.
@@ -646,7 +648,9 @@ storage. A project file can set none of this:
 { "remote": { "server": "https://chat.example.com", "bridgePath": "C:\\tools\\push-agent-bridge.exe", "autoConnect": false, "tools": true } }
 ```
 
-`autoConnect` connects each session by itself when Coda starts, except while approvals are off. `"tools": false` counts from
+`autoConnect` connects each session by itself when Coda starts, except while approvals are off. One exception: a session
+that it connected once counts as connected, so it [comes back when you resume it](#a-resumed-session-connects-again), also
+with `--yolo`. `/remote-control off` ends that. `"tools": false` counts from
 the next `/remote-control`. The session is then still a chat, but it does not see your other sessions.
 
 #### Requests of your other sessions
