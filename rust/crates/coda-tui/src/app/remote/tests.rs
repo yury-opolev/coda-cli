@@ -35,6 +35,16 @@ pub(super) fn snapshot(mode: &str) -> Value {
     state
 }
 
+/// Coda looks whether the next try may be, until it is there or ends. Of a session with its own events.
+pub(super) async fn tries(app: &mut App) {
+    app.remote_step().await;
+    while app.remote.active.is_none() && app.remote.comes_back.is_some() {
+        let event = tokio::time::timeout(WAIT, app.remote.rx.as_mut().unwrap().recv()).await.expect("in time").unwrap();
+        app.on_remote_event(event);
+        app.remote_step().await;
+    }
+}
+
 /// A name that the engine cannot save.
 const UNSAVED: &str = "Unsaved";
 

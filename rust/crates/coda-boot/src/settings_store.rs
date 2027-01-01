@@ -169,14 +169,26 @@ pub fn save_changes(path: &Path, original: &Value, edited: &Value) -> Result<(),
     with_lock(path, None, || save_delta(path, original, edited))
 }
 
-/// [`save_changes`] that waits no longer than `wait` for another process that writes.
-pub fn save_changes_within(
+/// Changes the document at `path` under its lock: `change` sees what is there now, also what another process
+/// wrote a moment ago. It waits no longer than `wait` for the lock. A document that stays the same is not
+/// written.
+pub fn update_within<T>(
     path: &Path,
-    original: &Value,
-    edited: &Value,
     wait: Duration,
-) -> Result<(), SettingsError> {
-    with_lock(path, Some(wait), || save_delta(path, original, edited))
+    change: impl FnOnce(&mut Map<String, Value>) -> T,
+) -> Result<T, SettingsError> {
+    with_lock(path, Some(wait), || {
+        let before = read_document(path)?.unwrap_or_else(|| Value::Object(Map::new()));
+        let mut after = before.clone();
+        let object = after
+            .as_object_mut()
+            .ok_or_else(|| SettingsError::NotAnObject { path: path.to_path_buf() })?;
+        let answer = change(object);
+        if after != before {
+            write_atomic(path, &after)?;
+        }
+        Ok(answer)
+    })
 }
 
 fn save_delta(path: &Path, original: &Value, edited: &Value) -> Result<(), SettingsError> {

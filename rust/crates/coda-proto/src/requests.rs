@@ -32,6 +32,7 @@ pub const INITIALIZATION_GATED_METHODS: &[&str] = &[
     crate::messages::method::MCP_ATTACH,
     crate::messages::method::SET_SYSTEM_CONTEXT,
     crate::messages::method::SET_NAME,
+    crate::messages::method::CHECK_SAVED,
 ];
 
 /// Which tasks `session/listTasks` (and the model's `task_list`) return.
@@ -195,6 +196,17 @@ pub struct SetSessionNameParams {
 pub struct SetSessionNameResult {
     pub ok: bool,
     pub name: String,
+}
+
+/// `session/checkSaved`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CheckSavedResult {
+    /// The conversation in the session file is not the one that this engine read or saved last: another
+    /// engine went on with the session. The next save of this one would replace that part.
+    #[serde(default)]
+    pub changed_elsewhere: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]

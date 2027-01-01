@@ -74,7 +74,9 @@ enum Happened {
     /// Whether the session of before was connected.
     Looked(again::Looked),
     /// A change of the list of the sessions that connect again.
-    Saved { change: Change, result: Result<(), String> },
+    Saved { change: Change, result: Result<bool, String> },
+    /// Whether another window went on with the session.
+    Checked { check: u64, result: Result<bool, String> },
     /// Whether the engine took the tools.
     Tools(Result<McpAttachResult, String>),
     /// The computer waits until its user approves the key with this thumbprint.
@@ -103,6 +105,12 @@ struct Active {
     server: String,
     /// It is in the list of the sessions that connect again.
     is_kept: bool,
+    /// It is online, and nobody knows yet whether it may have the chat.
+    is_unsure: bool,
+    /// Counts the checks of that: only the last one is used.
+    checks: u64,
+    /// The bridge asked for the history meanwhile.
+    history: Option<(Option<String>, usize, Responder)>,
     link: Link,
     state: State,
     phase: Phase,
@@ -290,6 +298,10 @@ pub(in crate::app) struct Remote {
     /// The session of before that connects again, until it did.
     comes_back: Option<again::ComesBack>,
     looked: Option<again::Looked>,
+    /// Counts them: only the last one is used.
+    looks: u64,
+    /// The connection whose bridge is started again was in the list. What was taken out since stays out.
+    was_kept: bool,
     /// To the list of the sessions that connect again.
     saves: Option<again::Saves>,
     /// The user read that the list cannot be written.
@@ -342,6 +354,8 @@ impl Default for Remote {
             is_resumed: false,
             comes_back: None,
             looked: None,
+            looks: 0,
+            was_kept: false,
             saves: None,
             is_loss_told: false,
         }
@@ -456,6 +470,7 @@ impl App {
         takes_tools: bool,
     ) {
         self.remote.runs += 1;
+        let was_kept = self.remote.was_kept;
         self.remote_tries_no_more();
         let (run, tx) = (self.remote.runs, self.remote.tx.clone());
         tokio::spawn(async move {
@@ -469,7 +484,10 @@ impl App {
             is_known: self.remote.chats.contains(&session).then_some(true),
             session,
             server,
-            is_kept: false,
+            is_kept: was_kept,
+            is_unsure: false,
+            checks: 0,
+            history: None,
             link,
             state: State::Connecting,
             phase: Phase::Before,
@@ -510,6 +528,7 @@ impl App {
     fn remote_status(&self) -> Option<&'static str> {
         Some(match self.remote.active.as_ref()?.state {
             State::Connecting => "remote: connecting",
+            State::Online if self.remote.active.as_ref()?.is_unsure => "remote: connecting",
             State::Online => "remote: online",
             State::Offline => "remote: offline (retrying)",
         })
@@ -765,6 +784,7 @@ impl App {
             Happened::Newest(id) => active.link.entry(&id),
             Happened::Read { read, missed, responder } => self.remote_catches_up(read, missed, responder),
             Happened::Link(event) => self.on_link_event(event),
+            Happened::Checked { check, result } => self.on_remote_checked(check, result),
             Happened::Tools(result) => self.remote_has_tools(result),
             Happened::Look
             | Happened::Looked(_)
@@ -782,8 +802,7 @@ impl App {
                 match state {
                     State::Online => {
                         self.remote.chats.insert(active.session.clone());
-                        self.remote_is_kept();
-                        self.remote_is_back();
+                        self.remote_checks();
                     }
                     State::Offline => self.remote_is_away(),
                     State::Connecting => {}
@@ -813,6 +832,9 @@ impl App {
                 }
             }
             LinkEvent::GetState(responder) => responder.respond(json!({ "model": self.state.model })),
+            LinkEvent::History { after, limit, responder } if active.is_unsure => {
+                active.history = Some((after, limit, responder));
+            }
             LinkEvent::History { after, limit, responder } => self.remote_reads(after, limit, responder),
             LinkEvent::Tools(_) if !active.takes_tools => {}
             LinkEvent::Tools(tools) => {
@@ -822,6 +844,7 @@ impl App {
             LinkEvent::Ended { code } => {
                 let session = std::mem::take(&mut active.session);
                 let server = std::mem::take(&mut active.server);
+                let was_kept = active.is_kept;
                 self.remote_loses_requests();
                 let gate = std::mem::take(&mut self.remote.gate);
                 let comes_back = self.remote.comes_back.take();
@@ -833,12 +856,14 @@ impl App {
                     _ => {}
                 }
                 if self.remote_waits_for_its_place(code.as_deref()) {
+                    self.remote.gate = gate;
                     return;
                 }
                 if code.is_none() && self.remote.restarts > 0 {
                     self.remote.gate = gate;
                     self.remote.restarts -= 1;
                     self.remote.again = Some(session);
+                    self.remote.was_kept = was_kept;
                     return;
                 }
                 let why = code.map_or_else(
@@ -937,8 +962,10 @@ impl App {
             self.remote.again_at = None;
             let again = self.remote.again.take().filter(|session| self.is_this_session(session));
             // A connection that is there stays.
-            if let Some(session) = again.filter(|_| self.remote.active.is_none()) {
-                self.link_session(session, None).await;
+            match again.filter(|_| self.remote.active.is_none()) {
+                Some(_) if self.remote.comes_back.is_some() => self.remote_looks(Otherwise::Gone),
+                Some(session) => self.link_session(session, None).await,
+                None => {}
             }
         }
         let Some(active) = &self.remote.active else {
@@ -963,7 +990,7 @@ impl App {
         while self.remote_may_act() && (self.session_rests() || self.state.is_busy()) {
             let rests = self.session_rests();
             let Some(active) = &mut self.remote.active else { break };
-            if !rests && active.not_before.is_some_and(|time| Instant::now() < time) {
+            if active.is_unsure || !rests && active.not_before.is_some_and(|time| Instant::now() < time) {
                 break;
             }
             let Some(prompt) = active.prompts.pop_front() else { break };

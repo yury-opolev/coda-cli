@@ -142,15 +142,15 @@ impl App {
             return self.notice("This computer was never connected.", NoticeLevel::Info);
         };
         let not_started = self.remote_takes_back().await;
-        // The bridge of this session holds its files until it has signed out.
-        let gone = self.remote_stops().and_then(|active| active.link.end());
-        self.remote_ends();
-        self.tell_not_started(not_started);
         // First, so that nothing that happens to the job or to Coda brings them back.
         // This session can be connected to another server than the one of the settings.
         let change = Change::DropServer { server: server.clone(), session: self.state.session_id.clone() };
         let saved = self.remote_forgets(change).await;
         self.remote.has_forgotten = saved.is_ok();
+        // The bridge of this session holds its files until it has signed out.
+        let gone = self.remote_stops().and_then(|active| active.link.end());
+        self.remote_ends();
+        self.tell_not_started(not_started);
         if let Err(why) = saved {
             self.tell_sessions_not_forgotten(&why);
         }
@@ -249,13 +249,10 @@ impl App {
         };
         match (words, self.remote_status()) {
             (Control::Off, None) => {
-                // It can be about to connect again.
-                self.remote_ends();
                 self.remote_is_off("Remote control is off.").await;
             }
             (Control::Off, Some(_)) => {
                 let not_started = self.remote_takes_back().await;
-                self.remote_ends();
                 let text = "Remote control is off. This session goes on here; its chat stays in push-messenger.";
                 self.remote_is_off(text).await;
                 self.tell_not_started(not_started);
@@ -281,6 +278,8 @@ impl App {
             Some(session) => self.remote_forgets(Change::Drop { session }).await,
             None => Ok(()),
         };
+        // After that: another window that waits for the chat must not find the session in the list.
+        self.remote_ends();
         match saved {
             Ok(()) => self.notice(text, NoticeLevel::Info),
             Err(why) => self.tell_not_forgotten("Remote control is off now", &why),
@@ -360,9 +359,17 @@ impl App {
         let Some(session) = self.state.session_id.clone().filter(|id| !id.is_empty()) else {
             return self.notice("This session has no id yet. Try again in a moment.", NoticeLevel::Warning);
         };
-        // What the user says now counts, and not what was before.
-        self.remote.comes_back = None;
-        self.remote_tries_no_more();
+        match again::has_gone_on(&self.connection).await {
+            Ok(has_gone_on) => {
+                // What the user says now counts, and not what was before.
+                self.remote_tries_no_more();
+                self.remote_is_asked(&session);
+                if has_gone_on {
+                    return self.tell_that_it_went_on();
+                }
+            }
+            Err(why) => return self.notice(why, NoticeLevel::Warning),
+        }
         self.remote.restarts = 1;
         self.remote.gate = Gate::of(value);
         self.link_session(session, name).await;
@@ -638,7 +645,7 @@ mod tests {
         app.cmd_remote_control("").await;
         let first = app.remote.active.as_ref().unwrap().run;
         app.on_link_event(LinkEvent::Ended { code: None });
-        app.remote_step().await;
+        crate::app::remote::tests::tries(app).await;
         assert_eq!(app.remote.active.as_ref().unwrap().run, first + 1);
         assert!(notices(app).is_empty(), "{:?}", notices(app));
         app.on_link_event(LinkEvent::Ended { code: None });
@@ -648,10 +655,10 @@ mod tests {
 
         // With a reason, another start would end in the same way.
         app.cmd_remote_control("").await;
-        app.on_link_event(LinkEvent::Ended { code: Some("session_in_use".into()) });
+        app.on_link_event(LinkEvent::Ended { code: Some("not_connected".into()) });
         app.remote_step().await;
         assert!(app.remote_status().is_none());
-        assert_eq!(last(app), "This session is already open in another terminal.");
+        assert_eq!(last(app), "This computer isn't connected. Run /remote-setup.");
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@ const AGAIN: &str = "Connected to push-messenger again. Session requests: automa
 const OFF: &str = "Approvals are off in this session. Whoever controls your push-messenger account can run commands on \
                    this computer.";
 const HELD: &str = "push-messenger still has this session in use: it is open in another terminal, or its last run is not \
-                    released yet. Coda goes on trying for up to two minutes.";
+                    released yet. Coda goes on trying for about two minutes.";
 
 const BRIDGE: &str = r#"
 $in = [Console]::OpenStandardInput(); $out = [Console]::OpenStandardOutput()
@@ -64,6 +64,11 @@ fn console_helper() {
         conpty::helper_main(&mode);
     }
 }
+
+const GONE: &str = "This session was disconnected from push-messenger meanwhile, or the server was changed, so it does not \
+                    connect again.";
+const WENT_ON: &str = "This session went on in another terminal, and this window does not have that part. So it is not \
+                       connected here. Load it with /resume";
 
 struct World {
     sandbox: support::Sandbox,
@@ -144,6 +149,58 @@ impl Coda {
         self.says("/exit");
         assert_eq!(self.0.wait_exit(Duration::from_secs(30)), Some(0));
     }
+}
+
+/// Window 1 has the chat of the session, and window 2 waits for it.
+fn two_windows(world: &World) -> (Coda, Coda, String) {
+    let first = world.coda("");
+    first.says("hello");
+    first.shows("FIXTURE-REPLY");
+    first.says("/remote-control");
+    first.shows("remote: online");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while world.kept().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let [session] = world.kept().try_into().unwrap();
+    let second = world.coda(&format!("--resume {session}"));
+    second.shows(HELD);
+    (first, second, session)
+}
+
+#[test]
+fn off_in_one_window_holds_for_the_one_that_waits_and_no_work_of_the_first_is_lost() {
+    if std::env::var(HELPER_ENV).is_ok() {
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let provider = runtime.block_on(support::scripted_provider(vec![support::text_turn("FIXTURE-REPLY"); 50]));
+
+    let world = World::new(provider.endpoint.clone());
+    let (first, second, _) = two_windows(&world);
+    first.says("/remote-control off");
+    first.shows("Remote control is off. This session goes on here");
+    second.shows(GONE);
+    assert!(world.kept().is_empty());
+    let hellos = world.hellos();
+    std::thread::sleep(Duration::from_secs(12));
+    assert_eq!(world.hellos(), hellos, "nobody tries any more");
+    drop((first, second));
+
+    let world = World::new(provider.endpoint.clone());
+    let (first, second, session) = two_windows(&world);
+    first.says("MORE-WORK");
+    std::thread::sleep(Duration::from_secs(2));
+    first.shows("ready");
+    first.closes();
+    second.shows(WENT_ON);
+    second.says(&format!("/resume {session}"));
+    let text = second.shows(AGAIN);
+    assert!(text.contains("MORE-WORK"), "{text}");
+    drop(second);
+    let file = world.sandbox.cwd.path().join(".coda").join("sessions").join(format!("{session}.json"));
+    assert!(std::fs::read_to_string(file).unwrap().contains("MORE-WORK"));
 }
 
 #[test]

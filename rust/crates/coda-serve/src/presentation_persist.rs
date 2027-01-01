@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
 
 use coda_agent::system_context::SystemContextHandle;
+use coda_agent::session::conversation_of;
 use coda_agent::{SessionTranscriptStore, StoredUsage};
 use coda_llm::Message;
 use tokio::sync::{Mutex, Notify};
@@ -28,6 +29,8 @@ pub struct PresentationPersister {
     /// A session and its name that is not in the transcript yet: there is none before the first
     /// prompt. The next save writes it.
     unsaved_name: std::sync::Mutex<Option<(String, String)>>,
+    /// A session and its conversation as this engine read or saved it last.
+    known: std::sync::Mutex<Option<(String, u64)>>,
     wake: Arc<Notify>,
     started: OnceLock<()>,
     self_ref: OnceLock<Weak<PresentationPersister>>,
@@ -46,6 +49,7 @@ impl PresentationPersister {
             system_context,
             writer: Mutex::new(()),
             unsaved_name: Default::default(),
+            known: Default::default(),
             wake: Arc::new(Notify::new()),
             started: OnceLock::new(),
             self_ref: OnceLock::new(),
@@ -142,10 +146,31 @@ impl PresentationPersister {
                 Err(_) => state.mark_presentation_persist_failed(&checkpoint),
             }
         }
+        if result.is_ok() && !messages.is_empty() {
+            self.knows(session_id, conversation_of(messages));
+        }
         if result.is_ok() {
             self.write_name(&store, session_id).await;
         }
         result
+    }
+
+    /// The transcript of `session_id` has this conversation, and the engine has it too.
+    pub fn knows(&self, session_id: &str, conversation: u64) {
+        *self.known() = Some((session_id.to_owned(), conversation));
+    }
+
+    /// Whether another engine saved another conversation in the transcript of `session_id` since then.
+    pub async fn is_changed_elsewhere(&self, session_id: &str) -> std::io::Result<bool> {
+        let _writer = self.writer.lock().await;
+        let known = self.known().clone().filter(|(session, _)| session == session_id);
+        let Some((_, known)) = known else { return Ok(false) };
+        let saved = SessionTranscriptStore::new(&self.working_dir).saved_conversation(session_id).await?;
+        Ok(saved.is_some_and(|saved| saved != known))
+    }
+
+    fn known(&self) -> std::sync::MutexGuard<'_, Option<(String, u64)>> {
+        self.known.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Names the session `session_id`. Without a transcript the name waits for the first save. After

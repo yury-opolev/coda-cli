@@ -42,6 +42,8 @@ pub mod method {
     pub const SET_SYSTEM_CONTEXT: &str = "session/setSystemContext";
     /// Names the session (advertised as [`super::SESSION_NAME_CAPABILITY`]).
     pub const SET_NAME: &str = "session/setName";
+    /// Whether another engine saved the session since this one read or saved it.
+    pub const CHECK_SAVED: &str = "session/checkSaved";
     pub const REASONING_CAPABILITY: &str = "model/reasoningCapability";
     /// The active model's context tiers and the requested/effective tier.
     pub const CONTEXT_CAPABILITY: &str = "model/contextCapability";

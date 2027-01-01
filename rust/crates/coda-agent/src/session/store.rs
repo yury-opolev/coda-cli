@@ -32,6 +32,8 @@ use super::message_json;
 #[derive(Debug)]
 pub struct StoredSession {
     pub messages: Vec<Message>,
+    /// Tells this conversation from another one, as [`conversation_of`] does.
+    pub conversation: u64,
     /// When present, overrides the default system prompt for the session.
     pub system_prompt_override: Option<String>,
     /// The session's usage accounting, when it was saved with one.
@@ -426,6 +428,22 @@ impl SessionTranscriptStore {
         load_session_from_path(&path).await
     }
 
+    /// The number of the conversation in the file now; `None`: there is no file.
+    pub async fn saved_conversation(&self, session_id: &str) -> std::io::Result<Option<u64>> {
+        if !ids::is_valid(session_id) {
+            return Ok(None);
+        }
+        let text = match tokio::fs::read_to_string(self.file_path(session_id)).await {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let root: Value = serde_json::from_str(&text)?;
+        let messages = root.get("messages");
+        let messages = messages.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "not a transcript"))?;
+        Ok(Some(digest(messages)))
+    }
+
     // ── List ──────────────────────────────────────────────────────────────────
 
     /// Return summaries of all persisted sessions, newest first.
@@ -504,6 +522,19 @@ async fn read_root(path: &Path) -> Option<Value> {
     serde_json::from_str::<Value>(&text).ok()
 }
 
+/// A number for a conversation as it is in a transcript. It is equal for equal conversations, and only
+/// within one process.
+pub fn conversation_of(messages: &[Message]) -> u64 {
+    digest(&message_json::serialize_messages(messages))
+}
+
+fn digest(messages: &Value) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    messages.to_string().hash(&mut hasher);
+    hasher.finish()
+}
+
 /// The name in a transcript or a bundle, checked as one that the person types. A wrong one counts as
 /// none.
 pub(super) fn name_of(root: &Value) -> Option<String> {
@@ -525,7 +556,7 @@ pub(super) async fn load_session_from_path(path: &Path) -> Option<StoredSession>
         .and_then(|v| serde_json::from_value::<StoredUsage>(v.clone()).ok());
     let presentation = root.get("presentation").cloned();
     let system_context = root.get("systemContext").and_then(context_from_json);
-    Some(StoredSession { messages, system_prompt_override, usage, presentation, system_context, name: name_of(&root) })
+    Some(StoredSession { messages, conversation: digest(messages_raw), system_prompt_override, usage, presentation, system_context, name: name_of(&root) })
 }
 
 /// [{key, text}, ...], or None for an empty context.

@@ -1,0 +1,13 @@
+{
+  "type": "object",
+  "properties": {
+    "changedElsewhere": {
+      "type": "boolean",
+      "description": "The conversation in the session file is not the one that this engine read or saved last: another\nengine went on with the session. The next save of this one would replace that part.",
+      "default": false
+    }
+  },
+  "description": "`session/checkSaved`.",
+  "title": "CheckSavedResult",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

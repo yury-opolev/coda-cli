@@ -14,7 +14,6 @@ const NOT_AGAIN: &str = "This session did not connect to push-messenger again.";
 /// Coda as it starts with the session `s1`, and its events.
 struct Start {
     harness: Harness,
-    events: mpsc::UnboundedReceiver<RemoteEvent>,
     _dir: tempfile::TempDir,
 }
 
@@ -37,8 +36,7 @@ impl Start {
         std::fs::write(paths.settings(), json!({ "remote": settings }).to_string()).unwrap();
         let mut harness = app_pump(AccessMode::TrustedLocal, move |method, _| answer(method).map(Ok));
         harness.app.paths = paths;
-        let events = harness.app.remote.take_events();
-        Self { harness, events, _dir: dir }
+        Self { harness, _dir: dir }
     }
 
     fn was_connected(self) -> Self {
@@ -56,7 +54,7 @@ impl Start {
     async fn looks(&mut self) {
         let app = &mut self.harness.app;
         while app.remote.active.is_none() && app.remote.comes_back.is_some() {
-            let event = tokio::time::timeout(WAIT, self.events.recv()).await.expect("in time").unwrap();
+            let event = tokio::time::timeout(WAIT, events(app).recv()).await.expect("in time").unwrap();
             app.on_remote_event(event);
             app.remote_step().await;
         }
@@ -84,9 +82,22 @@ fn resumed() -> SessionIntent {
     SessionIntent::Resume("s1".into())
 }
 
+fn events(app: &mut App) -> &mut mpsc::UnboundedReceiver<RemoteEvent> {
+    app.remote.rx.as_mut().unwrap()
+}
+
+/// The server let the session in, and Coda looks whether it may stay.
 async fn is_online(app: &mut App) {
     app.on_link_event(LinkEvent::State { state: State::Online, code: None });
     app.remote_step().await;
+    while app.remote.active.as_ref().is_some_and(|active| active.is_unsure) {
+        let event = tokio::time::timeout(WAIT, events(app).recv()).await.expect("in time").unwrap();
+        // The program in the place of the bridge ends at once. That is of no interest here.
+        if !matches!(event.what, Happened::Link(_)) {
+            app.on_remote_event(event);
+            app.remote_step().await;
+        }
+    }
     saved(app).await;
 }
 
@@ -313,6 +324,7 @@ async fn what_goes_wrong_is_one_line_and_it_stays_remembered() {
     start.starts(&resumed()).await;
     let app = &mut start.harness.app;
     ends(app, None).await;
+    tries(app).await;
     assert!(app.remote_status().is_some() && notices(app).is_empty());
     ends(app, None).await;
     assert_eq!(notices(app), [format!("{NOT_AGAIN} push-agent-bridge stopped, so remote control is off. This session goes on.")]);
@@ -333,7 +345,7 @@ async fn off_ends_the_next_try_too() {
     start.harness.app.remote.is_resumed = true;
     start.harness.app.remote_connects_by_itself().await;
     start.harness.app.cmd_remote_control("off").await;
-    let event = tokio::time::timeout(WAIT, start.events.recv()).await.unwrap().unwrap();
+    let event = tokio::time::timeout(WAIT, events(&mut start.harness.app).recv()).await.unwrap().unwrap();
     start.harness.app.on_remote_event(event);
     start.harness.app.remote_step().await;
     assert!(!start.is_connecting() && !is_kept(&start.harness.app, "s1"));
@@ -348,7 +360,7 @@ async fn the_persons_own_command_is_first() {
     let run = start.harness.app.remote.active.as_ref().unwrap().run;
     let event = tokio::time::timeout(WAIT, async {
         loop {
-            let event = start.events.recv().await.unwrap();
+            let event = events(&mut start.harness.app).recv().await.unwrap();
             if matches!(event.what, Happened::Looked(_)) {
                 return event;
             }
@@ -407,7 +419,7 @@ async fn sessions_that_are_gone_go_from_the_list() {
     std::fs::write(&file, list.to_string()).unwrap();
     app.cmd_remote_control("").await;
     is_online(app).await;
-    hears_of_it(app, &mut start.events).await;
+    hears_of_it(app).await;
     for _ in 0..100 {
         if !is_kept(app, "gone") {
             break;
@@ -418,9 +430,9 @@ async fn sessions_that_are_gone_go_from_the_list() {
 }
 
 /// The loop hears that the list was written, or not.
-async fn hears_of_it(app: &mut App, events: &mut mpsc::UnboundedReceiver<RemoteEvent>) {
+async fn hears_of_it(app: &mut App) {
     loop {
-        let event = tokio::time::timeout(WAIT, events.recv()).await.expect("in time").unwrap();
+        let event = tokio::time::timeout(WAIT, events(app).recv()).await.expect("in time").unwrap();
         if matches!(event.what, Happened::Saved { .. }) {
             return app.on_remote_event(event);
         }
@@ -435,7 +447,7 @@ async fn a_list_that_cannot_be_written_is_said_once() {
     for _ in 0..2 {
         app.cmd_remote_control("").await;
         is_online(app).await;
-        hears_of_it(app, &mut start.events).await;
+        hears_of_it(app).await;
         app.remote_ends();
     }
     let lines = notices(app);
@@ -465,7 +477,7 @@ async fn a_late_look_at_one_session_connects_no_other_one() {
     let app = &mut start.harness.app;
     app.remote.is_resumed = true;
     app.remote_connects_by_itself().await;
-    let late = tokio::time::timeout(WAIT, start.events.recv()).await.unwrap().unwrap();
+    let late = tokio::time::timeout(WAIT, events(app).recv()).await.unwrap().unwrap();
     app.state.session_id = Some("s2".into());
     app.remote.is_resumed = true;
     app.remote_step().await;
@@ -580,7 +592,13 @@ async fn another_coda_that_writes_holds_nobody_up() {
     app.cmd_remote_control("").await;
     let held = holds_the_list(app);
     app.on_link_event(LinkEvent::State { state: State::Online, code: None });
-    tokio::time::timeout(Duration::from_millis(1_000), app.remote_step()).await.expect("the screen goes on");
+    while app.remote.active.as_ref().unwrap().is_unsure {
+        let event = events(app).recv().await.unwrap();
+        if matches!(event.what, Happened::Checked { .. }) {
+            app.on_remote_event(event);
+            tokio::time::timeout(Duration::from_millis(1_000), app.remote_step()).await.expect("the screen goes on");
+        }
+    }
     assert!(!is_kept(app, "s1"));
     drop(held);
     for _ in 0..100 {
@@ -645,7 +663,7 @@ async fn a_clean_that_fails_says_what_does_not_come_back() {
 
 const AWAY: &str = "push-messenger cannot be reached now, so this session is not connected again yet. Coda goes on trying.";
 const HELD: &str = "push-messenger still has this session in use: it is open in another terminal, or its last run is not \
-                    released yet. Coda goes on trying for up to two minutes.";
+                    released yet. Coda goes on trying for about two minutes.";
 
 async fn is_offline(app: &mut App) {
     app.on_link_event(LinkEvent::State { state: State::Offline, code: Some("server_away".into()) });
@@ -661,9 +679,14 @@ async fn was_offline_for(app: &mut App, seconds: u64) {
 /// The first refusal was `seconds` ago, and the next try is due.
 async fn tries_again_after(app: &mut App, seconds: u64) {
     app.remote.comes_back.as_mut().unwrap().refused_since = Instant::now().checked_sub(Duration::from_secs(seconds));
-    app.remote.again_at = Some(Instant::now());
-    app.remote_step().await;
+    tries_again(app).await;
     assert!(app.remote.active.is_some(), "it tries after {seconds} s");
+}
+
+/// The next try is due, and Coda looks whether it may.
+async fn tries_again(app: &mut App) {
+    app.remote.again_at = app.remote.again_at.map(|_| Instant::now());
+    tries(app).await;
 }
 
 #[tokio::test]
@@ -705,7 +728,7 @@ async fn the_loop_wakes_up_to_tell_that_the_server_is_away() {
     is_offline(&mut start.harness.app).await;
     let look = async {
         loop {
-            if matches!(start.events.recv().await.unwrap().what, Happened::Look) {
+            if matches!(events(&mut start.harness.app).recv().await.unwrap().what, Happened::Look) {
                 return;
             }
         }
@@ -722,7 +745,10 @@ async fn neither_a_first_connection_nor_a_short_loss_tells_that_the_server_is_aw
     app.cmd_remote_control("").await;
     for _ in 0..2 {
         is_offline(app).await;
-        assert!(app.remote.comes_back.is_none());
+        if let Some(back) = &mut app.remote.comes_back {
+            back.away_since = Instant::now().checked_sub(Duration::from_secs(60));
+        }
+        app.remote_step().await;
         is_online(app).await;
     }
     assert!(notices(app).is_empty(), "{:?}", notices(app));
@@ -800,4 +826,221 @@ async fn off_another_session_and_closing_end_the_wait_for_the_place() {
         assert!(app.remote.active.is_none() && app.remote.again.is_none(), "{case}");
         assert_eq!(is_kept(app, "s1"), case == "another");
     }
+}
+
+const GONE: &str = "This session was disconnected from push-messenger meanwhile, or the server was changed, so it does not \
+                    connect again. Run /remote-control to connect it.";
+
+fn went_on(what: &str) -> String {
+    format!("This session went on in another terminal, and this window does not have that part. So it is not connected here. Load it with /resume s1{what}")
+}
+
+/// What another window does to the list.
+async fn is_ended_elsewhere(app: &App, how: &str) {
+    match how {
+        "off" => { kept::change(&app.paths, &Change::Drop { session: "s1".into() }).unwrap(); }
+        "clean" => { kept::change(&app.paths, &Change::DropServer { server: SERVER.into(), session: None }).unwrap(); }
+        _ => {
+            let remote = json!({ "server": "https://other.example.com", "bridgePath": std::env::current_exe().unwrap() });
+            std::fs::write(app.paths.settings(), json!({ "remote": remote }).to_string()).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_is_ended_elsewhere_during_the_wait_is_tried_no_more() {
+    for how in ["off", "clean", "server"] {
+        let mut start = Start::of("default", json!({})).was_connected();
+        start.starts(&resumed()).await;
+        let app = &mut start.harness.app;
+        ends(app, Some("session_in_use")).await;
+        is_ended_elsewhere(app, how).await;
+        tries_again(app).await;
+        assert!(app.remote.active.is_none() && app.remote.again.is_none(), "{how}");
+        assert_eq!(notices(app), [GONE], "{how}");
+        assert_eq!(is_kept(app, "s1"), how == "server");
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_is_ended_elsewhere_during_a_try_is_disconnected_and_not_written_again() {
+    for how in ["off", "clean", "server"] {
+        let mut start = Start::of("bypassPermissions", json!({})).was_connected();
+        start.starts(&resumed()).await;
+        let app = &mut start.harness.app;
+        assert!(app.remote.active.is_some());
+        is_ended_elsewhere(app, how).await;
+        is_online(app).await;
+        assert!(app.remote.active.is_none() && app.remote.comes_back.is_none(), "{how}");
+        assert_eq!(notices(app), [GONE], "{how}");
+        assert_eq!(is_kept(app, "s1"), how == "server", "{how}");
+    }
+}
+
+#[tokio::test]
+async fn what_the_person_types_connects_and_is_written_whatever_the_list_says() {
+    let mut start = Start::of("default", json!({}));
+    let app = &mut start.harness.app;
+    app.cmd_remote_control("").await;
+    is_online(app).await;
+    assert!(app.remote.active.is_some() && is_kept(app, "s1") && notices(app).is_empty());
+}
+
+/// An engine that says whether another one went on with the session.
+fn with_other_engine(remote: Value) -> (Start, Arc<std::sync::atomic::AtomicBool>) {
+    let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answer = Arc::clone(&changed);
+    let start = Start::on(move |method| Some(match method {
+        "session/getState" => snapshot("default"),
+        "session/checkSaved" => json!({ "changedElsewhere": answer.load(std::sync::atomic::Ordering::SeqCst) }),
+        _ => json!({ "ok": true }),
+    }), remote);
+    (start, changed)
+}
+
+fn goes_on(changed: &std::sync::atomic::AtomicBool) {
+    changed.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn a_window_with_an_older_history_does_not_take_the_chat() {
+    // During the wait, and between the last look and the connection.
+    for is_waiting in [true, false] {
+        let (start, changed) = with_other_engine(json!({}));
+        let mut start = start.was_connected();
+        start.starts(&resumed()).await;
+        let app = &mut start.harness.app;
+        if is_waiting {
+            ends(app, Some("session_in_use")).await;
+            goes_on(&changed);
+            tries_again(app).await;
+        } else {
+            goes_on(&changed);
+            is_online(app).await;
+        }
+        assert!(app.remote.active.is_none() && app.remote.again.is_none());
+        assert_eq!(notices(app), [went_on(". Then it connects again.")]);
+        assert!(is_kept(app, "s1"), "after the next /resume it connects");
+    }
+}
+
+#[tokio::test]
+async fn a_command_and_a_connection_that_comes_back_look_too() {
+    let (mut start, changed) = with_other_engine(json!({}));
+    let app = &mut start.harness.app;
+    app.cmd_remote_control("").await;
+    is_online(app).await;
+    assert!(notices(app).is_empty());
+    // The connection was lost for long, and another window had the chat meanwhile.
+    is_offline(app).await;
+    goes_on(&changed);
+    is_online(app).await;
+    assert!(app.remote.active.is_none());
+    assert_eq!(notices(app), [went_on(". Then it connects again.")]);
+    app.cmd_remote_control("--name Shop").await;
+    assert!(app.remote.active.is_none() && app.state.session_name().is_none());
+    assert_eq!(notices(app).last().unwrap(), &went_on(", then run /remote-control."));
+}
+
+#[tokio::test]
+async fn nothing_from_the_chat_runs_before_the_window_may_have_it() {
+    let mut chat = chat_with("default", accepted()).await;
+    chat.bridge.notify("attach/state", Some(json!({ "state": "online" }))).unwrap();
+    let _history = chat.asks("session/getHistory", json!({ "afterId": null, "limit": 10 }));
+    let prompt = chat.writes("p1", "remote", "from the phone");
+    for _ in 0..3 {
+        let event = tokio::time::timeout(WAIT, chat.events.recv()).await.unwrap().unwrap();
+        assert!(matches!(event.what, Happened::Link(_)));
+        chat.harness.app.on_remote_event(event);
+    }
+    chat.harness.app.remote_step().await;
+    assert_eq!(chat.harness.app.remote_status(), Some("remote: connecting"));
+    assert!(chat.engine_was_asked("session/prompt").is_empty() && chat.engine_was_asked("session/getHistory").is_empty());
+    // It went on elsewhere: the text is not taken, so the bridge keeps it.
+    let active = chat.harness.app.remote.active.as_ref().unwrap();
+    let event = RemoteEvent { run: active.run, what: Happened::Checked { check: active.checks, result: Ok(true) } };
+    chat.harness.app.on_remote_event(event);
+    chat.harness.app.remote_step().await;
+    assert!(prompt.await.unwrap_or_else(|_| Err(coda_proto::ResponseError { code: 0, message: String::new(), data: None })).is_err());
+    assert!(chat.engine_was_asked("session/prompt").is_empty());
+}
+
+#[tokio::test]
+async fn a_command_waits_for_the_place_too_and_keeps_what_was_asked() {
+    for was_waiting in [true, false] {
+        let mut start = Start::of("default", json!({}));
+        if was_waiting {
+            start = start.was_connected();
+            start.starts(&resumed()).await;
+            ends(&mut start.harness.app, Some("session_in_use")).await;
+        }
+        let app = &mut start.harness.app;
+        app.cmd_remote_control("--session-requests refuse").await;
+        let before = notices(app).len();
+        ends(app, Some("session_in_use")).await;
+        assert_eq!(notices(app)[before..], [HELD], "at once: the person looks at it");
+        tries_again_after(app, 40).await;
+        ends(app, Some("session_in_use")).await;
+        tries_again_after(app, 50).await;
+        assert_eq!(app.remote.gate.value.name(), "refuse");
+        is_online(app).await;
+        let connected = "Connected to push-messenger. Session requests: refuse. Run /remote-control off to disconnect.";
+        assert_eq!(notices(app)[before..], [HELD, connected]);
+        assert!(is_kept(app, "s1"));
+    }
+    let mut start = Start::of("default", json!({}));
+    let app = &mut start.harness.app;
+    app.cmd_remote_control("").await;
+    app.remote.comes_back.as_mut().unwrap().refused_since = Instant::now().checked_sub(Duration::from_secs(101));
+    ends(app, Some("session_in_use")).await;
+    assert_eq!(notices(app), ["This session is already open in another terminal."]);
+    assert!(app.remote.again.is_none() && !is_kept(app, "s1"));
+}
+
+#[tokio::test]
+async fn the_time_without_a_server_does_not_count_for_the_place() {
+    let mut start = Start::of("default", json!({})).was_connected();
+    start.starts(&resumed()).await;
+    let app = &mut start.harness.app;
+    ends(app, Some("session_in_use")).await;
+    // 150 seconds since the first refusal, and 120 of them without a server.
+    tries_again_after(app, 150).await;
+    is_offline(app).await;
+    app.remote.comes_back.as_mut().unwrap().away_since = Instant::now().checked_sub(Duration::from_secs(120));
+    ends(app, Some("session_in_use")).await;
+    assert!(app.remote.again.is_some(), "{:?}", notices(app));
+    let since = app.remote.comes_back.as_ref().unwrap().refused_since.unwrap().elapsed();
+    assert!((29..32).contains(&since.as_secs()), "{since:?}");
+}
+
+#[tokio::test]
+async fn a_bridge_that_is_started_again_writes_nothing_again() {
+    let mut start = Start::of("default", json!({}));
+    let app = &mut start.harness.app;
+    app.cmd_remote_control("").await;
+    is_online(app).await;
+    // Another window ended it, and the bridge of this one dies.
+    is_ended_elsewhere(app, "off").await;
+    ends(app, None).await;
+    assert!(app.remote.active.is_some());
+    is_online(app).await;
+    assert!(!is_kept(app, "s1"));
+}
+
+#[tokio::test]
+async fn off_is_written_before_another_window_can_have_the_chat() {
+    let mut chat = live("default").await;
+    std::fs::create_dir_all(&chat.harness.app.paths.user_root).unwrap();
+    keeps(&chat.harness.app, "s1");
+    let held = holds_the_list(&chat.harness.app);
+    let inbound = &mut chat.inbound;
+    let looks = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        while let Ok(message) = tokio::time::timeout(Duration::from_millis(100), inbound.recv()).await {
+            assert!(message.is_some(), "the bridge went before the list was written");
+        }
+        drop(held);
+    };
+    tokio::join!(chat.harness.app.cmd_remote_control("off"), looks);
+    assert!(!is_kept(&chat.harness.app, "s1") && chat.harness.app.remote.active.is_none());
 }

@@ -362,6 +362,23 @@ A person can give the session a name.
 - **Where to read it:** `sessionName` in the answer of `initialize`, when the resumed session has a name, and `name`
   in `session/listSessions`. Without a name the field is missing.
 
+### One session in two engines (Rust)
+
+Nothing stops two engines from opening the same session. Each one keeps the whole conversation and writes all of it
+with its next save, so the last one replaces what the other one added. Before a client goes on with a session after
+a pause, it can ask:
+
+```jsonc
+// request (requires `initialize`)
+{ "method": "session/checkSaved" }
+// result
+{ "changedElsewhere": true }
+```
+
+`true`: the conversation in the session file is not the one that this engine read or saved last. Start an engine on the
+session again to read it. A new name, usage or the timeline alone do not count. Without a file the answer is `false`.
+A file that cannot be read is an error (`-32603`). An older engine does not know the method (`-32601`).
+
 ### Rich history, interaction and configuration (Rust)
 
 | Method | Params | Result |

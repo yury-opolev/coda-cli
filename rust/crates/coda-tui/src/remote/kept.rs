@@ -8,10 +8,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use coda_boot::settings_store::{read_document, save_changes_within, SettingsError};
+use coda_boot::settings_store::{read_document, update_within, SettingsError};
 use serde_json::{json, Map, Value};
 
-use crate::config::Paths;
+use crate::config::{Paths, Settings};
+use crate::remote::RemoteSettings;
 
 const FILE: &str = "remote-sessions.json";
 /// The sessions that connected last stay.
@@ -27,6 +28,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(2);
 pub enum Change {
     /// The session is a chat on this server.
     Keep { server: String, session: String },
+    /// A session that was a chat is one again. Only when nobody took it out meanwhile.
+    Renew { server: String, session: String },
     /// The user ended it, or its chat was deleted.
     Drop { session: String },
     /// This computer was disconnected from the server. `session`: one that goes too, whatever server it is on.
@@ -50,8 +53,15 @@ pub fn holds(paths: &Paths, server: &str, session: &str) -> bool {
     entry.and_then(|entry| entry["folder"].as_str()) == Some(folder(paths).as_str())
 }
 
-/// Makes the change, and leaves what another Coda wrote meanwhile.
-pub fn change(paths: &Paths, change: &Change) -> Result<(), SettingsError> {
+/// Makes the change, and leaves what another Coda wrote meanwhile. `false`: a [`Change::Renew`] found nothing,
+/// because the session was ended or the server was changed.
+pub fn change(paths: &Paths, change: &Change) -> Result<bool, SettingsError> {
+    if let Change::Renew { server, .. } = change {
+        let settings = Settings::load(paths).ok().map(|settings| RemoteSettings::of(&settings));
+        if settings.and_then(|settings| settings.server).as_ref() != Some(server) {
+            return Ok(false);
+        }
+    }
     edit(paths, |list| match change {
         Change::Keep { server, session } => {
             let sessions = list.entry(server).or_insert_with(|| json!({}));
@@ -60,15 +70,23 @@ pub fn change(paths: &Paths, change: &Change) -> Result<(), SettingsError> {
             }
             sessions[session] = json!({ "folder": folder(paths), "at": chrono::Utc::now().timestamp() });
             drop_the_oldest(list);
+            true
+        }
+        Change::Renew { server, session } => {
+            let entry = list.get_mut(server).and_then(|sessions| sessions.get_mut(session));
+            let entry = entry.filter(|entry| entry["folder"].as_str() == Some(folder(paths).as_str()));
+            entry.map(|entry| entry["at"] = json!(chrono::Utc::now().timestamp())).is_some()
         }
         Change::Drop { session } => {
             drop_session(list, session);
+            true
         }
         Change::DropServer { server, session } => {
             list.remove(server);
             if let Some(session) = session {
                 drop_session(list, session);
             }
+            true
         }
     })
 }
@@ -79,13 +97,8 @@ fn drop_session(list: &mut Map<String, Value>, session: &str) {
     }
 }
 
-/// Only what `change` changed is written, under a lock.
-fn edit(paths: &Paths, change: impl FnOnce(&mut Map<String, Value>)) -> Result<(), SettingsError> {
-    let path = file(paths);
-    let before = read_document(&path)?.unwrap_or_else(|| json!({}));
-    let mut after = before.clone();
-    after.as_object_mut().map(change);
-    if after == before { Ok(()) } else { save_changes_within(&path, &before, &after, LOCK_WAIT) }
+fn edit<T>(paths: &Paths, change: impl FnOnce(&mut Map<String, Value>) -> T) -> Result<T, SettingsError> {
+    update_within(&file(paths), LOCK_WAIT, change)
 }
 
 /// When the session connected last, in seconds.
@@ -201,6 +214,30 @@ mod tests {
         change(&paths, &both).unwrap();
         assert!(!holds(&paths, SERVER, "s1") && holds(&paths, SERVER, "s2"));
         assert!(!holds(&paths, other, "s1") && !holds(&paths, other, "s2"));
+    }
+
+    #[test]
+    fn a_session_is_renewed_only_when_nobody_ended_it() {
+        let (dir, paths) = profile();
+        std::fs::create_dir_all(&paths.user_root).unwrap();
+        let has_server = |server: &str| {
+            std::fs::write(paths.settings(), json!({ "remote": { "server": server } }).to_string()).unwrap();
+        };
+        let renew = |paths: &Paths| change(paths, &Change::Renew { server: SERVER.into(), session: "s1".into() }).unwrap();
+        has_server(SERVER);
+        assert!(!renew(&paths) && !file(&paths).exists());
+        keep(&paths, "s1");
+        age(&paths, 3);
+        assert!(renew(&paths));
+        assert!(read(&paths)[SERVER]["s1"]["at"].as_i64().unwrap() > chrono::Utc::now().timestamp() - 60);
+        let other = Paths::new(dir.path().join("theirs")).with_user_root(&paths.user_root);
+        std::fs::create_dir_all(&other.project_root).unwrap();
+        assert!(!renew(&other));
+        has_server("https://other.example.com");
+        assert!(!renew(&paths));
+        has_server(SERVER);
+        change(&paths, &Change::Drop { session: "s1".into() }).unwrap();
+        assert!(!renew(&paths) && !holds(&paths, SERVER, "s1"));
     }
 
     #[test]

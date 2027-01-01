@@ -609,11 +609,18 @@ Connected to push-messenger again. Session requests: automatic. Run /remote-cont
 - **When it does not work,** one line says why. No browser opens, and Coda asks nothing. The next time you resume the
   session, Coda tries again. When only the network is away, it goes on trying. It tells
   you so after eight seconds, because the server often needs a moment.
-- **The same session in two windows:** the first one keeps the chat. The second one goes on trying for up to two minutes
+- **The same session in two windows:** the first one keeps the chat. The second one goes on trying for about two minutes
   and tells you once. When you close the first one meanwhile, the second one gets the chat. Else it says at the end
   that the session is already open in another terminal.
+- **Off in one window holds for the one that waits.** It stops trying, and one line says so. The same holds after
+  `/remote-clean`, and when you set up another server.
+- **No work of the first window is lost to the chat.** When the session went on there, the second window has an older
+  history and does not connect. One line gives you the command: `/resume <id>` loads the session again. Coda looks at
+  this before each connection, also after `/remote-control`. It does not stop you from typing in an older window: the
+  next turn there still replaces what the other window added.
 - **After a crash** push-messenger can hold the session for up to 90 seconds. Coda goes on trying in the same way and
-  then connects. `/remote-control off`, another session and closing Coda end that at once.
+  then connects, also after `/remote-control`. The time without a network does not count. `/remote-control off`, another
+  session and closing Coda end that at once.
 - **Only your own profile decides:** the list is in `~/.coda/remote-sessions.json`. An entry counts for one session, one
   server and one folder, so a session file or a project from somebody else connects nothing. Coda keeps the last 200
   sessions. One that is gone leaves the list 30 days after its last connection.
