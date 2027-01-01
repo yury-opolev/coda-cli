@@ -20,7 +20,8 @@ const SERVER: &str = "https://chat.example.com";
 const AGAIN: &str = "Connected to push-messenger again. Session requests: automatic. Run /remote-control off to disconnect.";
 const OFF: &str = "Approvals are off in this session. Whoever controls your push-messenger account can run commands on \
                    this computer.";
-const IN_USE: &str = "This session did not connect to push-messenger again. This session is already open in another terminal.";
+const HELD: &str = "push-messenger still has this session in use: it is open in another terminal, or its last run is not \
+                    released yet. Coda goes on trying for up to two minutes.";
 
 const BRIDGE: &str = r#"
 $in = [Console]::OpenStandardInput(); $out = [Console]::OpenStandardOutput()
@@ -49,6 +50,9 @@ catch {
     while ($null -ne (Hear)) { }
     exit 1
 }
+# The server needs a moment for a new device. The bridge then says what it says of a server that is away.
+Tell @{ jsonrpc = '2.0'; method = 'attach/state'; params = @{ state = 'offline'; code = 'server_away' } }
+Start-Sleep -Milliseconds 1500
 Tell @{ jsonrpc = '2.0'; method = 'attach/state'; params = @{ state = 'online' } }
 while ($null -ne (Hear)) { }
 "#;
@@ -169,6 +173,7 @@ fn only_a_resumed_session_connects_again_and_only_until_off() {
     let again = world.coda("--continue");
     let text = again.shows(AGAIN);
     assert!(!text.contains(OFF), "{text}");
+    assert!(!text.contains("cannot be reached"), "{text}");
     // Killed, as in a crash.
     drop(again);
     assert_eq!(world.kept(), [session.as_str()]);
@@ -178,8 +183,11 @@ fn only_a_resumed_session_connects_again_and_only_until_off() {
 
     // The same session in a second window: the first one keeps the chat.
     let second = world.coda(&format!("--resume {session}"));
-    second.shows(IN_USE);
+    second.shows(HELD);
     assert!(yolo.shows("remote: online").contains(AGAIN));
+    // The first one closes while the second one waits: now the second one gets the chat.
+    yolo.closes();
+    second.shows(AGAIN);
     drop(second);
 
     let hellos = world.hellos();
@@ -202,7 +210,6 @@ fn only_a_resumed_session_connects_again_and_only_until_off() {
     assert_eq!(world.hellos(), hellos, "no new session, no fork and no headless run starts the bridge");
 
     // `/resume` in Coda, from a new session.
-    yolo.closes();
     let other = world.coda("");
     other.says(&format!("/resume {session}"));
     other.shows(AGAIN);

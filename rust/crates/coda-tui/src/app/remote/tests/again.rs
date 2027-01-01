@@ -319,40 +319,6 @@ async fn what_goes_wrong_is_one_line_and_it_stays_remembered() {
 }
 
 #[tokio::test]
-async fn without_a_network_one_line_says_so_and_it_connects_later() {
-    let mut start = Start::of("default", json!({})).was_connected();
-    start.starts(&resumed()).await;
-    let app = &mut start.harness.app;
-    for _ in 0..3 {
-        app.on_link_event(LinkEvent::State { state: State::Offline, code: Some("server_away".into()) });
-        app.remote_step().await;
-    }
-    let away = "push-messenger cannot be reached now, so this session is not connected again yet. Coda goes on trying.";
-    assert_eq!(notices(app), [away]);
-    is_online(app).await;
-    assert_eq!(notices(app), [away, AGAIN]);
-}
-
-#[tokio::test]
-async fn a_session_that_is_open_elsewhere_is_tried_a_few_times_and_then_left_alone() {
-    let mut start = Start::of("default", json!({})).was_connected();
-    start.starts(&resumed()).await;
-    let app = &mut start.harness.app;
-    for _ in 0..3 {
-        let run = app.remote.active.as_ref().expect("it tries").run;
-        ends(app, Some("session_in_use")).await;
-        assert!(app.remote_status().is_none() && notices(app).is_empty(), "{:?}", notices(app));
-        app.remote.again_at = Some(Instant::now());
-        app.remote_step().await;
-        assert_eq!(app.remote.active.as_ref().unwrap().run, run + 1);
-    }
-    ends(app, Some("session_in_use")).await;
-    app.remote_step().await;
-    assert_eq!(notices(app), [format!("{NOT_AGAIN} This session is already open in another terminal.")]);
-    assert!(app.remote_status().is_none() && is_kept(app, "s1"));
-}
-
-#[tokio::test]
 async fn off_ends_the_next_try_too() {
     let mut start = Start::of("default", json!({})).was_connected();
     start.starts(&resumed()).await;
@@ -675,4 +641,163 @@ async fn a_clean_that_fails_says_what_does_not_come_back() {
     let app = &mut start.harness.app;
     app.on_remote_computer(commands::Job::Setup, SERVER.into(), Err(Refusal("unreachable".into())));
     assert!(!notices(app).pop().unwrap().contains("Sessions"));
+}
+
+const AWAY: &str = "push-messenger cannot be reached now, so this session is not connected again yet. Coda goes on trying.";
+const HELD: &str = "push-messenger still has this session in use: it is open in another terminal, or its last run is not \
+                    released yet. Coda goes on trying for up to two minutes.";
+
+async fn is_offline(app: &mut App) {
+    app.on_link_event(LinkEvent::State { state: State::Offline, code: Some("server_away".into()) });
+    app.remote_step().await;
+}
+
+/// The session is offline for `seconds`.
+async fn was_offline_for(app: &mut App, seconds: u64) {
+    app.remote.comes_back.as_mut().unwrap().away_since = Instant::now().checked_sub(Duration::from_secs(seconds));
+    app.remote_step().await;
+}
+
+/// The first refusal was `seconds` ago, and the next try is due.
+async fn tries_again_after(app: &mut App, seconds: u64) {
+    app.remote.comes_back.as_mut().unwrap().refused_since = Instant::now().checked_sub(Duration::from_secs(seconds));
+    app.remote.again_at = Some(Instant::now());
+    app.remote_step().await;
+    assert!(app.remote.active.is_some(), "it tries after {seconds} s");
+}
+
+#[tokio::test]
+async fn a_server_that_needs_a_moment_for_a_new_device_is_not_away() {
+    let mut start = Start::of("default", json!({})).was_connected();
+    start.starts(&resumed()).await;
+    let app = &mut start.harness.app;
+    for _ in 0..3 {
+        is_offline(app).await;
+    }
+    was_offline_for(app, 4).await;
+    assert!(notices(app).is_empty(), "{:?}", notices(app));
+    is_online(app).await;
+    assert_eq!(notices(app), [AGAIN]);
+    app.remote_step().await;
+    assert_eq!(notices(app), [AGAIN]);
+}
+
+#[tokio::test]
+async fn a_server_that_is_away_is_told_once_and_the_session_connects_later() {
+    let mut start = Start::of("default", json!({})).was_connected();
+    start.starts(&resumed()).await;
+    let app = &mut start.harness.app;
+    is_offline(app).await;
+    for seconds in [9, 30, 300] {
+        was_offline_for(app, seconds).await;
+        // A later try of the bridge does not begin the time again.
+        is_offline(app).await;
+    }
+    assert_eq!(notices(app), [AWAY]);
+    is_online(app).await;
+    assert_eq!(notices(app), [AWAY, AGAIN]);
+}
+
+#[tokio::test]
+async fn the_loop_wakes_up_to_tell_that_the_server_is_away() {
+    let mut start = Start::of("default", json!({})).was_connected();
+    start.starts(&resumed()).await;
+    is_offline(&mut start.harness.app).await;
+    let look = async {
+        loop {
+            if matches!(start.events.recv().await.unwrap().what, Happened::Look) {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(12), look).await.expect("a look");
+    start.harness.app.remote_step().await;
+    assert_eq!(start.lines(), [AWAY]);
+}
+
+#[tokio::test]
+async fn neither_a_first_connection_nor_a_short_loss_tells_that_the_server_is_away() {
+    let mut start = Start::of("default", json!({}));
+    let app = &mut start.harness.app;
+    app.cmd_remote_control("").await;
+    for _ in 0..2 {
+        is_offline(app).await;
+        assert!(app.remote.comes_back.is_none());
+        is_online(app).await;
+    }
+    assert!(notices(app).is_empty(), "{:?}", notices(app));
+}
+
+#[tokio::test]
+async fn a_place_that_is_held_is_tried_until_it_must_be_free() {
+    let mut start = Start::of("default", json!({})).was_connected();
+    start.starts(&resumed()).await;
+    let app = &mut start.harness.app;
+    // The bridge of a Coda that just closed gives the place back soon: nobody is told.
+    for seconds in [0, 4, 8] {
+        ends(app, Some("session_in_use")).await;
+        assert!(app.remote_status().is_none() && notices(app).is_empty(), "{:?}", notices(app));
+        tries_again_after(app, seconds).await;
+    }
+    for seconds in [13, 40, 89, 99] {
+        app.remote.comes_back.as_mut().unwrap().refused_since = Instant::now().checked_sub(Duration::from_secs(seconds));
+        ends(app, Some("session_in_use")).await;
+        assert_eq!(notices(app), [HELD], "{seconds}");
+        tries_again_after(app, seconds).await;
+    }
+    app.remote.comes_back.as_mut().unwrap().refused_since = Instant::now().checked_sub(Duration::from_secs(101));
+    ends(app, Some("session_in_use")).await;
+    app.remote_step().await;
+    let end = format!("{NOT_AGAIN} This session is already open in another terminal.");
+    assert_eq!(notices(app), [HELD.to_owned(), end]);
+    assert!(app.remote_status().is_none() && app.remote.again.is_none() && is_kept(app, "s1"));
+}
+
+#[tokio::test]
+async fn a_place_that_becomes_free_connects_the_session() {
+    let mut start = Start::of("default", json!({})).was_connected();
+    start.starts(&resumed()).await;
+    let app = &mut start.harness.app;
+    ends(app, Some("session_in_use")).await;
+    tries_again_after(app, 60).await;
+    ends(app, Some("session_in_use")).await;
+    tries_again_after(app, 70).await;
+    is_online(app).await;
+    assert_eq!(notices(app), [HELD, AGAIN]);
+    // Later the place is lost to nobody: this is a connection like each other one.
+    ends(app, Some("session_in_use")).await;
+    assert_eq!(notices(app).last().unwrap(), "This session is already open in another terminal.");
+    assert!(app.remote.again.is_none());
+}
+
+#[tokio::test]
+async fn off_another_session_and_closing_end_the_wait_for_the_place() {
+    for case in ["off", "another", "close"] {
+        let mut start = Start::of("default", json!({})).was_connected();
+        start.starts(&resumed()).await;
+        let app = &mut start.harness.app;
+        ends(app, Some("session_in_use")).await;
+        tries_again_after(app, 50).await;
+        ends(app, Some("session_in_use")).await;
+        match case {
+            "off" => app.cmd_remote_control("off").await,
+            "another" => {
+                app.state.session_id = Some("s2".into());
+                app.remote.is_resumed = true;
+                app.remote_step().await;
+                start.looks().await;
+            }
+            _ => {
+                let begun = Instant::now();
+                let _ = app.finish(Ok(()), begun).await;
+                assert!(begun.elapsed() < Duration::from_secs(3));
+                continue;
+            }
+        }
+        let app = &mut start.harness.app;
+        app.remote.again_at = app.remote.again_at.map(|_| Instant::now());
+        app.remote_step().await;
+        assert!(app.remote.active.is_none() && app.remote.again.is_none(), "{case}");
+        assert_eq!(is_kept(app, "s1"), case == "another");
+    }
 }

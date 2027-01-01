@@ -607,9 +607,13 @@ Connected to push-messenger again. Session requests: automatic. Run /remote-cont
   command line.
 - **A new session and a fork never connect in this way,** and neither do `coda run` and `coda serve`.
 - **When it does not work,** one line says why. No browser opens, and Coda asks nothing. The next time you resume the
-  session, Coda tries again. When only the network is away, it goes on trying.
-- **The same session in two windows:** the first one keeps the chat. The second one tries for some seconds and then says
+  session, Coda tries again. When only the network is away, it goes on trying. It tells
+  you so after eight seconds, because the server often needs a moment.
+- **The same session in two windows:** the first one keeps the chat. The second one goes on trying for up to two minutes
+  and tells you once. When you close the first one meanwhile, the second one gets the chat. Else it says at the end
   that the session is already open in another terminal.
+- **After a crash** push-messenger can hold the session for up to 90 seconds. Coda goes on trying in the same way and
+  then connects. `/remote-control off`, another session and closing Coda end that at once.
 - **Only your own profile decides:** the list is in `~/.coda/remote-sessions.json`. An entry counts for one session, one
   server and one folder, so a session file or a project from somebody else connects nothing. Coda keeps the last 200
   sessions. One that is gone leaves the list 30 days after its last connection.

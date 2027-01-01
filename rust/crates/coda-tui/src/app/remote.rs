@@ -932,6 +932,7 @@ impl App {
         }
         self.keep_remote_server().await;
         self.remote_comes_back().await;
+        self.remote_tells_that_it_is_away();
         if self.remote.again_at.is_none_or(|time| Instant::now() >= time) {
             self.remote.again_at = None;
             let again = self.remote.again.take().filter(|session| self.is_this_session(session));

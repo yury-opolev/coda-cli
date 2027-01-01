@@ -14,17 +14,30 @@ use crate::remote::{kept, RemoteSettings};
 
 const NOT_AGAIN: &str = "This session did not connect to push-messenger again.";
 const AWAY: &str = "push-messenger cannot be reached now, so this session is not connected again yet. Coda goes on trying.";
-/// The bridge of a Coda that closed a moment ago still holds the session's place for some seconds.
-const PLACE_TRIES: u8 = 3;
-const PLACE_WAIT: Duration = Duration::from_secs(4);
+const HELD: &str = "push-messenger still has this session in use: it is open in another terminal, or its last run is not \
+                    released yet. Coda goes on trying for up to two minutes.";
+/// Each start of the bridge is a new device, and the server needs about a second until it knows one. Until then
+/// the bridge says "offline", as it does of a server that is away. It tries again after at most 0.5, 1, 2 and 4
+/// seconds, so a server that is there has let it in before this.
+const AWAY_WAIT: Duration = Duration::from_secs(8);
+/// The bridge of a Coda that closed a moment ago gives the session's place back within about nine seconds.
+const PLACE_SOON: Duration = Duration::from_secs(12);
+const PLACE_SOON_WAIT: Duration = Duration::from_secs(4);
+/// The place of a bridge that did not end in order is free after 90 seconds. Ten more, so that the last try is
+/// surely later.
+const PLACE_HELD: Duration = Duration::from_secs(100);
+const PLACE_WAIT: Duration = Duration::from_secs(10);
 
 /// A session of before on its way back. It is there until the session is online or cannot connect, or until
 /// the user decides something else.
 pub(super) struct ComesBack {
     session: String,
-    /// How often it may still wait for its place.
-    tries: u8,
+    /// The bridge is offline since then.
+    pub(super) away_since: Option<Instant>,
     is_away_told: bool,
+    /// Since then the server says that another program has the session's place.
+    pub(super) refused_since: Option<Instant>,
+    is_held_told: bool,
 }
 
 /// What was found out about the session that the user resumed.
@@ -79,7 +92,13 @@ impl App {
         let session = self.state.session_id.clone().filter(|id| !id.is_empty());
         let Some(session) = session.filter(|_| std::mem::take(&mut self.remote.is_resumed)) else { return false };
         self.remote_tries_no_more();
-        self.remote.comes_back = Some(ComesBack { session: session.clone(), tries: PLACE_TRIES, is_away_told: false });
+        self.remote.comes_back = Some(ComesBack {
+            session: session.clone(),
+            away_since: None,
+            is_away_told: false,
+            refused_since: None,
+            is_held_told: false,
+        });
         let looked_at = session.clone();
         let (paths, engine, tx) = (self.paths.clone(), self.connection.clone(), self.remote.tx.clone());
         let mode = self.remote.mode.clone();
@@ -165,24 +184,42 @@ impl App {
     }
 
     pub(super) fn remote_is_away(&mut self) {
-        let Some(back) = &mut self.remote.comes_back else { return };
-        if !std::mem::replace(&mut back.is_away_told, true) {
+        let Some(back) = self.remote.comes_back.as_mut().filter(|back| back.away_since.is_none()) else { return };
+        back.away_since = Some(Instant::now());
+        self.remote.look_after(AWAY_WAIT);
+    }
+
+    /// The session is still offline after a while: then the server is really away.
+    pub(super) fn remote_tells_that_it_is_away(&mut self) {
+        let Some(back) = self.remote.comes_back.as_mut().filter(|back| !back.is_away_told) else { return };
+        if back.away_since.is_some_and(|since| since.elapsed() >= AWAY_WAIT) {
+            back.is_away_told = true;
             self.notice(AWAY, NoticeLevel::Warning);
         }
     }
 
-    /// Another program has the session's place. Of a session that comes back this can be the bridge of a Coda
-    /// that just closed, so it tries again a little later. The server never takes the place from a program
+    /// Another program has the session's place. Of a session that comes back this can be its own last run, so it
+    /// tries again until the server must have let that one go. The server never takes the place from a program
     /// that is connected.
     pub(super) fn remote_waits_for_its_place(&mut self, code: Option<&str>) -> bool {
-        let Some(back) = self.remote.comes_back.as_mut().filter(|back| back.tries > 0) else { return false };
-        if code != Some("session_in_use") {
+        let Some(back) = self.remote.comes_back.as_mut().filter(|_| code == Some("session_in_use")) else {
+            return false;
+        };
+        // The server was there.
+        back.away_since = None;
+        let refused = back.refused_since.get_or_insert_with(Instant::now).elapsed();
+        if refused >= PLACE_HELD {
             return false;
         }
-        back.tries -= 1;
+        let is_soon = refused < PLACE_SOON;
+        let wait = if is_soon { PLACE_SOON_WAIT } else { PLACE_WAIT };
+        let is_news = !is_soon && !std::mem::replace(&mut back.is_held_told, true);
         self.remote.again = Some(back.session.clone());
-        self.remote.again_at = Some(Instant::now() + PLACE_WAIT);
-        self.remote.look_after(PLACE_WAIT);
+        self.remote.again_at = Some(Instant::now() + wait);
+        self.remote.look_after(wait);
+        if is_news {
+            self.notice(HELD, NoticeLevel::Warning);
+        }
         true
     }
 
