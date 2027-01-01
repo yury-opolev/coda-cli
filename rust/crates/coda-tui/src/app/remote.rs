@@ -471,7 +471,13 @@ impl App {
             let ids = params.and_then(|params| params["messageIds"].as_array()).cloned().unwrap_or_default();
             self.model_read(|id| ids.iter().any(|read| read == id));
         }
-        self.remote_counts_messages(method, params);
+        if method == event_method::AGENT_MESSAGE_DELIVERED {
+            let items = params.and_then(|params| params["items"].as_array()).into_iter().flatten();
+            for task in items.filter_map(|item| item["taskId"].as_str()) {
+                self.task_reports(task);
+            }
+        }
+        self.remote_sees_messages(method, params);
         let Some(active) = &mut self.remote.active else { return };
         let frame = Frame::new(method, params.cloned());
         let engine = frame.params.get("engineInstanceId").and_then(Value::as_str);
@@ -516,6 +522,15 @@ impl App {
             }
         } else {
             self.remote.tasks.remove(task);
+            // Its result goes into the turn that runs, now or a moment later.
+            self.task_reports(task);
+        }
+    }
+
+    /// The turn gets something from `task`. When another agent is behind the task, it is behind the turn now.
+    fn task_reports(&mut self, task: &str) {
+        if let Some(visit) = self.remote.visit.as_ref().filter(|visit| !visit.before.contains(task)) {
+            self.remote.works_for.join(&visit.works_for);
         }
     }
 

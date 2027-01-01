@@ -1519,16 +1519,7 @@ mod lifecycle {
     /// answers a protocol.
     #[cfg(windows)]
     async fn child_holding(path: &Path) -> coda_client::Engine {
-        std::fs::write(path, b"held").expect("seed the held file");
-        let script = format!(
-            "$f=[System.IO.File]::Open('{}','Open','Read','None'); Start-Sleep -Seconds 120",
-            path.display()
-        );
-        let command = coda_client::EngineCommand::new("powershell.exe")
-            .arg("-NoProfile")
-            .arg("-NonInteractive")
-            .arg("-Command")
-            .arg(script);
+        let command = crate::api::boot::tests::hanging::hanging_engine(path);
         let (engine, _inbound) = coda_client::Engine::spawn(command).expect("the child starts");
         // The handle has to actually be held before the test can conclude
         // anything from it being free later. Generous, because starting a
@@ -2775,20 +2766,18 @@ mod lifecycle {
         // not there yet.
         let sandbox = tempfile::tempdir().expect("temp");
         let reaped = sandbox.path().join("launcher-exited.marker");
-        let script = format!(
-            "Start-Sleep -Milliseconds 400; New-Item -ItemType File -Force -Path '{}' | \
-             Out-Null",
-            reaped.display()
-        );
+        // About a second. `cmd` starts fast: the cleanup waits for two seconds only, and a PowerShell on a
+        // loaded machine can need longer to start.
+        let script = "ping -n 2 127.0.0.1 >nul & type nul >launcher-exited.marker";
+        let folder = sandbox.path().to_path_buf();
 
         let mut fixture = Fixture::new(Provider::Models, false).await;
         fixture.harness.app.auth.browser_allowed = true;
         fixture.harness.app.auth.opener = Some(Arc::new(move |_url: &str| {
-            tokio::process::Command::new("powershell.exe")
-                .arg("-NoProfile")
-                .arg("-NonInteractive")
-                .arg("-Command")
-                .arg(&script)
+            tokio::process::Command::new("cmd.exe")
+                .arg("/C")
+                .arg(script)
+                .current_dir(&folder)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

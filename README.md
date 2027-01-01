@@ -668,13 +668,15 @@ or run `/yolo` in it, and then run `/remote-control`.
 - **`/yolo` while a request runs** that you took with approvals on lets it go on without a question for each
   command. One line warns you then.
 - **An answer is no request.** After this session wrote to another one by itself or for you, the next text of that
-  session comes in without a question, also with `refuse`. This counts once for each message. What this session writes
+  session comes in without a question, also with `refuse`. One answer at a time: several messages to a session
+  earn one free text, and its further texts are requests. What this session writes
   to a session while it works for that session earns nothing: it is the answer itself. A question back in
   that turn earns nothing either, so the reply to it counts as a request.
 - **For whom a turn works:** a turn that you start works for you, also when an answer comes in meanwhile. A turn that a
   text of another session starts works for that session. When it passes work on to a third session, the answer of the
   third one still counts for the session that asked first. A request that comes into your turn counts from the moment
-  the model reads it.
+  the model reads it. When a background task of another session ends in your turn, or sends it something, the turn
+  works for that session from then on.
 - **A session is known by its handle**, never by its title. Two sessions can have the same title, so the question
   and each line show both.
 - **When a message to another session waits or is refused there,** you read one line at once. The model learns it

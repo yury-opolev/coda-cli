@@ -95,16 +95,7 @@ async fn current_engine_answers(app: &App) {
 /// A command whose process holds `path` open exclusively and never speaks.
 #[cfg(windows)]
 fn holding(path: &Path) -> coda_client::EngineCommand {
-    std::fs::write(path, b"held").expect("seed the held file");
-    let script = format!(
-        "$f=[System.IO.File]::Open('{}','Open','Read','None'); Start-Sleep -Seconds 120",
-        path.display()
-    );
-    coda_client::EngineCommand::new("powershell.exe")
-        .arg("-NoProfile")
-        .arg("-NonInteractive")
-        .arg("-Command")
-        .arg(script)
+    crate::api::boot::tests::hanging::hanging_engine(path)
 }
 
 #[cfg(windows)]

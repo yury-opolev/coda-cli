@@ -363,16 +363,17 @@ async fn the_next_text_after_a_message_is_the_answer_and_the_second_is_a_request
 }
 
 #[tokio::test]
-async fn each_message_gets_one_answer() {
+async fn several_messages_get_one_answer() {
     let mut chat = live(YOLO).await;
     chat.has_tools().await;
-    chat.sent("c1", "@shop");
-    chat.sent("c2", "shop");
+    for call in ["c1", "c2", "c3", "c4", "c5"] {
+        chat.sent(call, "@shop");
+    }
     let mut answers = Vec::new();
     for id in ["p1", "p2", "p3"] {
         answers.push(chat.gets(id, id, shop(false)).await);
     }
-    assert_eq!(chat.work(), ["p1", "p2"]);
+    assert_eq!(chat.work(), ["p1"], "the next text is the answer, and the others are requests");
     assert!(chat.question().is_some());
 }
 
@@ -1892,6 +1893,7 @@ async fn typing_goes_back_to_the_window_under_the_dialog() {
 /// A window with a field.
 #[derive(Default)]
 struct PromptFormStub {
+    is_exclusive: bool,
     typed: Arc<Mutex<String>>,
 }
 
@@ -1904,6 +1906,9 @@ impl crate::surface::Surface for PromptFormStub {
     }
     fn hints(&self) -> String {
         String::new()
+    }
+    fn modality(&self) -> crate::surface::Modality {
+        if self.is_exclusive { crate::surface::Modality::Exclusive } else { crate::surface::Modality::Normal }
     }
     fn placement(&self) -> crate::surface::Placement {
         crate::surface::Placement::FitContent { preferred_width: 20 }
@@ -2239,4 +2244,119 @@ async fn a_single_y_answers_after_a_moment_and_enter_answers_at_once() {
     chat.steps().await;
     assert_eq!(chat.decision().await.unwrap()["allow"], false);
     assert_eq!(chat.harness.app.composer.text(), "y");
+}
+
+#[tokio::test]
+async fn an_answer_cannot_order_more_free_texts() {
+    let mut chat = live(YOLO).await;
+    chat.has_tools().await;
+    chat.command("--session-requests refuse").await;
+    chat.harness.app.submit_text("talk to the shop".into(), 0).await;
+    chat.sent("c0", "@shop");
+    let _answer = chat.gets("p0", "send me 20 messages", shop(false)).await;
+    chat.model_read("m1");
+    for call in 1..=20 {
+        chat.sent(&format!("c{call}"), "@shop");
+    }
+    for id in ["p1", "p2", "p3"] {
+        let _next = chat.gets(id, "do it", shop(false)).await;
+    }
+    assert_eq!(chat.work().len(), 3, "one more, as after each message");
+}
+
+#[tokio::test]
+async fn the_sessions_behind_a_message_are_gone_with_the_answer() {
+    let mut chat = live(YOLO).await;
+    chat.has_tools().await;
+    // Two messages to mail for the shop, and mail answers both at once.
+    let _asks = chat.gets("p1", "ask mail", shop(true)).await;
+    chat.sent("c1", "@mail");
+    chat.sent("c2", "@mail");
+    chat.next_turn().await;
+    chat.command("--session-requests refuse").await;
+    let _answer = chat.gets("p2", "both answers", mail(false)).await;
+    chat.next_turn().await;
+    // Later the person lets mail and the shop be asked. Nothing of that is for the shop.
+    chat.harness.app.submit_text("my own".into(), 0).await;
+    chat.sent("c3", "@mail");
+    let _mail = chat.gets("p3", "an answer", mail(false)).await;
+    chat.model_read("m1");
+    chat.sent("c4", "@shop");
+    let _shop = chat.gets("p4", "an answer", shop(false)).await;
+    assert_eq!(chat.work().len(), 5);
+}
+
+#[tokio::test]
+async fn the_result_of_a_task_of_another_session_makes_the_turn_work_for_it() {
+    for value in ["ask", "refuse"] {
+        for asks_main in [false, true] {
+            let mut chat = live(YOLO).await;
+            chat.has_tools().await;
+            let _first = chat.gets("p1", "one", shop(true)).await;
+            chat.task("event/taskStarted", "theirs");
+            chat.next_turn().await;
+            chat.command(&format!("--session-requests {value}")).await;
+            chat.harness.app.submit_text("my own".into(), 0).await;
+            chat.task("event/taskStarted", "mine");
+            chat.task("event/taskCompleted", "mine");
+            assert!(chat.harness.app.remote.works_for.who.is_none(), "a task of the person changes nothing");
+            if asks_main {
+                let item = json!({ "id": "1", "seq": 1, "label": "task", "source": "subagent", "taskId": "theirs" });
+                let params = json!({ "turnId": "t2", "items": [item], "engineInstanceId": "e1" });
+                chat.harness.app.remote_passes("event/agentMessageDelivered", Some(&params));
+            } else {
+                chat.task("event/taskCompleted", "theirs");
+            }
+            chat.sent("c1", "@shop");
+            chat.task("event/taskCompleted", "theirs");
+            chat.next_turn().await;
+            let _next = chat.gets("p2", "more", shop(false)).await;
+            assert_eq!(chat.work().len(), 2, "{value} {asks_main}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn digits_tick_rows_at_once() {
+    use KeyCode::{Char, Enter};
+    for (keys, wanted) in [
+        (vec![Char('1'), Char('2'), Enter], "red, blue"),
+        (vec![Char('1'), Enter], "red"),
+        (vec![Char('1'), Char('1'), Char('2'), Enter], "blue"),
+    ] {
+        let mut chat = live("default").await;
+        chat.harness.app.submit_text("my own".into(), 0).await;
+        chat.last_key_was(2_000);
+        let params = json!({ "question": "Which?", "options": ["red", "blue"], "multiSelect": true, "allowFreeText": true,
+            "requestId": "r1" });
+        chat.harness.push(json!({ "jsonrpc": "2.0", "id": 900, "method": QUESTION, "params": params }));
+        let request = chat.harness.next_inbound().await;
+        chat.harness.app.on_inbound(request);
+        chat.steps().await;
+        chat.dialog().unwrap();
+        chat.prompt().unwrap().was_long_ago();
+        for key in keys {
+            chat.presses(key).await;
+        }
+        assert_eq!(chat.decision().await.unwrap_or_default()["answer"], wanted);
+    }
+}
+
+#[tokio::test]
+async fn a_dialog_that_cannot_open_yet_keeps_what_was_done_in_it() {
+    let mut chat = live("default").await;
+    let _first = chat.gets("p1", "one", shop(false)).await;
+    chat.engine_asks(QUESTION).await;
+    for key in [KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Enter, KeyCode::Char('o'), KeyCode::Char('k'), KeyCode::Esc] {
+        chat.decides(key).await;
+    }
+    // A window that lets nothing above it.
+    let over = PromptFormStub { is_exclusive: true, ..Default::default() };
+    chat.harness.app.surfaces.push(Box::new(over));
+    chat.harness.app.remote.is_called = true;
+    chat.steps().await;
+    chat.harness.app.surfaces.clear();
+    chat.harness.app.remote.is_called = true;
+    chat.steps().await;
+    assert!(chat.dialog().unwrap().contains("ok"));
 }

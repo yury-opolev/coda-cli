@@ -179,13 +179,19 @@ impl PromptSurface {
         if let KeyCode::Char(letter) = key.code {
             let is_answer = !is_early
                 && match &self.question {
-                    Some(question) if !is_for_another => question.is_writing() || (question.picks(letter) && !is_held),
+                    Some(question) if !is_for_another => question.is_writing() || question.picks(letter),
                     Some(question) => {
                         is_used && (question.is_writing() || (letter == ' ' && question.is_multi_select() && question.picks(' ')))
                     }
-                    None => "yYnN".contains(letter) && !is_held,
+                    None => "yYnN".contains(letter),
                 };
-            let waits = is_answer && !is_for_another && letter != ' ' && !self.question.as_ref().is_some_and(QuestionView::is_writing);
+            let question = self.question.as_ref();
+            if is_answer && is_held && !question.is_some_and(QuestionView::is_writing) {
+                return Some(SurfaceOutcome::Handled);
+            }
+            // A row that is ticked is no answer yet.
+            let ends_it = question.is_none_or(|question| letter != ' ' && !question.is_multi_select() && !question.is_writing());
+            let waits = is_answer && !is_for_another && ends_it;
             if let (true, Some(guard)) = (waits, &mut self.guard) {
                 guard.held.push(letter);
                 guard.held_at.set(Some(now));

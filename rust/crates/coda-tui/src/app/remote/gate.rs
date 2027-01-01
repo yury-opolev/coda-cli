@@ -26,19 +26,11 @@ const HELD: Duration = Duration::from_millis(100);
 #[derive(Default)]
 pub(super) struct Gate {
     pub(super) value: SessionRequests,
-    /// Messages of this session that have no answer yet, by the handle of the session that got them.
-    unanswered: HashMap<String, Owed>,
+    /// The sessions whose next text is the answer to a message of this session, by their handles. Each has
+    /// the sessions that the messages were for: an answer does not say which message it answers.
+    unanswered: HashMap<String, BTreeSet<String>>,
     /// Messages on their way, by the id of the tool call: to whom, and the sessions that they are for.
     sending: HashMap<String, (String, BTreeSet<String>)>,
-}
-
-/// The answers that a session owes.
-#[derive(Default)]
-struct Owed {
-    count: u32,
-    /// The sessions that the messages were for. An answer does not say which message it answers, so each one
-    /// stands for all of them.
-    behind: BTreeSet<String>,
 }
 
 impl Gate {
@@ -67,7 +59,7 @@ fn is_sent(content: &str) -> bool {
 }
 
 impl App {
-    /// A text of the chat came. The first one of a session after a message to it is the answer.
+    /// A text of the chat came. The next one of a session after a message to it is the answer.
     pub(super) fn remote_gets(&mut self, mut prompt: RemotePrompt) {
         let Some(active) = &mut self.remote.active else { return };
         self.remote.came += 1;
@@ -82,16 +74,16 @@ impl App {
             }
         }
         let unanswered = &mut self.remote.gate.unanswered;
-        if let Some(behind) = prompt.session().and_then(|session| count_down(unanswered, &session)) {
+        if let Some(behind) = prompt.session().and_then(|session| unanswered.remove(&session)) {
             prompt.standing.pass = Pass::Answer;
             prompt.standing.behind = behind;
         }
         active.prompts.push_back(prompt);
     }
 
-    /// Counts the messages that the model sent to other sessions, from the engine's events. One that goes to
+    /// Sees the messages that the model sent to other sessions, from the engine's events. One that goes to
     /// a session that the turn works for is an answer itself, or a question back: it earns none.
-    pub(super) fn remote_counts_messages(&mut self, method: &str, params: Option<&Value>) {
+    pub(super) fn remote_sees_messages(&mut self, method: &str, params: Option<&Value>) {
         if ![event_method::TOOL_CALL, event_method::TOOL_RESULT].contains(&method) {
             return;
         }
@@ -110,7 +102,7 @@ impl App {
             Event::ToolResult { content, is_error, correlation, .. } => {
                 let to = correlation.call_id.and_then(|call| gate.sending.remove(&call));
                 if let Some((to, behind)) = to.filter(|_| !is_error && is_sent(&content)) {
-                    gate.unanswered.entry(to).or_default().owe(behind);
+                    gate.unanswered.entry(to).or_default().extend(behind);
                 }
             }
             _ => {}
@@ -195,7 +187,7 @@ impl App {
     pub(in crate::app) fn remote_loses_requests(&mut self) {
         for prompt in self.take_requests() {
             if let (Pass::Answer, Some(session)) = (prompt.standing.pass, prompt.session()) {
-                self.remote.gate.unanswered.entry(session).or_default().owe(prompt.standing.behind.clone());
+                self.remote.gate.unanswered.entry(session).or_default().extend(prompt.standing.behind.clone());
             }
             prompt.responder.discard();
         }
@@ -323,14 +315,14 @@ impl App {
             return true;
         }
         self.remote.is_prompt_aside &= !is_called;
-        if is_called || (!self.remote.is_prompt_aside && self.keyboard_rests()) {
+        let wants_to = is_called || (!self.remote.is_prompt_aside && self.keyboard_rests());
+        if wants_to && self.surfaces.takes_one_more() {
             let view = self.remote.kept.take().filter(|(kept, _)| Some(kept) == key.as_ref()).map(|(_, view)| view);
             let dialog = PromptSurface::for_turn_of(self.asks_for(), prompt, view);
             self.cover_questions(true);
-            if self.surfaces.push(Box::new(dialog)) {
-                self.remote.is_typing = false;
-                self.dirty = true;
-            }
+            self.surfaces.push(Box::new(dialog));
+            self.remote.is_typing = false;
+            self.dirty = true;
         }
         true
     }
@@ -605,22 +597,4 @@ impl App {
 
 fn shown(prompt: &RemotePrompt) -> Shown {
     Shown::of(&prompt.sender.clone().unwrap_or_default(), &prompt.text, &prompt.images, prompt.standing.has_marks)
-}
-
-/// Takes one from the count of `session`: the sessions behind it. `None`: there was none.
-fn count_down(owed: &mut HashMap<String, Owed>, session: &str) -> Option<BTreeSet<String>> {
-    let answers = owed.get_mut(session)?;
-    answers.count -= 1;
-    let behind = answers.behind.clone();
-    if answers.count == 0 {
-        owed.remove(session);
-    }
-    Some(behind)
-}
-
-impl Owed {
-    fn owe(&mut self, behind: BTreeSet<String>) {
-        self.count += 1;
-        self.behind.extend(behind);
-    }
 }

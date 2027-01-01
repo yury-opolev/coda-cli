@@ -118,6 +118,11 @@ impl SurfaceStack {
         self.surfaces.clear();
     }
 
+    /// Whether [`Self::push`] would open a surface now.
+    pub fn takes_one_more(&self) -> bool {
+        !self.top_is_exclusive()
+    }
+
     fn top_is_exclusive(&self) -> bool {
         self.surfaces
             .last()
