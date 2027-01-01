@@ -612,11 +612,14 @@ Connected to push-messenger again. Session requests: automatic. Run /remote-cont
 - **The same session in two windows:** the first one keeps the chat. The second one goes on trying for about two minutes
   and tells you once. When you close the first one meanwhile, the second one gets the chat. Else it says at the end
   that the session is already open in another terminal.
-- **Off in one window holds for the one that waits.** It stops trying, and one line says so. The same holds after
-  `/remote-clean`, and when you set up another server.
+- **`/remote-control off` ends the connection of its own window.** A window of the same session that waits stops trying
+  too, and one line says so. The same holds after `/remote-clean`, and when you set up another server. A window that is
+  connected already stays connected: type `off` there.
 - **No work of the first window is lost to the chat.** When the session went on there, the second window has an older
   history and does not connect. One line gives you the command: `/resume <id>` loads the session again. Coda looks at
-  this before each connection, also after `/remote-control`. It does not stop you from typing in an older window: the
+  this at each connection and before each text of the chat that starts a turn. When the session went on elsewhere, that
+  text is not run, and the window disconnects. When Coda cannot find it out, it takes nothing from the chat and looks
+  again for about a minute. It does not stop you from typing in an older window: the
   next turn there still replaces what the other window added.
 - **After a crash** push-messenger can hold the session for up to 90 seconds. Coda goes on trying in the same way and
   then connects, also after `/remote-control`. The time without a network does not count. `/remote-control off`, another

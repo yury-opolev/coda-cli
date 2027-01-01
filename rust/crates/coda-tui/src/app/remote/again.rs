@@ -30,11 +30,22 @@ const PLACE_SOON_WAIT: Duration = Duration::from_secs(4);
 /// surely later.
 const PLACE_HELD: Duration = Duration::from_secs(100);
 const PLACE_WAIT: Duration = Duration::from_secs(10);
+const UNKNOWN: &str = "Coda could not find out whether this session went on in another terminal. Run /remote-control to try again.";
+/// The engine can be busy, or is being replaced. Nobody may be there to connect again, so one look that fails
+/// ends nothing.
+const CHECK_TRIES: u8 = 6;
+const CHECK_WAIT: Duration = Duration::from_secs(10);
+/// The screen waits for the look before a prompt of the chat.
+const PROMPT_CHECK: Duration = Duration::from_secs(3);
 
 /// A session on its way to the chat. It is there until the session is online or cannot connect, or until the
 /// user decides something else.
 pub(super) struct ComesBack {
     session: String,
+    /// The one of the last try. No other one gets the session without the user.
+    pub(super) server: Option<String>,
+    /// How many looks in a row the engine did not answer.
+    pub(super) failed: u8,
     /// The user asked for it just now. Else it was connected before, and was resumed.
     is_asked: bool,
     /// The look that it waits for.
@@ -45,6 +56,8 @@ pub(super) struct ComesBack {
     /// Since then the server says that another program has the session's place.
     pub(super) refused_since: Option<Instant>,
     is_held_told: bool,
+    /// The user read that approvals are off.
+    pub(super) is_warned: bool,
 }
 
 /// What was found out about the session that the user resumed.
@@ -59,21 +72,23 @@ pub(super) struct Looked {
 
 struct Found {
     ready: Ready,
-    mode: String,
-    /// Another window went on with the session.
-    has_gone_on: bool,
+    /// The mode, and whether another window went on with the session.
+    engine: Result<(String, bool), String>,
 }
 
 impl ComesBack {
     fn of(session: String, is_asked: bool) -> Self {
         Self {
             session,
+            server: None,
+            failed: 0,
             is_asked,
             look: 0,
             away_since: None,
             is_away_told: false,
             refused_since: None,
             is_held_told: false,
+            is_warned: false,
         }
     }
 }
@@ -136,19 +151,22 @@ impl App {
         let Some(back) = &mut self.remote.comes_back else { return };
         self.remote.looks += 1;
         back.look = self.remote.looks;
-        let (look, session, is_asked) = (back.look, back.session.clone(), back.is_asked);
+        let (look, session, is_asked, server_before) = (back.look, back.session.clone(), back.is_asked, back.server.clone());
         let (paths, engine, tx) = (self.paths.clone(), self.connection.clone(), self.remote.tx.clone());
         let mode = self.remote.mode.clone();
         tokio::spawn(async move {
             let read = tokio::task::spawn_blocking(move || {
+                let server = || RemoteSettings::of(&Settings::load(&paths).ok()?).server;
+                if server_before.is_some() && server_before != server() {
+                    return None;
+                }
                 if !is_asked {
-                    let server = RemoteSettings::of(&Settings::load(&paths).ok()?).server?;
-                    kept::holds(&paths, &server, &session).then_some(())?;
+                    kept::holds(&paths, &server()?, &session).then_some(())?;
                 }
                 Some(ready(&paths, &session))
             });
             let found = match read.await.ok().flatten() {
-                Some(Ok(ready)) => Some(find_out(&engine, ready).await),
+                Some(Ok(ready)) => Some(Ok(Found { ready, engine: find_out(&engine).await })),
                 Some(Err(why)) => Some(Err(why)),
                 None => None,
             };
@@ -166,14 +184,15 @@ impl App {
             return;
         }
         match found {
-            Some(Ok(Found { has_gone_on: true, .. })) => self.tell_that_it_went_on(),
-            Some(Ok(found)) => {
+            Some(Ok(Found { engine: Ok((_, true)), .. })) => self.tell_that_it_went_on(),
+            Some(Ok(Found { ready, engine: Ok((found, false)) })) => {
                 // One that came since is newer.
                 if self.remote.mode == mode && self.remote.lent().is_none() {
-                    self.remote.mode = Some(found.mode);
+                    self.remote.mode = Some(found);
                 }
-                self.link(found.ready);
+                self.link(ready);
             }
+            Some(Ok(Found { engine: Err(_), .. })) => self.remote_looks_later(),
             Some(Err(why)) => self.not_connected(why),
             None => {
                 self.remote.comes_back = None;
@@ -187,15 +206,63 @@ impl App {
         }
     }
 
+    fn remote_looks_later(&mut self) {
+        let Some(back) = &mut self.remote.comes_back else { return };
+        back.failed += 1;
+        if back.failed >= CHECK_TRIES {
+            return self.remote_gives_up();
+        }
+        self.remote.again = Some(back.session.clone());
+        self.remote.again_at = Some(Instant::now() + CHECK_WAIT);
+        self.remote.look_after(CHECK_WAIT);
+    }
+
+    fn remote_gives_up(&mut self) {
+        let comes_back = self.remote.comes_back.as_ref().is_some_and(|back| !back.is_asked);
+        self.remote_ends_but_knows_why();
+        self.not_connected(if comes_back { UNKNOWN.to_owned() } else { format!("Remote control is off. {UNKNOWN}") });
+    }
+
+    /// The engine did not say whether the connection may have the chat: it looks again a little later, and
+    /// takes nothing from the chat until then.
+    fn remote_checks_later(&mut self) {
+        let Some(active) = &mut self.remote.active else { return };
+        active.failed_checks += 1;
+        if active.failed_checks >= CHECK_TRIES {
+            return self.remote_gives_up();
+        }
+        active.check_at = Some(Instant::now() + CHECK_WAIT);
+        self.remote.look_after(CHECK_WAIT);
+    }
+
+    /// Before a prompt of the chat begins a turn. `false`: not now, or never here. The turn would replace what
+    /// another window added since the last look.
+    pub(super) async fn remote_may_begin(&mut self) -> bool {
+        let result = has_gone_on(&self.connection, PROMPT_CHECK).await;
+        match (result, &mut self.remote.active) {
+            (Ok(false), Some(active)) => {
+                active.failed_checks = 0;
+                return true;
+            }
+            (Ok(true), _) => {
+                self.remote_ends_but_knows_why();
+                self.tell_that_it_went_on();
+            }
+            _ => self.remote_checks_later(),
+        }
+        false
+    }
+
     /// The server let the session in. Until it is clear that it may have the chat, nothing from there is
     /// taken: during the last try another window can have ended it or gone on with it.
     pub(super) fn remote_checks(&mut self) {
         let Some(active) = &mut self.remote.active else { return };
         active.is_unsure = true;
+        active.check_at = None;
         active.checks += 1;
         let (run, check, engine, tx) = (active.run, active.checks, self.connection.clone(), self.remote.tx.clone());
         tokio::spawn(async move {
-            let result = has_gone_on(&engine).await;
+            let result = has_gone_on(&engine, HISTORY_WAIT).await;
             let _ = tx.send(RemoteEvent { run, what: Happened::Checked { check, result } });
         });
     }
@@ -212,10 +279,7 @@ impl App {
                 self.remote_ends_but_knows_why();
                 self.tell_that_it_went_on();
             }
-            Err(why) => {
-                self.remote_ends_but_knows_why();
-                self.not_connected(why);
-            }
+            Err(_) => self.remote_checks_later(),
         }
     }
 
@@ -229,6 +293,7 @@ impl App {
     fn remote_is_sure(&mut self) {
         let Some(active) = &mut self.remote.active else { return };
         active.is_unsure = false;
+        active.failed_checks = 0;
         let history = active.history.take();
         self.remote_is_kept();
         self.remote_is_back();
@@ -238,7 +303,7 @@ impl App {
         }
     }
 
-    pub(super) fn tell_that_it_went_on(&mut self) {
+    fn tell_that_it_went_on(&mut self) {
         let is_asked = self.remote.comes_back.take().is_some_and(|back| back.is_asked);
         let id = coda_render::text::sanitize(self.state.session_id.as_deref().unwrap_or_default());
         let next = if is_asked { ", then run /remote-control." } else { ". Then it connects again." };
@@ -271,8 +336,12 @@ impl App {
 
     fn remote_is_back(&mut self) {
         let Some(back) = self.remote.comes_back.take() else { return };
-        // Who asked for it and did not wait sees it in the status line, and has read the warning.
+        let warns = self.remote.approvals_are_off() && !back.is_warned;
+        // Who asked for it and did not wait sees it in the status line.
         if back.is_asked && !back.is_held_told {
+            if warns {
+                self.notice(WARNING, NoticeLevel::Warning);
+            }
             return;
         }
         let again = if back.is_asked { "" } else { " again" };
@@ -280,7 +349,7 @@ impl App {
         let text = format!(
             "Connected to push-messenger{again}. Session requests: {value}. Run /remote-control off to disconnect."
         );
-        if self.remote.approvals_are_off() && !back.is_asked {
+        if warns {
             self.notice(format!("{text} {WARNING}"), NoticeLevel::Warning);
         } else {
             self.notice(text, NoticeLevel::Info);
@@ -334,6 +403,13 @@ impl App {
         self.remote.again = None;
         self.remote.again_at = None;
         self.remote.was_kept = false;
+        self.remote.again_server = None;
+    }
+
+    /// The session was connected to another server than the one of the settings now.
+    pub(super) fn tell_that_it_is_gone(&mut self) {
+        self.remote.comes_back = None;
+        self.notice(GONE, NoticeLevel::Warning);
     }
 
     /// From now on the session connects again when the user resumes it. Once for each connection.
@@ -463,16 +539,16 @@ impl App {
     }
 }
 
-async fn find_out(engine: &Connection, ready: Ready) -> Result<Found, String> {
-    let has_gone_on = has_gone_on(engine).await?;
-    Ok(Found { ready, mode: mode_of(engine).await?, has_gone_on })
+async fn find_out(engine: &Connection) -> Result<(String, bool), String> {
+    let has_gone_on = has_gone_on(engine, HISTORY_WAIT).await?;
+    Ok((mode_of(engine).await?, has_gone_on))
 }
 
 /// Whether another window went on with the session since the engine read it. Then the next prompt here would
 /// replace that part. An engine of before does not know, and the session connects as it did.
-pub(super) async fn has_gone_on(engine: &Connection) -> Result<bool, String> {
+async fn has_gone_on(engine: &Connection, wait: Duration) -> Result<bool, String> {
     let asked = engine.request(method::CHECK_SAVED, None);
-    match tokio::time::timeout(HISTORY_WAIT, asked).await {
+    match tokio::time::timeout(wait, asked).await {
         Ok(Ok(answer)) => Ok(answer["changedElsewhere"] == true),
         Ok(Err(ClientError::Rpc(error))) if error.code == error_codes::METHOD_NOT_FOUND => Ok(false),
         _ => Err("The engine did not say whether the session went on in another terminal.".to_owned()),

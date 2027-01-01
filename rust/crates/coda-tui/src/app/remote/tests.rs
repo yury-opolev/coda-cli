@@ -22,6 +22,8 @@ struct Chat {
     inbound: mpsc::UnboundedReceiver<Inbound>,
     /// What the engine was asked, and the mode that it is in.
     engine: Arc<Mutex<Vec<(String, Value)>>>,
+    /// Whether another window went on with the session; `None`: the engine cannot say.
+    changed: Arc<Mutex<Option<bool>>>,
     /// The user's folder: a test never writes into the real one.
     _home: tempfile::TempDir,
 }
@@ -72,6 +74,8 @@ async fn chat_on(greeting: Value, mode: &str, steer: Value) -> Chat {
     let engine = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&engine);
     let engine_mode = Mutex::new(mode.to_owned());
+    let changed = Arc::new(Mutex::new(Some(false)));
+    let is_changed = Arc::clone(&changed);
     let mut harness = app_answering(AccessMode::TrustedLocal, move |method, params| {
         seen.lock().unwrap().push((method.to_owned(), params.clone()));
         if method == "session/setName" && params["name"] == UNSAVED {
@@ -79,6 +83,10 @@ async fn chat_on(greeting: Value, mode: &str, steer: Value) -> Chat {
         }
         Ok(match method {
             "session/getHistory" => history(),
+            "session/checkSaved" => match *is_changed.lock().unwrap() {
+                Some(changed) => json!({ "changedElsewhere": changed }),
+                None => return Err((-32603, "the session file cannot be read".to_owned())),
+            },
             // Each accepted text has its own number.
             "session/steer" if steer["messageId"].is_string() => {
                 let seen = seen.lock().unwrap();
@@ -119,7 +127,7 @@ async fn chat_on(greeting: Value, mode: &str, steer: Value) -> Chat {
     let events = harness.app.remote.take_events();
     harness.app.remote_begins(link, link_events, SERVER.into(), true);
     let (bridge, inbound, _tasks) = connect(their_input, their_output);
-    let mut chat = Chat { harness, events, bridge, inbound, engine, _home: home };
+    let mut chat = Chat { harness, events, bridge, inbound, engine, changed, _home: home };
     let Inbound::Request { responder, .. } = chat.told().await else { panic!("no hello") };
     responder.respond(greeting);
     chat

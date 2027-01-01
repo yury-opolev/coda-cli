@@ -359,21 +359,16 @@ impl App {
         let Some(session) = self.state.session_id.clone().filter(|id| !id.is_empty()) else {
             return self.notice("This session has no id yet. Try again in a moment.", NoticeLevel::Warning);
         };
-        match again::has_gone_on(&self.connection).await {
-            Ok(has_gone_on) => {
-                // What the user says now counts, and not what was before.
-                self.remote_tries_no_more();
-                self.remote_is_asked(&session);
-                if has_gone_on {
-                    return self.tell_that_it_went_on();
-                }
-            }
-            Err(why) => return self.notice(why, NoticeLevel::Warning),
-        }
+        // What the user says now counts, and not what was before.
+        self.remote_tries_no_more();
+        self.remote_is_asked(&session);
         self.remote.restarts = 1;
         self.remote.gate = Gate::of(value);
         self.link_session(session, name).await;
         if is_off && self.remote.active.is_some() {
+            if let Some(back) = &mut self.remote.comes_back {
+                back.is_warned = true;
+            }
             self.notice(WARNING, NoticeLevel::Warning);
         }
     }
@@ -387,6 +382,9 @@ impl App {
             Ok(Err(why)) => return self.not_connected(why),
             Err(_) => return,
         };
+        if self.remote.again_server.as_ref().is_some_and(|server| *server != ready.server) {
+            return self.tell_that_it_is_gone();
+        }
         if let Some(name) = name {
             self.name_session(name, false).await;
         }
@@ -394,6 +392,10 @@ impl App {
     }
 
     pub(super) fn link(&mut self, ready: Ready) {
+        if let Some(back) = &mut self.remote.comes_back {
+            back.server = Some(ready.server.clone());
+            back.failed = 0;
+        }
         let hello = self.remote_hello(ready.reference);
         match Link::start(&ready.bridge, &ready.server, &hello) {
             Ok((link, events)) => self.remote_begins(link, events, ready.server, ready.takes_tools),

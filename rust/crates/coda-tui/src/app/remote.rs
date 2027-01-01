@@ -109,6 +109,10 @@ struct Active {
     is_unsure: bool,
     /// Counts the checks of that: only the last one is used.
     checks: u64,
+    /// How many of them in a row had no answer.
+    failed_checks: u8,
+    /// The next one is due then, and nothing of the chat begins before it.
+    check_at: Option<Instant>,
     /// The bridge asked for the history meanwhile.
     history: Option<(Option<String>, usize, Responder)>,
     link: Link,
@@ -300,6 +304,8 @@ pub(in crate::app) struct Remote {
     looked: Option<again::Looked>,
     /// Counts them: only the last one is used.
     looks: u64,
+    /// The server of the connection whose bridge is started again.
+    again_server: Option<String>,
     /// The connection whose bridge is started again was in the list. What was taken out since stays out.
     was_kept: bool,
     /// To the list of the sessions that connect again.
@@ -355,6 +361,7 @@ impl Default for Remote {
             comes_back: None,
             looked: None,
             looks: 0,
+            again_server: None,
             was_kept: false,
             saves: None,
             is_loss_told: false,
@@ -487,6 +494,8 @@ impl App {
             is_kept: was_kept,
             is_unsure: false,
             checks: 0,
+            failed_checks: 0,
+            check_at: None,
             history: None,
             link,
             state: State::Connecting,
@@ -834,6 +843,10 @@ impl App {
             LinkEvent::GetState(responder) => responder.respond(json!({ "model": self.state.model })),
             LinkEvent::History { after, limit, responder } if active.is_unsure => {
                 active.history = Some((after, limit, responder));
+                // What happens now comes after the history, or is in it.
+                if !matches!(active.phase, Phase::Reading(_)) {
+                    active.phase = Phase::Reading(Vec::new());
+                }
             }
             LinkEvent::History { after, limit, responder } => self.remote_reads(after, limit, responder),
             LinkEvent::Tools(_) if !active.takes_tools => {}
@@ -851,7 +864,9 @@ impl App {
                 self.remote_ends();
                 self.remote.comes_back = comes_back;
                 match code.as_deref() {
-                    Some("computer_disconnected") => self.remote_saves(Change::DropServer { server, session: None }, None),
+                    Some("computer_disconnected") => {
+                        self.remote_saves(Change::DropServer { server: server.clone(), session: None }, None);
+                    }
                     Some("session_deleted") => self.remote_saves(Change::Drop { session: session.clone() }, None),
                     _ => {}
                 }
@@ -864,6 +879,7 @@ impl App {
                     self.remote.restarts -= 1;
                     self.remote.again = Some(session);
                     self.remote.was_kept = was_kept;
+                    self.remote.again_server = Some(server);
                     return;
                 }
                 let why = code.map_or_else(
@@ -980,8 +996,13 @@ impl App {
             return;
         }
         self.remote.is_resumed = false;
+        let is_due = active.is_unsure && active.check_at.is_some_and(|time| Instant::now() >= time);
+        if is_due {
+            self.remote_checks();
+        }
         while self.remote_may_act() {
-            let Some((key, answer)) = self.remote.active.as_mut().and_then(|active| active.answers.pop_front()) else {
+            let active = self.remote.active.as_mut().filter(|active| !active.is_unsure);
+            let Some((key, answer)) = active.and_then(|active| active.answers.pop_front()) else {
                 break;
             };
             self.take_remote_answer(&key, &answer).await;
@@ -990,9 +1011,19 @@ impl App {
         while self.remote_may_act() && (self.session_rests() || self.state.is_busy()) {
             let rests = self.session_rests();
             let Some(active) = &mut self.remote.active else { break };
-            if active.is_unsure || !rests && active.not_before.is_some_and(|time| Instant::now() < time) {
+            let is_later = |time: Option<Instant>| time.is_some_and(|time| Instant::now() < time);
+            if active.is_unsure || is_later(active.check_at) || !rests && is_later(active.not_before) {
                 break;
             }
+            if active.prompts.is_empty() {
+                break;
+            }
+            // A text that goes into a running turn replaces nothing.
+            let begins = self.turn.is_none() && !self.remote.outcome_is_due;
+            if begins && !self.remote_may_begin().await {
+                break;
+            }
+            let Some(active) = &mut self.remote.active else { break };
             let Some(prompt) = active.prompts.pop_front() else { break };
             active.not_before = None;
             self.run_remote_prompt(prompt).await;

@@ -21208,6 +21208,32 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn the_file_is_read_only_when_it_changed() {
+            let dir = tempfile::tempdir().unwrap();
+            let changed = async |host: &Arc<ServeHost>| {
+                dispatch("session/checkSaved", None, host.as_ref()).await.unwrap()["changedElsewhere"] == true
+            };
+            let host = host_in(dir.path());
+            init(&host, json!({})).await;
+            let id = host.active_session_id();
+            host.presentation.save_transcript(&id, &[Message::user("hi")], None).await.unwrap();
+            assert!(!changed(&host).await);
+            // Another engine writes the same conversation with a name.
+            set(&host, "Shop").await.unwrap();
+            assert!(!changed(&host).await);
+
+            let file = SessionTranscriptStore::new(dir.path()).sessions_dir().join(format!("{id}.json"));
+            let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+            let other = std::fs::read_to_string(&file).unwrap().replace("\"hi\"", "\"ho\"");
+            std::fs::write(&file, &other).unwrap();
+            let handle = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+            handle.set_modified(time).unwrap();
+            assert!(!changed(&host).await, "the same time and size: it was not read again");
+            handle.set_modified(time + std::time::Duration::from_secs(1)).unwrap();
+            assert!(changed(&host).await);
+        }
+
+        #[tokio::test]
         async fn a_name_before_the_first_prompt_is_saved_with_it_and_a_later_one_at_once() {
             let dir = tempfile::tempdir().unwrap();
             let host = host_in(dir.path());

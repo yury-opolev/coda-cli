@@ -28,11 +28,14 @@ use super::message_json;
 // Public types
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// When a transcript was written, and its size.
+pub type FileStamp = (std::time::SystemTime, u64);
+
 /// A loaded session: its messages plus any optional metadata.
 #[derive(Debug)]
 pub struct StoredSession {
     pub messages: Vec<Message>,
-    /// Tells this conversation from another one, as [`conversation_of`] does.
+    /// Tells this conversation from another one. Equal for equal ones, and only within one process.
     pub conversation: u64,
     /// When present, overrides the default system prompt for the session.
     pub system_prompt_override: Option<String>,
@@ -231,12 +234,13 @@ impl SessionTranscriptStore {
         usage: Option<&StoredUsage>,
         presentation: Option<&Value>,
     ) -> std::io::Result<()> {
-        self.save_full(session_id, messages, system_prompt_override, usage, presentation, None).await
+        self.save_full(session_id, messages, system_prompt_override, usage, presentation, None).await.map(drop)
     }
 
     /// [Self::save_with_presentation], also recording the host system
     /// context in the same atomic write. Some replaces the stored context
     /// (an empty one removes it); None keeps whatever the file holds.
+    /// Returns the number of the conversation, as [`StoredSession::conversation`]; `None`: nothing was written.
     pub async fn save_full(
         &self,
         session_id: &str,
@@ -245,9 +249,9 @@ impl SessionTranscriptStore {
         usage: Option<&StoredUsage>,
         presentation: Option<&Value>,
         system_context: Option<&SystemContext>,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<Option<u64>> {
         if messages.is_empty() || !ids::is_valid(session_id) {
-            return Ok(());
+            return Ok(None);
         }
 
         let path = self.file_path(session_id);
@@ -265,6 +269,8 @@ impl SessionTranscriptStore {
             "createdUtc": created_utc.to_rfc3339(),
             "messages": message_json::serialize_messages(messages),
         });
+
+        let conversation = digest(&root["messages"]);
 
         if let Some(override_prompt) = system_prompt_override {
             root["systemPromptOverride"] = json!(override_prompt);
@@ -301,7 +307,8 @@ impl SessionTranscriptStore {
         let text = serde_json::to_string(&root)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-        write_atomic(&path, &text).await
+        write_atomic(&path, &text).await?;
+        Ok(Some(conversation))
     }
 
     /// Records usage accounting on an **existing** transcript, leaving the
@@ -428,20 +435,33 @@ impl SessionTranscriptStore {
         load_session_from_path(&path).await
     }
 
-    /// The number of the conversation in the file now; `None`: there is no file.
-    pub async fn saved_conversation(&self, session_id: &str) -> std::io::Result<Option<u64>> {
+    /// The number of the conversation in the file now, and when the file was written and its size. `None`:
+    /// there is no file, or it is as in `known`. It reads on this thread.
+    pub fn saved_conversation(
+        &self,
+        session_id: &str,
+        known: Option<FileStamp>,
+    ) -> std::io::Result<Option<(u64, FileStamp)>> {
         if !ids::is_valid(session_id) {
             return Ok(None);
         }
-        let text = match tokio::fs::read_to_string(self.file_path(session_id)).await {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
+        let path = self.file_path(session_id);
+        let read = || -> std::io::Result<_> {
+            // Before the text: a file that is replaced in between is read again the next time.
+            let file = std::fs::metadata(&path)?;
+            let stamp = (file.modified()?, file.len());
+            if known == Some(stamp) {
+                return Ok(None);
+            }
+            let root: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+            let messages = root.get("messages");
+            let messages = messages.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "not a transcript"))?;
+            Ok(Some((digest(messages), stamp)))
         };
-        let root: Value = serde_json::from_str(&text)?;
-        let messages = root.get("messages");
-        let messages = messages.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "not a transcript"))?;
-        Ok(Some(digest(messages)))
+        match read() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            result => result,
+        }
     }
 
     // ── List ──────────────────────────────────────────────────────────────────
@@ -522,16 +542,10 @@ async fn read_root(path: &Path) -> Option<Value> {
     serde_json::from_str::<Value>(&text).ok()
 }
 
-/// A number for a conversation as it is in a transcript. It is equal for equal conversations, and only
-/// within one process.
-pub fn conversation_of(messages: &[Message]) -> u64 {
-    digest(&message_json::serialize_messages(messages))
-}
-
 fn digest(messages: &Value) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
-    messages.to_string().hash(&mut hasher);
+    messages.hash(&mut hasher);
     hasher.finish()
 }
 
