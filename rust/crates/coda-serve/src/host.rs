@@ -27,9 +27,8 @@ use crate::recovery_executor::GitRecoveryExecutor;
 use coda_agent::hooks::runner::{HookExecutor, ShellHookExecutor};
 use coda_agent::lsp::{LspServerConfig, LspServerManager, LspServerMapBuilder};
 use coda_agent::permission::{
-    AllowRules, AllowRulesClassifier, AllowRulesPrompt, DenyRulesPrompt,
-    ForkedAgent as ClassifierForkedAgent, LlmToolActionClassifier, ModePermissionPrompt,
-    PermissionMode, PermissionModeState, PermissionPrompt, Refusal, ToolActionClassifier,
+    AllowRulesClassifier, DenyRulesPrompt, ForkedAgent as ClassifierForkedAgent,
+    LlmToolActionClassifier, OwnWork, PermissionMode, PermissionModeState, PermissionPrompt, Refusal, ToolActionClassifier,
 };
 use coda_agent::scheduling::{
     ScheduleKind, ScheduleTerminalOutcome, ScheduledTaskStore,
@@ -1114,14 +1113,8 @@ pub struct ServeHost {
     /// than one of its fields captures the whole record once.
     runtime: Arc<Mutex<RuntimeConfig>>,
     tools: Arc<ToolRegistry>,
-    /// For subagents and scheduled runs, with the deny rules.
-    permission_prompt: Arc<dyn PermissionPrompt>,
-    /// The mode, the allow rules and the question. The main agent has its own deny rules around it.
-    approvals: Arc<dyn PermissionPrompt>,
-    /// The permission rules of the settings, read at the start.
-    rules: Arc<coda_agent::PermissionRuleStore>,
-    allow_rules: AllowRules,
-    visit: Arc<crate::rules::Visit>,
+    /// The permission rules of the settings, the mode and the question.
+    approvals: crate::rules::Approvals,
     /// What is wrong with the rules, for the client on `initialize`. Drained when emitted.
     rule_warnings: Mutex<Vec<String>>,
     /// The live permission mode, shared with the prompt above so a change here
@@ -1645,20 +1638,12 @@ impl ServeHost {
         let tool_names: Vec<String> = tools.all().iter().map(|tool| tool.name().to_owned()).collect();
         let crate::rules::Read { rules, warnings: rule_warnings } =
             crate::rules::read(&crate::rules::user_file(), Path::new(&working_dir), &tool_names);
-        let visit = crate::rules::Visit::new(&task_manager);
-        let allow_rules = {
-            let visit = Arc::clone(&visit);
-            AllowRules::new(Arc::clone(&rules), move || !visit.is_on())
+        let approvals = crate::rules::Approvals {
+            rules,
+            mode: Arc::clone(&permission_mode),
+            asks: wire_perm,
+            sink: Arc::clone(&sink),
         };
-        // The allow rules stand where the question would come, behind the mode.
-        let asks = Arc::new(AllowRulesPrompt::new(allow_rules.clone(), wire_perm));
-        let approvals: Arc<dyn PermissionPrompt> =
-            Arc::new(ModePermissionPrompt::new_with_state(Arc::clone(&permission_mode), Some(asks)));
-        let permission_prompt: Arc<dyn PermissionPrompt> = Arc::new(DenyRulesPrompt::new(
-            Arc::clone(&rules),
-            tells_refusals(&sink, "a subagent or a scheduled run"),
-            Arc::clone(&approvals),
-        ));
 
         let settings_json = load_settings_value();
         let plugin_lsp = wiring.as_ref().map(|w| w.lsp_servers.clone()).unwrap_or_default();
@@ -1797,11 +1782,7 @@ impl ServeHost {
             client: tokio::sync::Mutex::new(client),
             runtime: Arc::new(Mutex::new(startup_runtime)),
             tools,
-            permission_prompt,
             approvals,
-            rules,
-            allow_rules,
-            visit,
             rule_warnings: Mutex::new(rule_warnings),
             permission_mode,
             user_question,
@@ -2877,13 +2858,30 @@ impl ServeHost {
     }
 
     #[cfg(test)]
+    pub(crate) fn tasks(&self) -> &Arc<TaskManager> {
+        &self.task_manager
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bus(&self) -> &Arc<coda_agent::MessageBus> {
+        &self.message_bus
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn restores(&self, saved: coda_agent::subagents::SubagentCheckpoint) {
+        let client = self.client.lock().await.clone().expect("a client");
+        let services = self.get_or_init_services(client).await;
+        services.subagent_host.restore(saved, false, Arc::new(coda_agent::NullSink)).await.expect("restored");
+    }
+
+    #[cfg(test)]
     pub(crate) fn warn(&self, warning: String) {
         self.rule_warnings.lock().unwrap().push(warning);
     }
 
     #[cfg(test)]
     pub(crate) fn rules(&self) -> &Arc<coda_agent::PermissionRuleStore> {
-        &self.rules
+        &self.approvals.rules
     }
 
     fn turn_is_active(&self) -> bool {
@@ -3442,7 +3440,7 @@ impl ServeHost {
         //    session is visible everywhere (and to the schedule runtime).
         let hook_free_subagent = SubagentHost::with_defaults(
             Arc::clone(&client),
-            Arc::clone(&self.permission_prompt),
+            self.approvals.of_helper(&OwnWork::default()),
             Arc::clone(&self.permission_mode),
             Arc::clone(&self.tools),
             Arc::clone(&self.task_manager),
@@ -3479,7 +3477,7 @@ impl ServeHost {
         // 4. Main subagent host (with the hook runner).
         let main_subagent = SubagentHost::new(
             Arc::clone(&client),
-            Arc::clone(&self.permission_prompt),
+            self.approvals.of_helper(&OwnWork::default()),
             Arc::clone(&self.permission_mode),
             Arc::clone(&self.tools),
             Arc::new(ToolQuarantine::new()),
@@ -3497,7 +3495,11 @@ impl ServeHost {
         .with_message_bus(Arc::clone(&self.message_bus))
         .with_registry(Arc::clone(&self.subagent_registry))
         .with_system_context(self.system_context.clone())
-        .with_readable_directories(self.readable_directories.clone());
+        .with_readable_directories(self.readable_directories.clone())
+        .with_permissions_for_work({
+            let approvals = self.approvals.clone();
+            Arc::new(move |work| approvals.of_helper(work))
+        });
 
         // 5. Schedule runtime — fires due scheduled tasks via the main subagent.
         let runner = TaskManagerRunner::new(
@@ -4620,14 +4622,8 @@ impl ServeBackend for ServeHost {
                 // the turn end, or the message may be empty — each reported
                 // with its exact reason rather than a mute `ok:false` (§2.7).
                 use coda_agent::steering::SteerRejectReason as Reject;
-                let is_of_another = p.sender.is_some();
                 match self.session.steering.enqueue_message_of(p.sender, p.text.as_str(), images) {
-                    Ok(entry) => {
-                        if is_of_another {
-                            self.visit.begins();
-                        }
-                        SteerResponse::accepted(entry.id)
-                    }
+                    Ok(entry) => SteerResponse::accepted(entry.id),
                     Err(Reject::Sealed) => SteerResponse::refused("turnEnding", None),
                     Err(Reject::EmptyText) => SteerResponse::refused("emptyText", None),
                     Err(Reject::AttachmentCapacity) => {
@@ -6863,13 +6859,15 @@ impl ServeHost {
                 precondition,
             )
             .map_err(PromptRunFailure::from)?;
-        match origin {
-            PromptOrigin::User => self.visit.turn_of_the_person(),
-            PromptOrigin::Another => self.visit.begins(),
-            PromptOrigin::MainInbox => {}
-        }
+        // A prompt without a word of the person only lets the model go on with what is there.
+        let has_words = p.text.as_deref().is_some_and(|text| !text.trim().is_empty())
+            || p.images.as_ref().is_some_and(|images| !images.is_empty());
+        let work = match origin {
+            PromptOrigin::User if has_words => OwnWork::of_the_person(),
+            _ => OwnWork::default(),
+        };
 
-        let result = self.run_prompt_inner(p, turn_id.clone()).await;
+        let result = self.run_prompt_inner(p, turn_id.clone(), work).await;
         if let Err(e) = &result {
             // The turn was public from the moment the slot was claimed, so a
             // failure after that point has to be published as a real outcome
@@ -6906,7 +6904,7 @@ impl ServeHost {
     /// Inner implementation of the prompt turn — called after the turn slot is claimed
     /// and image validation has passed. `turn_id` was already minted in
     /// `session_prompt`, unconditionally, before any preflight check.
-    async fn run_prompt_inner(&self, p: PromptParams, turn_id: String) -> Result<Value, RpcError> {
+    async fn run_prompt_inner(&self, p: PromptParams, turn_id: String, work: OwnWork) -> Result<Value, RpcError> {
         // Lazy credential lookup on first use — env var only (fast path).
         // Keyring is checked once at process startup in serve_stdio().
         self.wire_client_from_env_if_missing().await?;
@@ -7031,7 +7029,7 @@ impl ServeHost {
                         client: Arc::clone(&client),
                         model: self.current_model(),
                     })));
-                let classifier = Arc::new(AllowRulesClassifier::new(self.allow_rules.clone(), classifier));
+                let classifier = Arc::new(AllowRulesClassifier::new(self.approvals.allow_rules(&work), classifier));
                 let executor: Arc<dyn RecoveryExecutor> =
                     Arc::new(GitRecoveryExecutor::new(self.working_dir.clone()));
                 let recovery = RecoveryGuard::new(executor, supervisor.ledger());
@@ -7042,10 +7040,10 @@ impl ServeHost {
                     recovery,
                 ))
             }
-            None => Arc::clone(&self.approvals),
+            None => self.approvals.inner(&work),
         };
         let permission_prompt = Arc::new(TalkPermission::new(&self.permission_mode, permission_prompt));
-        let tell = tells_refusals(&self.sink, "");
+        let tell = self.approvals.tells("");
         let ledger = goal.as_ref().map(|supervisor| supervisor.ledger());
         let tell = move |refusal: &Refusal<'_>| {
             tell(refusal);
@@ -7058,7 +7056,7 @@ impl ServeHost {
         };
         // Outermost: nothing that follows can lift a deny rule.
         let permission_prompt: Arc<dyn PermissionPrompt> =
-            Arc::new(DenyRulesPrompt::new(Arc::clone(&self.rules), tell, permission_prompt));
+            Arc::new(DenyRulesPrompt::new(Arc::clone(&self.approvals.rules), tell, permission_prompt));
         let attached = Arc::clone(&self.attached);
 
         // A requested tier (saved or resumed) can only apply once the model's
@@ -7133,6 +7131,7 @@ impl ServeHost {
         .with_message_bus(Arc::clone(&self.message_bus))
         .with_outage_policy(Arc::clone(&self.outage_policy))
         .with_main_context()
+        .with_work(work)
         .with_system_context(self.system_context.clone())
         .with_live_instructions(Arc::new(move || attached.instructions()))
         .with_hook_runner(Arc::clone(&services.hook_runner))
@@ -8519,15 +8518,6 @@ impl coda_agent::CheckpointSink for FileCheckpointSink {
 /// Honors the `CODA_HOME` profile-root override. Tolerates a leading BOM.
 fn load_settings_value() -> Value {
     crate::settings::load_settings_json(&coda_auth::coda_dir().join("settings.json"))
-}
-
-/// One line for the person about each call that a deny rule refuses. `who` is empty for the main agent.
-fn tells_refusals(sink: &Arc<ServeSink>, who: &'static str) -> impl Fn(&Refusal<'_>) + Send + Sync + 'static {
-    let sink = Arc::clone(sink);
-    move |refusal| {
-        let message = crate::rules::refusal_line(refusal, who);
-        sink.emit(AgentEvent::Notice { kind: "permissionRuleRefused".into(), message });
-    }
 }
 
 /// Reads the per-model effort the TUI saved under `effortByModel`.

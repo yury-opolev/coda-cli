@@ -381,13 +381,130 @@ async fn an_allow_rule_answers_the_question_for_the_main_agent_and_its_helpers()
     };
     let (room, server) = room_with_rules(&allow, &[]).await;
     assert_eq!(room.turn(calls()).await, ["run_command", "write_file"]);
-    for by_schedule in [false, true] {
-        assert_eq!(room.helped(by_schedule, calls()).await, ["run_command", "write_file"], "{by_schedule}");
-    }
-    assert_eq!(server.call_count(), 3);
+    assert_eq!(room.helped(false, calls()).await, ["run_command", "write_file"]);
+    assert_eq!(server.call_count(), 2);
     room.mode("plan").await;
     assert!(room.turn(calls()).await.is_empty());
-    assert_eq!(server.call_count(), 3, "plan mode refuses it");
+    assert_eq!(server.call_count(), 2, "plan mode refuses it");
+}
+
+fn of_bob() -> Value {
+    json!({ "text": "go on", "sender": { "handle": "bob", "isSession": true } })
+}
+
+fn sleep(seconds: u32) -> Call {
+    ("run_command", json!({ "command": format!("sleep {seconds}") }))
+}
+
+fn starts_helper() -> Call {
+    ("task", json!({ "title": "Ask around", "prompt": HELPER }))
+}
+
+impl Room {
+    /// The engine with an allow rule for each command and for subagents.
+    async fn allows() -> Self {
+        let room = Self::with(McpBundle::disabled());
+        room.rule(&["run_command", "task*"], &[]);
+        room
+    }
+
+    fn helper_does(&self, calls: Vec<Call>) {
+        *self.model.helper.lock().unwrap() = calls.into();
+        self.model.helper_ended.store(false, Ordering::SeqCst);
+    }
+
+    /// What was asked since the last turn began, when the helper has ended.
+    async fn helper_ends(&self) -> Vec<String> {
+        let ended = async {
+            while !self.model.helper_ended.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), ended).await.expect("the helper ends");
+        self.asked.lock().unwrap().clone()
+    }
+
+    fn task_id(&self) -> String {
+        self.host.tasks().list().iter().find(|task| task.label() == "Ask around").expect("a helper").id.clone()
+    }
+}
+
+#[tokio::test]
+async fn no_allow_rule_counts_for_a_scheduled_run() {
+    let room = Room::allows().await;
+    room.turn(vec![]).await;
+    assert_eq!(room.helped(true, vec![command()]).await, ["run_command"]);
+    // Another session had it scheduled, and the person goes on with their own work.
+    let soon = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+    room.helper_does(vec![command()]);
+    room.turn_on(of_bob(), vec![("schedule_create", json!({ "prompt": HELPER, "at": soon }))]).await;
+    assert!(room.turn(vec![command()]).await.is_empty(), "the person's own turn");
+    assert_eq!(room.helper_ends().await, ["run_command"]);
+}
+
+#[tokio::test]
+async fn no_allow_rule_counts_for_a_helper_that_another_session_wrote_to() {
+    let room = Room::allows().await;
+    room.helper_does(vec![sleep(4), command()]);
+    assert!(room.turn(vec![starts_helper()]).await.is_empty());
+    let message = json!({ "taskId": room.task_id(), "message": "do this too" });
+    room.turn_on(of_bob(), vec![("task_send", message)]).await;
+    assert!(room.turn(vec![command()]).await.is_empty(), "the person's own turn");
+    assert_eq!(room.helper_ends().await, ["run_command"]);
+}
+
+#[tokio::test]
+async fn no_allow_rule_counts_after_the_report_of_a_helper_of_another_session() {
+    for waits in [false, true] {
+        let room = Room::allows().await;
+        room.helper_does(vec![]);
+        room.turn_on(of_bob(), vec![starts_helper()]).await;
+        room.helper_ends().await;
+        // It comes by itself, or the model fetches it.
+        let fetches = ("task_get", json!({ "taskId": room.task_id() }));
+        if waits {
+            let _gone = room.host.bus().take_main_for_delivery();
+        }
+        let asked = room.turn(if waits { vec![command(), fetches, command()] } else { vec![command()] }).await;
+        assert_eq!(asked, ["run_command"], "{waits}");
+        assert!(room.turn(vec![command()]).await.is_empty(), "the next turn is the person's");
+    }
+}
+
+#[tokio::test]
+async fn no_allow_rule_counts_for_a_restored_helper() {
+    let room = Room::allows().await;
+    room.helper_does(vec![command()]);
+    let now = chrono::Utc::now();
+    let spec = json!({
+        "agentType": "general-purpose", "prompt": HELPER, "systemPrompt": "x", "model": "m", "provider": null,
+        "effort": null, "depth": 1, "maxSteps": 50, "maxTokens": 1000, "foreground": false, "scheduleOrigin": null,
+    });
+    let saved = json!({
+        "version": 1, "taskId": "task-00000007", "ownerTaskId": null, "reportsTo": "main", "kind": "subagent",
+        "title": "Ask around", "description": HELPER, "mode": "background", "spec": spec,
+        "conversation": coda_agent::session::message_json::serialize_messages(&[coda_llm::Message::user(HELPER)]),
+        "stepsUsed": 0, "parked": false, "steering": [], "explicitlySuspended": false, "startedAt": now,
+        "suspendedAt": now, "truncated": false,
+    });
+    room.host.restores(serde_json::from_value(saved).unwrap()).await;
+    assert_eq!(room.helper_ends().await, ["run_command"]);
+}
+
+#[tokio::test]
+async fn no_allow_rule_counts_for_a_turn_that_the_engine_starts() {
+    let room = Room::allows().await;
+    room.host.initialize(Default::default()).await.unwrap();
+    room.helper_does(vec![sleep(1)]);
+    assert!(room.turn(vec![starts_helper()]).await.is_empty());
+    // The report of the helper starts a turn.
+    *room.model.calls.lock().unwrap() = vec![command()].into();
+    let asked = async {
+        while room.asked.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), asked).await.expect("the person is asked");
 }
 
 #[tokio::test]

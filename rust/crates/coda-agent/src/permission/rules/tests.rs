@@ -255,7 +255,93 @@ fn what_cannot_be_checked_is_refused() {
     assert!(!refuses("web_fetch", &deep, Posix));
 }
 
+/// What two reviews tried: the shell, the deny rule, the command line, and whether it is refused.
+#[test]
+fn the_command_lines_of_the_reviews_are_refused_or_not() {
+    const PUSH: &str = "run_command(git push*)";
+    const FORCE: &str = "run_command(git push*--force*)";
+    let lines: &[(&[Shell], &str, &str, bool)] = &[
+        // A star stays in its command.
+        (&BOTH, FORCE, "git push origin main; npm ci --force", false),
+        (&BOTH, FORCE, "git push origin main && npm ci --force", false),
+        (&BOTH, FORCE, "git push origin main\nnpm ci --force", false),
+        (&BOTH, FORCE, "git push origin main | tee --force", false),
+        (&BOTH, FORCE, "bash -c \"git push origin main; npm ci --force\"", false),
+        (&BOTH, "run_command(*push*--force*)", "bash -c \"git push origin main; npm ci --force\"", false),
+        (&BOTH, "run_command(*push*--force*)", "if (1) { git push origin main; npm ci --force }", false),
+        (&BOTH, FORCE, "npm ci; git push origin main --force", true),
+        (&BOTH, "run_command(git push*; npm*)", "git push origin main; npm ci --force", true),
+        // A text at the start is no command.
+        (&[Pwsh], PUSH, "(Get-Content a.txt).Replace('git push origin', 'x')", false),
+        (&[Pwsh], PUSH, "('git push origin').Replace('git push', 'x')", false),
+        (&[Pwsh], PUSH, "@(\"git push\",\"npm publish\")", false),
+        (&[Pwsh], PUSH, "@('git push', 'npm publish') | % { $_ }", false),
+        (&[Pwsh], PUSH, "'git push ' + $b", false),
+        (&[Pwsh], PUSH, "$a = 'git push ' + $b", false),
+        (&[Pwsh], PUSH, "@{ cmd = 'git push'; run = 'git push origin' }", false),
+        (&[Pwsh], PUSH, "@{ 'git push' = 1; b = 2 }", false),
+        (&[Pwsh], PUSH, "& 'C:\\Program Files\\Git\\cmd\\git.exe' push origin", true),
+        (&[Pwsh], PUSH, "& 'my tools\\git.exe' push origin", true),
+        (&[Pwsh], "run_command(my tool*)", "& 'C:\\x\\my tool.exe' now", true),
+        (&[Pwsh], PUSH, "iex ('git push ' + $b)", true),
+        (&[Pwsh], PUSH, "('git push ' + $b) | iex", true),
+        // Lists of arguments.
+        (&[Pwsh], PUSH, "Start-Process git -ArgumentList @('push','origin')", true),
+        (&[Pwsh], PUSH, "Start-Process git -ArgumentList @('push', 'origin') -Wait", true),
+        (&[Pwsh], PUSH, "Start-Process git -ArgumentList (\"push\")", true),
+        (&[Pwsh], PUSH, "Start-Process -FilePath (\"git\") -Args (\"push\")", true),
+        (&[Pwsh], PUSH, "& git @('push')", true),
+        (&[Pwsh], PUSH, "& git @('push', 'origin')", true),
+        (&[Pwsh], PUSH, "& ('git') push", true),
+        (&[Pwsh], PUSH, "& git @('log', 'push')", false),
+        // The options of a script are its own.
+        (&BOTH, PUSH, "pwsh ./build.ps1 -e dev", false),
+        (&BOTH, PUSH, "powershell -NoProfile -ExecutionPolicy Bypass ./build.ps1 -encoding utf8", false),
+        (&BOTH, PUSH, "pwsh -File ./build.ps1 -e dev", false),
+        (&BOTH, PUSH, "pwsh ./build.ps1 -c 'git push'", false),
+        (&BOTH, "run_command(build.ps1*)", "pwsh -NoProfile ./build.ps1 -e dev", true),
+        (&BOTH, PUSH, "pwsh -NoProfile -e ZwBpAHQAIABwAHUAcwBoAA==", true),
+        (&BOTH, PUSH, "powershell -WindowStyle Hidden -Version 5 git push", true),
+        // A `.cmd` program: cmd.exe reads its arguments once more.
+        (&[Pwsh], PUSH, "code --version \"x&git push\"", true),
+        (&[Pwsh], PUSH, "pnpm.cmd 'x|git push origin'", true),
+        (&[Pwsh], PUSH, "npm run x -- \"a\ngit push\"", true),
+        (&[Pwsh], PUSH, "cmd /c code \"x&git push\"", true),
+        (&[Pwsh], PUSH, "& 'C:\\x\\git.cmd' log \"x&git push\"", true),
+        (&[Pwsh], PUSH, "git commit -m \"pull & git push\"", false),
+        (&[Pwsh], PUSH, "gh pr create --body 'first | git push'", false),
+        (&[Pwsh], PUSH, "my.exe \"x&git push\"", false),
+        (&[Pwsh], PUSH, "echo \"x & git push\"", false),
+        (&[Pwsh], PUSH, "Get-Content a.txt | Where-Object { $_ -match 'a|git push' }", false),
+        (&[Pwsh], PUSH, "Select-Object -Property 'a|git push'", false),
+        (&[Posix], PUSH, "code \"x&git push\"", false),
+    ];
+    let mut wrong = Vec::new();
+    for (shells, rule, command, is_refused) in lines {
+        for shell in *shells {
+            if refuses(rule, command, *shell) != *is_refused {
+                wrong.push(format!("{shell:?} {rule}: {command}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 // ── Allow: every part, and nothing that is not plain ────────────────────────
+
+#[test]
+fn a_windows_program_that_cmd_could_run_gets_no_special_character() {
+    let allowed = ["run_command(code *)", "run_command(pnpm.cmd *)", "run_command(git *)"];
+    for command in [
+        "code --version \"x&whoami\"", "code --version 'x&whoami'", "pnpm.cmd \"x|whoami\"", "code \"a<b\"", "code \"a>b\"",
+        "code \"a^b\"", "code \"%PATH%\"", "code %PATH%", "code \"a\nwhoami\"", "code 'a\nwhoami'", "git commit -m \"a & b\"",
+        "git show HEAD^",
+    ] {
+        assert!(!allows(&allowed, command, Pwsh), "{command:?}");
+    }
+    assert!(allows(&allowed, "code --version \"x y\"", Pwsh));
+    assert!(allows(&allowed, "git commit -m \"a & b\"", Posix), "no cmd.exe there");
+}
 
 #[test]
 fn an_allowed_command_runs_when_every_part_is_allowed() {

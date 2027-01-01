@@ -215,6 +215,7 @@ pub(crate) async fn start_subagent(
         foreground: !background,
         caller_task_id: ctx.caller_task_id.clone(),
         schedule_origin: ctx.schedule_origin.clone(),
+        work: Default::default(),
     };
 
     let sink = std::sync::Arc::new(NullSink);

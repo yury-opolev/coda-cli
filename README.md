@@ -1521,9 +1521,11 @@ for work without approvals:
   requests of your other sessions. The model is told that the call is refused, and you read one line. No question comes, and
   nothing lifts the rule while the engine runs.
 - **`allow` answers a question** that would come. In `coda run`, where nobody can be asked, the call runs. It beats no deny
-  rule and not the plan mode. It does not count while Coda works on a text of another session or agent: there each command is asked
-  for, as you decided with `--session-requests`. It counts again with the next turn that you start, when the
-  tasks of that work have ended. With a goal it takes the place of the safety check, and not of the backup before a risky step.
+  rule and not the plan mode. With a goal it takes the place of the safety check, and not of the backup before a risky step.
+- **`allow` counts only for your own work:** in a turn that your prompt started, and for the subagents of that turn. It never
+  counts for scheduled runs, for subagents that come back after a planned restart, and for turns that Coda starts by itself.
+  It ends for a turn and its subagents when something else comes in: a text of another session or agent, a message of such a
+  turn to your subagent, or the report of a task that is not your own work. Your next prompt starts anew.
 
 | Rule | Means |
 |---|---|
@@ -1533,7 +1535,8 @@ for work without approvals:
 | `run_command(git push*)` | `git push`, `git push origin main`, and `git pushx` too. With a `*` the pattern covers the whole command. |
 | `run_command(git push *)`, `run_command(git push:*)` | the same in whole words: `git push` and `git push origin`, but not `git pushx` |
 | `run_command(git push)` | without a `*`: each command that begins so, `git pushx` too |
-| `run_command(git push*--force*)` | `git push --force`, `git push origin --force-with-lease` |
+| `run_command(git push*--force*)` | `git push --force`, `git push origin --force-with-lease`. A `*` stays in one command: `git push; npm ci --force` is no match. |
+| `run_command(git pull*&&*)` | with `;`, `&`, `\|`, `<`, `>` or a line break in the rule, a `deny` rule is compared with the whole line too |
 
 Only `run_command` can have a pattern. MCP tools are called `mcp__<server>__<tool>`; those of push-messenger are
 `mcp__push_<tool>`.
@@ -1545,13 +1548,18 @@ Only `run_command` can have a pattern. MCP tools are called `mcp__<server>__<too
   subcommand (`git -C dir push`). It looks into `cmd /c`, `powershell -Command`, `-EncodedCommand`, `bash -c`, `iex`, `eval`,
   `Start-Process`, `sudo`, `env`, `timeout`, `xargs`, `find -exec`, and what is piped into a shell. A line that is too
   deep or too long to check, and an encoded command that cannot be decoded, is refused when there is a deny rule with a pattern.
+  On Windows, `cmd.exe` runs a `.cmd` program and reads `&`, `|`, `<`, `>`, `^` and `%` in its arguments again, also in quotes.
+  So Coda reads what follows such a character as a command too, unless it knows the program as an `.exe`
+  (`git`, `gh`, `cargo`, `node`, `python` and some more, and each name with `.exe`) or as a command of PowerShell. So `git commit -m "a & git push"` runs.
 - **For `allow`, each part must be allowed**, and the line must be plain. With a variable, a bracket, `$(…)`, a redirection to a
   file, an escape character or a comment in it, you are asked. So is a program with a folder before it, unless the rule
-  has the folder too. Arguments must have the case of the rule: `-d` is not `-D`.
+  has the folder too. Arguments must have the case of the rule: `-d` is not `-D`. On Windows you are also asked for each
+  command with `&`, `|`, `<`, `>`, `^`, `%` or a line break in an argument, whatever the program.
 
 > **A deny rule is a net for mistakes, no sandbox.** It compares text. It does not see what a script, a `Makefile` or an
 > `npm` script does, a command that a program builds itself (`python -c …`, `ssh host …`), a program in a variable
-> (`$g = 'git'; & $g push`), or another name for the same thing (a git alias; `del`, `ri` and `rm` for `Remove-Item`). A
+> (`$g = 'git'; & $g push`), arguments that are put together (`& git ('pu' + 'sh')`), a shell in a container
+> (`docker run x sh -c …`), or another name for the same thing (a git alias; `del`, `ri` and `rm` for `Remove-Item`). A
 > model that wants to get around a rule can, and a tool that may write files can change your settings for the next start.
 > Write a rule for each name, and use an account or a container with fewer rights where it matters.
 

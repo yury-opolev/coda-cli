@@ -180,7 +180,9 @@ impl PermissionRuleStore {
                 let text = text.to_lowercase();
                 globs.iter().any(|glob| covers(glob, &text))
             };
-            if commands.texts.iter().any(is_covered) {
+            // A star does not reach over the end of a command, unless the rule itself names two.
+            let lines = if command_text::has_separator(pattern) { &commands.lines[..] } else { &[] };
+            if commands.texts.iter().chain(lines).any(is_covered) {
                 Some(rule.to_string())
             } else {
                 (!commands.is_complete).then(|| format!("{rule}, because this command line cannot be checked"))

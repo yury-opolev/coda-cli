@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 use crate::tool::Tool;
 
 pub mod classifier;
+mod own_work;
 mod command_text;
 pub mod mode_state;
 pub mod policy;
@@ -14,6 +15,7 @@ pub mod rules;
 
 pub use classifier::{ForkedAgent, LlmToolActionClassifier, ToolActionClassifier, ToolActionVerdict};
 pub use mode_state::PermissionModeState;
+pub use own_work::OwnWork;
 pub use policy::decide;
 pub use prompts::{AllowRules, AllowRulesClassifier, AllowRulesPrompt, ClassifierPermissionPrompt, DenyRulesPrompt, LiveBypassClassifierPermissionPrompt, ModePermissionPrompt, Refusal};
 pub use rules::{PermissionRule, PermissionRuleStore, RuleError};

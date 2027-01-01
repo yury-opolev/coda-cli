@@ -11,15 +11,19 @@
 //! A rule that cannot be read is told of. A deny rule does not go away with its mistake: as long as its
 //! tool can be read, each call of that tool is refused.
 
-use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
+use coda_agent::events::{AgentEvent, AgentSink};
 use coda_agent::permission::rules::COMMAND_TOOL;
-use coda_agent::permission::{PermissionRule, PermissionRuleStore, Refusal, RuleError};
-use coda_agent::tasks::TaskManager;
+use coda_agent::permission::{
+    AllowRules, AllowRulesPrompt, DenyRulesPrompt, ModePermissionPrompt, OwnWork, PermissionModeState,
+    PermissionPrompt, PermissionRule, PermissionRuleStore, Refusal, RuleError,
+};
 use serde_json::Value;
+
+use crate::sink::ServeSink;
 
 /// More of them say nothing new.
 const MAX_WARNINGS: usize = 8;
@@ -179,61 +183,45 @@ pub(crate) fn refusal_line(refusal: &Refusal<'_>, who: &str) -> String {
     format!("Refused{who} by the rule {}: {}", shown(refusal.rule), shown(what))
 }
 
-/// Whether the engine works for somebody else. Then no allow rule counts: what happens with the requests
-/// of other sessions is the person's own decision, and "ask" means that each command is asked for.
-///
-/// It begins with a text of another agent. It ends with a turn that the person starts, as long as no task
-/// runs that began meanwhile.
-pub(crate) struct Visit {
-    tasks: Arc<TaskManager>,
-    state: Mutex<State>,
+/// Everything that decides about a call, apart from a goal and from the waiver for the bridge.
+#[derive(Clone)]
+pub(crate) struct Approvals {
+    pub(crate) rules: Arc<PermissionRuleStore>,
+    pub(crate) mode: Arc<PermissionModeState>,
+    /// Asks the person.
+    pub(crate) asks: Arc<dyn PermissionPrompt>,
+    pub(crate) sink: Arc<ServeSink>,
 }
 
-#[derive(Default)]
-struct State {
-    is_turn: bool,
-    /// The tasks that ran before it began. `None`: there was no visit.
-    own_tasks: Option<HashSet<String>>,
-}
-
-impl Visit {
-    pub(crate) fn new(tasks: &Arc<TaskManager>) -> Arc<Self> {
-        Arc::new(Self { tasks: Arc::clone(tasks), state: Mutex::default() })
+impl Approvals {
+    pub(crate) fn allow_rules(&self, work: &OwnWork) -> AllowRules {
+        AllowRules::new(Arc::clone(&self.rules), work.clone())
     }
 
-    /// The model gets a text of another agent.
-    pub(crate) fn begins(&self) {
-        let is_on = self.is_on();
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.is_turn = true;
-        if !is_on {
-            state.own_tasks = Some(self.running().collect());
+    /// The mode, and where it asks, the allow rules and then the person.
+    pub(crate) fn inner(&self, work: &OwnWork) -> Arc<dyn PermissionPrompt> {
+        let asks = Arc::new(AllowRulesPrompt::new(self.allow_rules(work), Arc::clone(&self.asks)));
+        Arc::new(ModePermissionPrompt::new_with_state(Arc::clone(&self.mode), Some(asks)))
+    }
+
+    /// For a subagent or a scheduled run.
+    pub(crate) fn of_helper(&self, work: &OwnWork) -> Arc<dyn PermissionPrompt> {
+        let tell = self.tells("a subagent or a scheduled run");
+        Arc::new(DenyRulesPrompt::new(Arc::clone(&self.rules), tell, self.inner(work)))
+    }
+
+    /// One line for the person about each call that a deny rule refuses. `who` is empty for the main agent.
+    pub(crate) fn tells(&self, who: &'static str) -> impl Fn(&Refusal<'_>) + Send + Sync + 'static {
+        let sink = Arc::clone(&self.sink);
+        move |refusal| {
+            let message = refusal_line(refusal, who);
+            sink.emit(AgentEvent::Notice { kind: "permissionRuleRefused".into(), message });
         }
-    }
-
-    /// The person starts a turn.
-    pub(crate) fn turn_of_the_person(&self) {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).is_turn = false;
-    }
-
-    pub(crate) fn is_on(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(own_tasks) = &state.own_tasks else { return state.is_turn };
-        let is_on = state.is_turn || self.running().any(|task| !own_tasks.contains(&task));
-        if !is_on {
-            state.own_tasks = None;
-        }
-        is_on
-    }
-
-    fn running(&self) -> impl Iterator<Item = String> {
-        self.tasks.list().into_iter().filter(|task| !task.status.is_terminal()).map(|task| task.id)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use coda_agent::tasks::{TaskExecutionMode, TaskKind};
     use serde_json::json;
 
     use super::*;
@@ -388,26 +376,5 @@ mod tests {
         let refusal = Refusal { tool_name: "web_fetch", input_json: "{}", rule: "web_*" };
         let line = refusal_line(&refusal, "a subagent or a schedule");
         assert!(line.contains("web_fetch") && line.contains("web_*") && line.contains("a subagent"), "{line}");
-    }
-
-    #[test]
-    fn a_visit_ends_with_a_turn_of_the_person_when_its_tasks_ended() {
-        let dir = tempfile::tempdir().unwrap();
-        let tasks = TaskManager::new("s", Some(dir.path().to_path_buf()), 4096, 10);
-        let start = || tasks.register(TaskKind::Shell, "t", "t", None, TaskExecutionMode::Background).unwrap();
-        let visit = Visit::new(&tasks);
-        let _persons = start();
-        assert!(!visit.is_on());
-        visit.begins();
-        assert!(visit.is_on());
-        let theirs = start();
-        visit.begins();
-        visit.turn_of_the_person();
-        assert!(visit.is_on(), "a task of it runs");
-        tasks.complete(&theirs.id, None);
-        assert!(!visit.is_on());
-        // What the person starts now is their own.
-        let _persons = start();
-        assert!(!visit.is_on());
     }
 }

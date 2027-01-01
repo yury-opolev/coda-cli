@@ -246,8 +246,10 @@ of the person:
 | `approvalsOff` | the sender works without approvals (default `false`) |
 
 The engine does not decide about such a text, and it does not change the permission mode for it. The client does
-both. While the engine works on it, the user's allow rules do not count, so each call is asked for as the mode says.
-They count again after the next `session/prompt` without a `sender`, when the tasks that began meanwhile have ended.
+both. The user's allow rules do not count for it, so each call is asked for as the mode says. They count only for a
+turn that a `session/prompt` with a text and without a `sender` began, and for the subagents of that turn, until a text with a
+`sender` or the report of a task that is not the user's own work comes in. Scheduled runs, restored
+subagents and turns that the engine starts never have them.
 The engine keeps the sender with a steer that waits:
 
 - `steering.pending[].sender` names it in `session/getState` and `event/steeringQueue`.

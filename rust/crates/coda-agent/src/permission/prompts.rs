@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use crate::permission::{
-    PermissionDecision, PermissionMode, PermissionModeState, PermissionPrompt,
+    OwnWork, PermissionDecision, PermissionMode, PermissionModeState, PermissionPrompt,
     ToolActionClassifier, ToolActionVerdict,
 };
 use crate::permission::policy;
@@ -119,20 +119,20 @@ impl PermissionPrompt for DenyRulesPrompt {
 
 // ── AllowRulesPrompt ─────────────────────────────────────────────────────────
 
-/// The allow rules, and whether they count now.
+/// The allow rules for one run. They count as long as it is the person's own work.
 #[derive(Clone)]
 pub struct AllowRules {
     rules: Arc<PermissionRuleStore>,
-    count: Arc<dyn Fn() -> bool + Send + Sync>,
+    work: OwnWork,
 }
 
 impl AllowRules {
-    pub fn new(rules: Arc<PermissionRuleStore>, count: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        Self { rules, count: Arc::new(count) }
+    pub fn new(rules: Arc<PermissionRuleStore>, work: OwnWork) -> Self {
+        Self { rules, work }
     }
 
     fn allow(&self, tool_name: &str, input_json: &str) -> bool {
-        (self.count)() && self.rules.allows(tool_name, input_json)
+        self.work.is_own() && self.rules.allows(tool_name, input_json)
     }
 }
 
@@ -431,18 +431,19 @@ mod tests {
 
     #[tokio::test]
     async fn an_allow_rule_answers_only_where_a_question_would_come() {
-        for (mode, tool, counts, runs) in [
+        for (mode, tool, is_own, runs) in [
             (Default, "deploy", true, true),
             (AcceptEdits, "deploy", true, true),
             (Plan, "deploy", true, false),
             (Default, "other", true, false),
             (Default, "deploy", false, false),
         ] {
-            let allow = AllowRules::new(store(&["deploy"], &[]), move || counts);
+            let work = if is_own { OwnWork::of_the_person() } else { OwnWork::default() };
+            let allow = AllowRules::new(store(&["deploy"], &[]), work);
             let asks = AllowRulesPrompt::new(allow, Arc::new(ConstPrompt(false)));
             let prompt = ModePermissionPrompt::new(mode, Some(Arc::new(asks)));
             let allowed = prompt.request(&mutating(tool), "{}", CancellationToken::new()).await;
-            assert_eq!(allowed, runs, "{mode:?} {tool} {counts}");
+            assert_eq!(allowed, runs, "{mode:?} {tool} {is_own}");
         }
     }
 
@@ -450,7 +451,7 @@ mod tests {
     async fn an_allow_rule_comes_before_the_classifier() {
         let unsure = ToolActionVerdict { decision: PermissionDecision::Ask, reason: None };
         let inner = Arc::new(TrackingClassifier::new(unsure));
-        let allow = AllowRules::new(store(&["deploy"], &[]), || true);
+        let allow = AllowRules::new(store(&["deploy"], &[]), OwnWork::of_the_person());
         let classifier = AllowRulesClassifier::new(allow, Arc::clone(&inner) as Arc<dyn ToolActionClassifier>);
         let verdict = classifier.classify("deploy", "{}", CancellationToken::new()).await;
         assert_eq!(verdict.decision, PermissionDecision::Allow);

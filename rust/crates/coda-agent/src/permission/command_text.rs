@@ -49,6 +49,37 @@ pub(super) fn program(word: &str) -> String {
     bare.filter(|bare| !bare.is_empty()).map(str::to_owned).unwrap_or(name)
 }
 
+/// What stands between two commands, or between a command and a file.
+pub(super) fn has_separator(text: &str) -> bool {
+    text.contains([';', '&', '|', '<', '>', '\n'])
+}
+
+/// Programs that are an `.exe`. Windows runs a `.cmd` through `cmd.exe`, which reads `&`, `|`, `<`, `>`, `^` and `%`
+/// in an argument once more, also in quotes. These never go that way, so a commit message with a `&` is only a
+/// message.
+const EXES: &[&str] = &[
+    "git", "gh", "cargo", "rustc", "rg", "grep", "python", "python3", "py", "node", "dotnet", "docker", "kubectl", "go",
+    "curl", "ssh", "echo", "iex", "saps", "powershell", "pwsh", "cmd", "bash", "sh", "wsl",
+];
+
+/// The first word of a command of PowerShell itself: `Select-String`.
+const VERBS: &[&str] = &[
+    "add", "clear", "compare", "convertfrom", "convertto", "copy", "export", "foreach", "format", "get", "group",
+    "import", "invoke", "join", "measure", "move", "new", "out", "read", "remove", "rename", "select", "set", "sort",
+    "split", "start", "stop", "tee", "test", "update", "wait", "where", "write",
+];
+
+fn can_be_cmd_file(word: &str) -> bool {
+    let word = word.to_lowercase();
+    if word.ends_with(".cmd") || word.ends_with(".bat") {
+        return true;
+    }
+    let name = program(&word);
+    let is_powershells = name.split_once('-').is_some_and(|(verb, _)| VERBS.contains(&verb));
+    let is_value = word.starts_with(['$', '[', '(', '{', '@']);
+    !(word.ends_with(".exe") || is_powershells || is_value || EXES.contains(&name.as_str()))
+}
+
 const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "ash", "rbash", "fish"];
 
 /// They run the command that their arguments name.
@@ -73,18 +104,21 @@ const MAX_WORK: usize = 4_000_000;
 pub(super) struct Commands {
     /// In each way in which a rule could name them.
     pub(super) texts: Vec<String>,
+    /// The whole lines, for a rule that names more than one command.
+    pub(super) lines: Vec<String>,
     /// `false`: something in the line cannot be read.
     pub(super) is_complete: bool,
 }
 
 pub(super) fn every_command(line: &str, shell: Shell) -> Commands {
-    let mut reader = Reader { texts: Vec::new(), is_complete: true, work: MAX_WORK };
+    let mut reader = Reader { texts: Vec::new(), lines: Vec::new(), is_complete: true, work: MAX_WORK };
     reader.read(line, shell, 0);
-    Commands { texts: reader.texts, is_complete: reader.is_complete }
+    Commands { texts: reader.texts, lines: reader.lines, is_complete: reader.is_complete }
 }
 
 struct Reader {
     texts: Vec<String>,
+    lines: Vec<String>,
     is_complete: bool,
     work: usize,
 }
@@ -144,19 +178,23 @@ impl Reader {
         depth <= MAX_DEPTH
     }
 
-    /// A single word with a space in it is a text, no program.
+    /// `words` is one command. The commands in the brackets of a block and in the line for another shell are read
+    /// on their own, so that the star of a rule does not reach from one to the other.
     fn add(&mut self, words: &[String]) {
-        let is_text = matches!(words, [text] if program(text).contains(char::is_whitespace));
-        if !is_text && self.works(words.iter().map(|word| word.len() + 1).sum()) {
-            self.texts.push(collapse(&words.join(" ")));
+        if !self.works(words.iter().map(|word| word.len() + 1).sum()) {
+            return;
         }
+        let runs_line = words.iter().any(|word| takes_line(&program(word)));
+        let is_read_alone = |word: &str| has_separator(word) && (runs_line || word.contains(['(', '{']));
+        let words: Vec<_> = words.iter().map(|word| if is_read_alone(word) { "…" } else { word.as_str() }).collect();
+        self.texts.push(collapse(&words.join(" ")));
     }
 
     fn read(&mut self, text: &str, shell: Shell, depth: usize) {
         if !self.goes_deeper(depth) || !self.works(text.len()) {
             return;
         }
-        self.texts.push(collapse(text));
+        self.lines.push(collapse(text));
         let chars: Vec<char> = text.chars().map(|c| usual(c, shell)).collect();
         let Some(found) = self.split(&chars, shell, depth) else {
             // A quote without its end. Then none of them holds anything together.
@@ -167,10 +205,11 @@ impl Reader {
         for command in &found.commands {
             reads_input = self.statement(command, shell, depth).or(reads_input);
         }
-        // `echo git push | sh`
+        // `echo git push | sh`, `('git push ' + $b) | iex`
         if let Some(shell) = reads_input {
             for words in found.commands.iter().chain([&found.targets]) {
                 self.read(&words.join(" "), shell, depth + 1);
+                self.read(&without_quotes(&words.join(" ")), shell, depth + 1);
                 self.read(&words.get(1..).unwrap_or_default().join(" "), shell, depth + 1);
             }
         }
@@ -301,7 +340,9 @@ impl Reader {
     /// One command with what can stand before it. The shell that runs what comes through its input, when
     /// this command is one.
     fn statement(&mut self, words: &[String], shell: Shell, depth: usize) -> Option<Shell> {
-        self.add(words);
+        if words.first().is_some_and(|first| !is_text(first)) {
+            self.add(words);
+        }
         let mut words = words.to_vec();
         while let Some(first) = words.first().cloned() {
             let second = words.get(1).cloned().unwrap_or_default();
@@ -329,10 +370,30 @@ impl Reader {
     fn command(&mut self, words: &[String], shell: Shell, depth: usize) -> Option<Shell> {
         let (first, args) = words.split_first()?;
         let size = words.iter().map(|word| word.len() + 1).sum();
-        if !self.goes_deeper(depth) || !self.works(size) {
+        // `@{ cmd = 'git push' }` is a table.
+        let is_entry = shell == Shell::Pwsh && args.first().is_some_and(|arg| arg.starts_with('='));
+        if is_entry || is_text(first) || !self.goes_deeper(depth) || !self.works(size) {
             return None;
         }
         let depth = depth + 1;
+        if shell == Shell::Pwsh && words.iter().any(|word| list(word).is_some()) {
+            // `& git @('push', 'origin')`
+            let words: Vec<String> = words
+                .iter()
+                .flat_map(|word| match list(word) {
+                    Some(items) => items.split([',', ' ']).filter(|item| !item.is_empty()).map(str::to_owned).collect(),
+                    None => vec![word.clone()],
+                })
+                .collect();
+            self.command(&words, shell, depth);
+        }
+        if shell != Shell::Posix && can_be_cmd_file(first) {
+            for arg in args {
+                for rest in arg.split(['&', '|', '<', '>', '^', '%', '\n']).skip(1) {
+                    self.read(rest, Shell::Cmd, depth);
+                }
+            }
+        }
         let name = program(first);
         let starts = after_options(args, &name);
         for start in std::iter::once(0).chain(starts.iter().copied().filter(|&start| start > 0)) {
@@ -353,11 +414,12 @@ impl Reader {
                 self.read(body.trim(), Shell::Cmd, depth);
                 None
             }
-            "powershell" | "pwsh" => self.powershell(args, &starts, depth),
+            "powershell" | "pwsh" => self.powershell(args, depth),
             "iex" | "invoke-expression" | "eval" => {
                 let skipped = usize::from(args.first().is_some_and(|arg| arg.starts_with('-')));
                 let body = args[skipped..].join(" ");
                 self.read(&body, shell, depth);
+                self.read(&without_quotes(&body), shell, depth);
                 body.is_empty().then_some(shell)
             }
             "find" => {
@@ -408,12 +470,20 @@ impl Reader {
         }
     }
 
-    fn powershell(&mut self, args: &[String], starts: &[usize], depth: usize) -> Option<Shell> {
-        for (at, arg) in args.iter().enumerate() {
-            let option = arg.strip_prefix(['-', '/']).map(str::to_lowercase).unwrap_or_default();
+    fn powershell(&mut self, args: &[String], depth: usize) -> Option<Shell> {
+        const WITH_VALUE: &[&str] = &[
+            "executionpolicy", "windowstyle", "workingdirectory", "version", "inputformat", "outputformat",
+            "psconsolefile", "configurationname", "configurationfile", "settingsfile", "custompipename",
+        ];
+        let mut at = 0;
+        while let Some(arg) = args.get(at) {
+            // What is no option is the script or the command, and what follows belongs to it.
+            let option = arg.strip_prefix(['-', '/']).filter(|option| option.chars().all(char::is_alphabetic));
+            let Some(option) = option.map(str::to_lowercase).filter(|_| arg != "-") else { break };
             let is = |name: &str| !option.is_empty() && name.starts_with(&option);
+            at += 1;
             if is("command") || option == "cwa" || option == "commandwithargs" {
-                let body = as_line(&args[at + 1..]);
+                let body = as_line(&args[at..]);
                 if body == "-" {
                     return Some(Shell::Pwsh);
                 }
@@ -421,20 +491,25 @@ impl Reader {
                 return None;
             }
             if is("encodedcommand") || option == "ec" {
-                match args.get(at + 1).and_then(|text| decoded(text)) {
+                match args.get(at).and_then(|text| decoded(text)) {
                     Some(body) => self.read(&body, Shell::Pwsh, depth),
                     None => self.is_complete = false,
                 }
                 return None;
             }
             if is("file") {
-                return self.command(&args[at + 1..], Shell::Pwsh, depth);
+                return self.command(&args[at..], Shell::Pwsh, depth);
             }
+            at += usize::from(WITH_VALUE.iter().any(|name| is(name)) || ["ep", "wd", "if", "of"].contains(&option.as_str()));
         }
-        for &start in starts {
-            self.read(&as_line(&args[start..]), Shell::Pwsh, depth);
+        let rest = args.get(at..).unwrap_or_default();
+        if rest.is_empty() || rest == ["-"] {
+            return Some(Shell::Pwsh);
         }
-        starts.is_empty().then_some(Shell::Pwsh)
+        // `pwsh` takes it for a script, and `powershell` for a command.
+        self.command(rest, Shell::Pwsh, depth);
+        self.read(&as_line(rest), Shell::Pwsh, depth);
+        None
     }
 
     /// `Start-Process -FilePath git -ArgumentList 'push', 'origin'`
@@ -450,6 +525,7 @@ impl Reader {
             } else if is("argumentlist") || is("args") || (option.is_none() && file.is_some()) {
                 let mut item = if option.is_some() { args.next() } else { Some(arg) };
                 while let Some(words) = item {
+                    let words = &list(words).unwrap_or_else(|| words.clone());
                     rest.extend(words.split([',', ' ']).filter(|word| !word.is_empty()).map(str::to_owned));
                     item = if words.ends_with(',') { args.next() } else { None };
                 }
@@ -460,7 +536,8 @@ impl Reader {
             }
         }
         if let Some(file) = file {
-            let words: Vec<String> = std::iter::once(file.clone()).chain(rest).collect();
+            let file = list(file).unwrap_or_else(|| file.clone());
+            let words: Vec<String> = std::iter::once(file).chain(rest).collect();
             self.command(&words, shell, depth);
         }
     }
@@ -475,6 +552,31 @@ fn usual(c: char, shell: Shell) -> char {
         '–' | '—' | '―' => '-',
         _ => c,
     }
+}
+
+/// A string with spaces that begins a command of PowerShell is a text: `'git push ' + $b`. The path of a program
+/// is not.
+fn is_text(word: &str) -> bool {
+    word.contains(char::is_whitespace) && {
+        let name = program(word);
+        let is_program = [".exe", ".cmd", ".bat", ".com", ".ps1", ".sh"].iter().any(|end| word.to_lowercase().ends_with(end));
+        !word.contains(['/', '\\']) || (name.contains(char::is_whitespace) && !is_program)
+    }
+}
+
+/// The items of `@('push', 'origin')` or `("push")`, with the commas and without the quotes.
+fn list(word: &str) -> Option<String> {
+    let items = word.strip_prefix('@').unwrap_or(word).strip_prefix('(')?.strip_suffix(')')?;
+    (!items.contains(['(', ')', '$', ';', '|'])).then(|| items.replace(['"', '\''], ""))
+}
+
+fn without_quotes(text: &str) -> String {
+    text.replace(['"', '\'', '(', ')'], " ")
+}
+
+/// They take a whole command line as an argument.
+fn takes_line(name: &str) -> bool {
+    SHELLS.contains(&name) || ["cmd", "powershell", "pwsh", "iex", "invoke-expression", "eval"].contains(&name)
 }
 
 /// `A=1 git push`
@@ -668,8 +770,12 @@ fn is_plain(words: &[String], is_windows: bool) -> bool {
     let name = program(first);
     let name = name.as_str();
     let is_powershell = ["powershell", "pwsh"].contains(&name);
-    let others = ["cmd", "iex", "invoke-expression", "eval", "start-process", "saps"];
-    let runs_text = is_powershell || others.contains(&name) || SHELLS.contains(&name) || STARTERS.contains(&name);
+    let runs_text = takes_line(name) || ["start-process", "saps"].contains(&name) || STARTERS.contains(&name);
+    // Nobody can see in a name whether Windows runs a `.cmd` file, so there it counts for each program.
+    let is_for_cmd = |word: &String| word.contains(['&', '|', '<', '>', '^', '%', '\n']);
+    if is_windows && words.iter().any(is_for_cmd) {
+        return false;
+    }
     let has_more = |arg: &String| arg.contains([';', '&', '|', '<', '>', '$', '(', '{', '`', '^', '%', '\n']);
     let is_encoded = |arg: &String| {
         let option = arg.strip_prefix(['-', '/']).map(str::to_lowercase).unwrap_or_default();
