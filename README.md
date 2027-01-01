@@ -547,10 +547,13 @@ You need a push-messenger server that has computers turned on, and its program `
 /remote-clean                            disconnect this computer and delete its key
 ```
 
-- **A dialog of the engine never takes your typing.** An approval, a question or a plan opens when the message box is
+- **Dialogs of the engine wait while you type.** An approval, a question or a plan opens when the message box is
   empty and you pressed no key for a second. Until then a line above the box tells of it, and `Ctrl+O` opens it at
-  once. Letters in its first 0.7 seconds, and letters that are no answer, go to the message box. This holds without
-  `/remote-control` too. In your own turns `y` and `Enter` still allow.
+  once. Letters in its first 0.7 seconds, and letters that are no answer, go to the message box. What you ticked,
+  wrote and attached in a question is there when it opens again. This holds without `/remote-control` too.
+- **In your own turns `y`, `n`, a digit and `Enter` still answer.** A letter waits for 0.3 seconds: when another one
+  follows, it was a word, and both go to the message box. So a word that starts with `y` and is typed very slowly
+  still allows. `Enter` answers at once.
 - **In a turn of another session** these dialogs say for whom they ask, and take only the arrows and `Enter`: `Down`
   chooses, and typing goes to the message box. `Esc` leaves the dialog for later, and the turn goes on waiting.
 - **The first answer counts.** An approval, a question or a plan is open in both places. When the
@@ -666,8 +669,12 @@ or run `/yolo` in it, and then run `/remote-control`.
   command. One line warns you then.
 - **An answer is no request.** After this session wrote to another one by itself or for you, the next text of that
   session comes in without a question, also with `refuse`. This counts once for each message. What this session writes
-  to a session while it works on a text of that session earns nothing: it is the answer itself. A question back in
+  to a session while it works for that session earns nothing: it is the answer itself. A question back in
   that turn earns nothing either, so the reply to it counts as a request.
+- **For whom a turn works:** a turn that you start works for you, also when an answer comes in meanwhile. A turn that a
+  text of another session starts works for that session. When it passes work on to a third session, the answer of the
+  third one still counts for the session that asked first. A request that comes into your turn counts from the moment
+  the model reads it.
 - **A session is known by its handle**, never by its title. Two sessions can have the same title, so the question
   and each line show both.
 - **When a message to another session waits or is refused there,** you read one line at once. The model learns it

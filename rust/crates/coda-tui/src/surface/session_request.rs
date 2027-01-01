@@ -92,7 +92,7 @@ impl SessionRequestSurface {
 
     /// Another window is over it. When that one is gone, the person sees this one anew.
     pub fn covered(&self, is_covered: bool) {
-        if self.is_covered.replace(is_covered) && !is_covered {
+        if self.is_covered.replace(is_covered) != is_covered {
             self.highlighted.set(None);
             self.is_all.set(false);
             self.drawn.set(None);

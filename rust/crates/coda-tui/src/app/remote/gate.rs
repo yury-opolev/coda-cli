@@ -12,7 +12,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
 use super::*;
 use crate::remote::requests::{clean, delivery, plain_handle, Choice, Pass, SessionRequests, Shown, CHOICES};
-use crate::surface::prompt::{PromptSurface, PROMPT_KEY};
+use crate::surface::prompt::{PromptSurface, HOLD, PROMPT_KEY};
 use crate::surface::session_request::SessionRequestSurface;
 
 /// So long no key may be pressed before a question opens by itself.
@@ -27,9 +27,18 @@ const HELD: Duration = Duration::from_millis(100);
 pub(super) struct Gate {
     pub(super) value: SessionRequests,
     /// Messages of this session that have no answer yet, by the handle of the session that got them.
-    unanswered: HashMap<String, u32>,
-    /// Messages on their way, by the id of the tool call.
-    sending: HashMap<String, String>,
+    unanswered: HashMap<String, Owed>,
+    /// Messages on their way, by the id of the tool call: to whom, and the sessions that they are for.
+    sending: HashMap<String, (String, BTreeSet<String>)>,
+}
+
+/// The answers that a session owes.
+#[derive(Default)]
+struct Owed {
+    count: u32,
+    /// The sessions that the messages were for. An answer does not say which message it answers, so each one
+    /// stands for all of them.
+    behind: BTreeSet<String>,
 }
 
 impl Gate {
@@ -73,35 +82,35 @@ impl App {
             }
         }
         let unanswered = &mut self.remote.gate.unanswered;
-        if prompt.session().is_some_and(|session| count_down(unanswered, &session)) {
+        if let Some(behind) = prompt.session().and_then(|session| count_down(unanswered, &session)) {
             prompt.standing.pass = Pass::Answer;
+            prompt.standing.behind = behind;
         }
         active.prompts.push_back(prompt);
     }
 
     /// Counts the messages that the model sent to other sessions, from the engine's events. One that goes to
-    /// a session whose text is being worked on is an answer itself, or a question back: it earns none.
+    /// a session that the turn works for is an answer itself, or a question back: it earns none.
     pub(super) fn remote_counts_messages(&mut self, method: &str, params: Option<&Value>) {
         if ![event_method::TOOL_CALL, event_method::TOOL_RESULT].contains(&method) {
             return;
         }
         let Some(tools) = self.remote.active.as_ref().and_then(|active| active.tools.as_ref()) else { return };
         let send_message = format!("mcp__{}_send_message", tools.name);
-        let visit = self.remote.visit.as_ref();
-        let is_writer = |to: &String| visit.is_some_and(|visit| visit.writers.contains(to));
+        let behind = &self.remote.works_for.behind;
         let gate = &mut self.remote.gate;
         match Event::parse(method, params) {
             Event::ToolCall { tool_name, input_json, correlation } if tool_name == send_message => {
                 let input: Value = serde_json::from_str(&input_json).unwrap_or_default();
-                let to = input["to"].as_str().and_then(plain_handle).filter(|to| to != "owner" && !is_writer(to));
+                let to = input["to"].as_str().and_then(plain_handle).filter(|to| to != "owner" && !behind.contains(to));
                 if let (Some(call), Some(to)) = (correlation.call_id, to) {
-                    gate.sending.insert(call, to);
+                    gate.sending.insert(call, (to, behind.clone()));
                 }
             }
             Event::ToolResult { content, is_error, correlation, .. } => {
                 let to = correlation.call_id.and_then(|call| gate.sending.remove(&call));
-                if let Some(to) = to.filter(|_| !is_error && is_sent(&content)) {
-                    *gate.unanswered.entry(to).or_default() += 1;
+                if let Some((to, behind)) = to.filter(|_| !is_error && is_sent(&content)) {
+                    gate.unanswered.entry(to).or_default().owe(behind);
                 }
             }
             _ => {}
@@ -186,7 +195,7 @@ impl App {
     pub(in crate::app) fn remote_loses_requests(&mut self) {
         for prompt in self.take_requests() {
             if let (Pass::Answer, Some(session)) = (prompt.standing.pass, prompt.session()) {
-                *self.remote.gate.unanswered.entry(session).or_default() += 1;
+                self.remote.gate.unanswered.entry(session).or_default().owe(prompt.standing.behind.clone());
             }
             prompt.responder.discard();
         }
@@ -288,15 +297,7 @@ impl App {
         }
         let top = self.surfaces.top().and_then(question);
         let is_over = top.is_some_and(|open| !waits(open.key()));
-        match top {
-            Some(open) => open.covered(false),
-            None => {
-                self.surfaces.any(|surface| question(surface).is_some_and(|open| {
-                    open.covered(true);
-                    false
-                }));
-            }
-        }
+        self.cover_questions(top.is_none());
         if is_over {
             self.surfaces.pop();
             self.dirty = true;
@@ -317,18 +318,61 @@ impl App {
     /// no such decision.
     pub(in crate::app) fn show_prompt(&mut self, is_called: bool) -> bool {
         let Some(prompt) = self.state.prompt.clone() else { return false };
-        if self.has_prompt_surface() {
+        let key = self.pending.current().map(|request| request.key());
+        if self.has_prompt_surface() || self.holds_answer(key.as_deref()) {
             return true;
         }
         self.remote.is_prompt_aside &= !is_called;
         if is_called || (!self.remote.is_prompt_aside && self.keyboard_rests()) {
-            let who = self.remote.visit.as_ref().map(|visit| visit.who.as_str());
-            if self.surfaces.push(Box::new(PromptSurface::for_turn_of(who, prompt))) {
+            let view = self.remote.kept.take().filter(|(kept, _)| Some(kept) == key.as_ref()).map(|(_, view)| view);
+            let dialog = PromptSurface::for_turn_of(self.asks_for(), prompt, view);
+            self.cover_questions(true);
+            if self.surfaces.push(Box::new(dialog)) {
                 self.remote.is_typing = false;
                 self.dirty = true;
             }
         }
         true
+    }
+
+    fn cover_questions(&self, is_covered: bool) {
+        self.surfaces.any(|surface| {
+            surface.as_any().downcast_ref::<SessionRequestSurface>().inspect(|open| open.covered(is_covered));
+            false
+        });
+    }
+
+    /// Closes the dialog and keeps what the person did in it.
+    fn close_prompt(&mut self) {
+        let view = self.surfaces.top_question_mut().cloned();
+        let key = self.pending.current().map(|request| request.key());
+        self.remote.kept = key.zip(view);
+        self.retire_prompt_surface();
+    }
+
+    /// The letters that waited in a dialog when it closed, or when a paste began: they were typed.
+    pub(in crate::app) fn held_letters_go_to_the_box(&mut self, letters: &str) {
+        if letters.is_empty() {
+            return;
+        }
+        self.composer.insert(letters);
+        self.refresh_completions();
+        self.remote.is_typing = true;
+        self.remote.holds_enter = true;
+        self.remote.has_held_enter = false;
+        self.dirty = true;
+    }
+
+    /// A paste goes on after the letters that the person just typed into a dialog.
+    pub(in crate::app) fn paste_begins(&mut self) {
+        if self.surfaces.holds_letters() {
+            self.close_prompt();
+        }
+    }
+
+    /// The dialog has a letter that is an answer when no other one follows.
+    pub(in crate::app) fn prompt_holds_a_letter(&mut self) {
+        self.remote.look_after(HOLD);
     }
 
     fn has_prompt_surface(&self) -> bool {
@@ -343,7 +387,7 @@ impl App {
 
     /// The person answers the dialog later. The engine goes on waiting.
     pub(in crate::app) fn put_prompt_aside(&mut self) {
-        self.retire_prompt_surface();
+        self.close_prompt();
         self.remote.is_prompt_aside = true;
         self.dirty = true;
         self.remote_shows_question();
@@ -351,13 +395,17 @@ impl App {
 
     /// For the line above the message box, while the dialog is not open.
     fn line_about_prompt(&self) -> Option<String> {
-        let prompt = self.state.prompt.as_ref().filter(|_| !self.has_prompt_surface())?;
+        let key = self.pending.current().map(|request| request.key());
+        let prompt = self.state.prompt.as_ref()?;
+        if self.has_prompt_surface() || self.holds_answer(key.as_deref()) {
+            return None;
+        }
         let what = match prompt {
             PendingPrompt::Permission { tool, .. } => format!("asks for permission to use {}", untrusted_line(tool)),
             PendingPrompt::Question { .. } => "has a question".to_owned(),
             PendingPrompt::PlanApproval { .. } => "has a plan for you to approve".to_owned(),
         };
-        let who = self.remote.visit.as_ref().map(|visit| format!(", for {},", visit.who)).unwrap_or_default();
+        let who = self.asks_for().map(|who| format!(", for {who},")).unwrap_or_default();
         Some(format!("Coda{who} {what}. Ctrl+O opens it."))
     }
 
@@ -420,7 +468,11 @@ impl App {
         if top.is_some_and(|open| open.key() == key) {
             self.surfaces.pop();
         } else if key == PROMPT_KEY {
-            self.retire_prompt_surface();
+            self.close_prompt();
+        }
+        // A question of another session never gets what was typed for another window. It comes back later.
+        while self.surfaces.top().is_some_and(|top| top.as_any().is::<SessionRequestSurface>()) {
+            self.surfaces.pop();
         }
         self.remote.is_typing = true;
         if self.surfaces.is_empty() {
@@ -555,12 +607,20 @@ fn shown(prompt: &RemotePrompt) -> Shown {
     Shown::of(&prompt.sender.clone().unwrap_or_default(), &prompt.text, &prompt.images, prompt.standing.has_marks)
 }
 
-/// Takes one from the count of `session`. `false`: there was none.
-fn count_down(counts: &mut HashMap<String, u32>, session: &str) -> bool {
-    let Some(count) = counts.get_mut(session) else { return false };
-    *count -= 1;
-    if *count == 0 {
-        counts.remove(session);
+/// Takes one from the count of `session`: the sessions behind it. `None`: there was none.
+fn count_down(owed: &mut HashMap<String, Owed>, session: &str) -> Option<BTreeSet<String>> {
+    let answers = owed.get_mut(session)?;
+    answers.count -= 1;
+    let behind = answers.behind.clone();
+    if answers.count == 0 {
+        owed.remove(session);
     }
-    true
+    Some(behind)
+}
+
+impl Owed {
+    fn owe(&mut self, behind: BTreeSet<String>) {
+        self.count += 1;
+        self.behind.extend(behind);
+    }
 }

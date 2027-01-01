@@ -11,7 +11,8 @@
 //! application keeps retiring every prompt the same way.
 //!
 //! It can come up while the person types, so the application opens it only when they rest, and what they
-//! type in its first moments goes to the message box. In a turn of another session it can come at any
+//! type in its first moments goes to the message box. In the person's own turn a letter that answers waits for
+//! a moment: when another one follows, it was the start of a word. In a turn of another session it can come at any
 //! time: there it is answered with the arrows and Enter only, and Esc leaves it for later.
 
 use super::question::{QuestionOutcome, QuestionView};
@@ -27,10 +28,13 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButto
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use std::cell::Cell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The key of [`SurfaceAction::TypedOverSession`] for this surface.
 pub const PROMPT_KEY: &str = "prompt";
+
+/// So long an answer of one letter waits for the next letter.
+pub const HOLD: Duration = Duration::from_millis(300);
 
 const ALLOW: [(Choice, &str); 2] = [(Choice::Once, "Allow"), (Choice::Refuse, "Deny")];
 const APPROVE: [(Choice, &str); 2] = [(Choice::Once, "Approve"), (Choice::Refuse, "Reject")];
@@ -45,6 +49,9 @@ struct Guard {
     last_key: Cell<Option<Instant>>,
     /// The person turned to the question with Down.
     is_used: bool,
+    /// A letter that answers, as often as it came, and when it came last.
+    held: String,
+    held_at: Cell<Option<Instant>>,
 }
 
 pub struct PromptSurface {
@@ -77,8 +84,9 @@ impl PromptSurface {
         Self { guard: None, asked: None, prompt, question }
     }
 
-    /// The dialog in a turn for the text of `who`; `None`: in the person's own turn.
-    pub fn for_turn_of(who: Option<&str>, prompt: PendingPrompt) -> Self {
+    /// The dialog in a turn for the text of `who`; `None`: in the person's own turn. `kept` is the question as
+    /// the person left it.
+    pub fn for_turn_of(who: Option<&str>, prompt: PendingPrompt, kept: Option<QuestionView>) -> Self {
         let asked = who.and_then(|who| {
             let (head, choices, text) = match &prompt {
                 PendingPrompt::Permission { tool, preview } => {
@@ -90,8 +98,9 @@ impl PromptSurface {
             Some(SessionRequestSurface::with(PROMPT_KEY.to_owned(), head, choices, Shown::of_engine(text)))
         });
         let mut surface = Self::new(prompt);
-        if let (Some(question), Some(_)) = (&mut surface.question, who) {
-            question.sleeps(true);
+        surface.question = kept.or(surface.question);
+        if let Some(question) = &mut surface.question {
+            question.sleeps(who.is_some());
         }
         surface.asked = asked;
         surface.guard = Some(Guard { who: who.map(str::to_owned), ..Guard::default() });
@@ -103,10 +112,52 @@ impl PromptSurface {
     }
 
     /// The person was typing: what they typed is for the message box, and `then` does its work there.
-    fn give_back(&self, letter: Option<char>, then: Option<KeyEvent>) -> SurfaceOutcome {
-        let mut text = self.question.as_ref().map(QuestionView::written).unwrap_or_default();
+    fn give_back(&mut self, letter: Option<char>, then: Option<KeyEvent>) -> SurfaceOutcome {
+        let mut text = self.guard.as_mut().map(|guard| std::mem::take(&mut guard.held)).unwrap_or_default();
         text.extend(letter);
         SurfaceOutcome::Emit(SurfaceAction::TypedOverSession { key: PROMPT_KEY.to_owned(), text, then })
+    }
+
+    /// What `key` does while a letter waits; `None`: the letter is forgotten.
+    fn after_a_letter(&mut self, key: KeyEvent, is_fast: bool) -> Option<SurfaceOutcome> {
+        let guard = self.guard.as_mut()?;
+        let first = guard.held.chars().next()?;
+        let is_repeat = key.kind == KeyEventKind::Repeat;
+        match key.code {
+            _ if !(key.modifiers - KeyModifiers::SHIFT).is_empty() => {}
+            // The key is held down, or it is the same letter once more.
+            KeyCode::Char(letter) if letter == first => {
+                if is_repeat {
+                    return Some(SurfaceOutcome::Handled);
+                }
+                guard.held.push(letter);
+                guard.held_at.set(Some(Instant::now()));
+                return Some(SurfaceOutcome::Emit(SurfaceAction::HoldsLetter));
+            }
+            KeyCode::Char(letter) => return Some(self.give_back(Some(letter), None)),
+            KeyCode::Enter if is_repeat => return Some(SurfaceOutcome::Handled),
+            // A line that was pasted: nobody types so fast.
+            KeyCode::Enter if is_fast => return Some(self.give_back(None, None)),
+            KeyCode::Enter => return Some(self.answer_with(first)),
+            _ => {}
+        }
+        guard.held.clear();
+        None
+    }
+
+    fn answer_with(&mut self, letter: char) -> SurfaceOutcome {
+        if let Some(guard) = &mut self.guard {
+            guard.held.clear();
+        }
+        match &mut self.question {
+            Some(question) => {
+                Self::question_outcome(question.handle_key(KeyEvent::from(KeyCode::Char(letter))))
+            }
+            None if "yY".contains(letter) => {
+                SurfaceOutcome::Emit(SurfaceAction::AnswerPrompt { allowed: true, answer: None })
+            }
+            None => Self::deny(),
+        }
     }
 
     /// What `key` does before the dialog itself gets it; `None`: it gets it.
@@ -119,6 +170,9 @@ impl PromptSurface {
         let is_fast = before.is_some_and(|before| now.duration_since(before) < TOO_FAST);
         let is_held = key.kind == KeyEventKind::Repeat;
         let is_used = guard.is_used;
+        if let Some(outcome) = self.after_a_letter(key, is_fast) {
+            return Some(outcome);
+        }
         if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
             return (is_early || (is_for_another && !is_used)).then_some(SurfaceOutcome::Handled);
         }
@@ -131,6 +185,12 @@ impl PromptSurface {
                     }
                     None => "yYnN".contains(letter) && !is_held,
                 };
+            let waits = is_answer && !is_for_another && letter != ' ' && !self.question.as_ref().is_some_and(QuestionView::is_writing);
+            if let (true, Some(guard)) = (waits, &mut self.guard) {
+                guard.held.push(letter);
+                guard.held_at.set(Some(now));
+                return Some(SurfaceOutcome::Emit(SurfaceAction::HoldsLetter));
+            }
             return (!is_answer).then(|| self.give_back(Some(letter), None));
         }
         let edits = matches!(
@@ -151,8 +211,6 @@ impl PromptSurface {
         let question = self.question.as_mut()?;
         match key.code {
             KeyCode::Enter | KeyCode::Up | KeyCode::Down if is_held || is_fast => Some(SurfaceOutcome::Handled),
-            // What was written is not lost.
-            KeyCode::Esc if !question.written().is_empty() => Some(self.give_back(None, None)),
             KeyCode::Esc => Some(SurfaceOutcome::Emit(SurfaceAction::PutPromptAside)),
             KeyCode::Down if !is_used => {
                 self.turn_to_it(true);
@@ -182,6 +240,13 @@ impl PromptSurface {
         if let Some(guard) = &self.guard {
             guard.drawn.set(Instant::now().checked_sub(TOO_EARLY));
             guard.last_key.set(None);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn hold_is_over(&self) {
+        if let Some(guard) = &self.guard {
+            guard.held_at.set(Instant::now().checked_sub(HOLD));
         }
     }
 
@@ -365,6 +430,17 @@ impl Surface for PromptSurface {
             }
             None => false,
         }
+    }
+
+    fn due(&mut self) -> Option<SurfaceOutcome> {
+        let guard = self.guard.as_ref()?;
+        let letter = guard.held.chars().next()?;
+        let is_due = guard.held_at.get().is_none_or(|time| time.elapsed() >= HOLD);
+        is_due.then(|| self.answer_with(letter))
+    }
+
+    fn held(&self) -> &str {
+        self.guard.as_ref().map(|guard| guard.held.as_str()).unwrap_or_default()
     }
 
     fn question_mut(&mut self) -> Option<&mut QuestionView> {

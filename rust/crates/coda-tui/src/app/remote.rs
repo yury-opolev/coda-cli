@@ -33,10 +33,11 @@ use crate::remote::link::{Link, LinkEvent, Origin, RemotePrompt, State};
 use coda_client::Connection;
 use coda_proto::mcp::{McpAttachResult, McpAttachedServer};
 use crate::api::mcp_attach;
-use crate::remote::requests::{label_of, Verdict};
+use crate::remote::requests::{label_of, Pass, Verdict};
 use crate::render::{untrusted, untrusted_line};
 use crate::remote::bridge::{self, Computer, Refusal};
 use crate::state::{PendingPrompt, UiEvent};
+use crate::surface::question::QuestionView;
 use crate::transcript::NoticeLevel;
 
 const TOOLS_WAIT: Duration = Duration::from_secs(60);
@@ -140,13 +141,48 @@ struct Lent {
     to: &'static str,
 }
 
-/// The engine works on the text of another agent.
+/// Whom a turn works for. The default is the person.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct WorksFor {
+    /// Another agent, as the person reads it; `None`: the person.
+    who: Option<String>,
+    /// The sessions behind it. What goes back to one of them answers it, and earns no free text.
+    behind: BTreeSet<String>,
+}
+
+/// A text of another agent on its way into a turn.
+struct Joins {
+    who: String,
+    session: Option<String>,
+    behind: BTreeSet<String>,
+    is_answer: bool,
+}
+
+impl WorksFor {
+    /// The model got a text in this turn. An answer adds nobody to the person's own turn but the sessions
+    /// that it was fetched for.
+    fn add(&mut self, text: Joins) {
+        let only_answers = text.is_answer && self.who.is_none();
+        if only_answers && text.behind.is_empty() {
+            return;
+        }
+        self.behind.extend(text.behind);
+        self.behind.extend(text.session.filter(|_| !only_answers));
+        self.who = Some(text.who);
+    }
+
+    fn join(&mut self, other: &Self) {
+        self.behind.extend(other.behind.iter().cloned());
+        self.who = other.who.clone().or(self.who.take());
+    }
+}
+
+/// The time of a lent mode: from the first text of another agent until the work on it and its tasks end. It
+/// can outlast the turn, and a turn of the person can begin meanwhile.
 struct Visit {
     lent: Option<Lent>,
-    /// The sessions that wrote the texts. What goes back to one of them is an answer to it.
-    writers: BTreeSet<String>,
-    /// Who wrote the last one, for the person.
-    who: String,
+    /// For what its tasks do and ask.
+    works_for: WorksFor,
     /// One of the texts is from another session of the user.
     is_session: bool,
     /// Tasks that ran before and have nothing to do with it.
@@ -176,6 +212,10 @@ pub(in crate::app) struct Remote {
     writer: Option<Origin>,
     from_chat: FromChat,
     visit: Option<Visit>,
+    /// Whom the turn that runs works for; between turns, whom the next one of the engine's own would.
+    works_for: WorksFor,
+    /// Texts in the engine's queue that the model did not read yet.
+    unread: Vec<(String, Joins)>,
     gate: Gate,
     /// How many texts came since the start of Coda. An answer to an old question fits no new one.
     came: u64,
@@ -189,6 +229,8 @@ pub(in crate::app) struct Remote {
     holds_enter: bool,
     /// That Enter came.
     has_held_enter: bool,
+    /// The question that the person closed, with what they ticked, wrote and attached, by its key.
+    kept: Option<(String, QuestionView)>,
     /// The person closed the dialog of the engine without an answer.
     is_prompt_aside: bool,
     /// The person wants to see the requests that wait now.
@@ -236,6 +278,8 @@ impl Default for Remote {
             writer: None,
             from_chat: FromChat::new(),
             visit: None,
+            works_for: WorksFor::default(),
+            unread: Vec::new(),
             gate: Gate::default(),
             came: 0,
             news: News::default(),
@@ -243,6 +287,7 @@ impl Default for Remote {
             is_typing: false,
             holds_enter: false,
             has_held_enter: false,
+            kept: None,
             is_prompt_aside: false,
             is_called: false,
             looks_at: None,
@@ -422,6 +467,10 @@ impl App {
     /// snapshot covers, and the chat gets no snapshot. Reasoning stays here.
     pub(in crate::app) fn remote_passes(&mut self, method: &str, params: Option<&Value>) {
         self.remote_counts_tasks(method, params);
+        if method == event_method::STEERING_DELIVERED {
+            let ids = params.and_then(|params| params["messageIds"].as_array()).cloned().unwrap_or_default();
+            self.model_read(|id| ids.iter().any(|read| read == id));
+        }
         self.remote_counts_messages(method, params);
         let Some(active) = &mut self.remote.active else { return };
         let frame = Frame::new(method, params.cloned());
@@ -435,6 +484,8 @@ impl App {
             let has_hole = active.last_seen >= 0 && frame.seq > active.last_seen + 1;
             active.last_seen = active.last_seen.max(frame.seq);
             if has_hole {
+                // It can have told that the model read a text.
+                self.model_read(|_| true);
                 self.remote_note("Something got lost here. The terminal shows all of it.");
             }
         }
@@ -453,9 +504,15 @@ impl App {
         let Some(task) = params.and_then(|params| params.get("taskId")).and_then(Value::as_str) else { return };
         if has_begun {
             self.remote.tasks.insert(task.to_owned());
+            let owner = params.and_then(|params| params.get("ownerTaskId")).and_then(Value::as_str);
+            let is_the_persons = self.remote.works_for.who.is_none();
             if let Some(visit) = &mut self.remote.visit {
-                visit.before.remove(task);
-                visit.had_tasks = true;
+                if owner.map_or(is_the_persons, |owner| visit.before.contains(owner)) {
+                    visit.before.insert(task.to_owned());
+                } else {
+                    visit.before.remove(task);
+                    visit.had_tasks = true;
+                }
             }
         } else {
             self.remote.tasks.remove(task);
@@ -492,6 +549,9 @@ impl App {
             UiEvent::Submitted { text } | UiEvent::Queued { text, .. } | UiEvent::QueuedByAnother { text, .. } => {
                 self.remote.was_busy = true;
                 let origin = self.remote.writer.take().unwrap_or(Origin::Terminal);
+                if matches!(event, UiEvent::Submitted { .. }) && origin != Origin::Agent {
+                    self.remote.works_for = WorksFor::default();
+                }
                 self.remote.tell(Held::Prompt(origin, text.clone()));
             }
             UiEvent::TurnFinished { interrupted, error } => {
@@ -521,6 +581,9 @@ impl App {
     /// start.
     pub(in crate::app) fn remote_has_another_engine(&mut self) {
         self.remote.visit = None;
+        self.remote.works_for = WorksFor::default();
+        self.remote.unread.clear();
+        self.remote.kept = None;
         self.remote.has_goal = false;
         self.remote.goal_is_ending = false;
         self.remote.news.is_forgotten();
@@ -746,10 +809,16 @@ impl App {
 
     /// Between two loop iterations: does what the chat asked for, and tells it what changed.
     pub(in crate::app) async fn remote_step(&mut self) {
+        if let Some(action) = self.surfaces.due() {
+            // On the heap: the event loop's own future would outgrow the stack of the main thread.
+            Box::pin(self.surface_action(action)).await;
+        }
         if self.session_rests() {
             let had_a_turn = self.remote.was_busy;
             self.remote.steered.clear();
             self.remote_rests().await;
+            self.remote.unread.clear();
+            self.remote.works_for = self.remote.visit.as_ref().map(|visit| visit.works_for.clone()).unwrap_or_default();
             self.tell_the_model(had_a_turn).await;
         } else {
             self.remote.was_busy = true;
@@ -887,10 +956,6 @@ impl App {
                 }
             }
         }
-        if let (Origin::Agent, Some(visit)) = (prompt.origin, &mut self.remote.visit) {
-            visit.who = who_is(&prompt);
-            visit.writers.extend(prompt.session());
-        }
         if self.state.is_busy() {
             self.steer_remote_prompt(prompt).await;
         } else {
@@ -901,6 +966,7 @@ impl App {
     fn start_remote_prompt(&mut self, prompt: RemotePrompt) {
         let from = self.remote_source(&prompt);
         let session = prompt.session();
+        let joins = joins(&prompt);
         let RemotePrompt { id, text, images, origin, sender, is_steer, responder, .. } = prompt;
         let shown = shown_text(origin, session.is_some(), &text, images.len());
         let key = text_key(&text);
@@ -909,6 +975,11 @@ impl App {
             Ok(turn) => {
                 self.remote_writes(origin, from, key, &shown);
                 self.apply(UiEvent::Submitted { text: shown });
+                if let Some(text) = joins {
+                    // The first text of a turn: also an answer makes it a turn for its session.
+                    self.remote.works_for = WorksFor::default();
+                    self.remote_works_for(Joins { is_answer: false, ..text });
+                }
                 self.turn = Some(turn);
                 if session.is_some() {
                     self.tell_request(&id, "taken");
@@ -958,6 +1029,11 @@ impl App {
         if result.ok {
             let shown = shown_text(prompt.origin, prompt.session().is_some(), &prompt.text, prompt.images.len());
             self.remote_writes(prompt.origin, self.remote_source(&prompt), text_key(&prompt.text), &shown);
+            match (joins(&prompt), &result.message_id) {
+                (Some(text), Some(id)) => self.remote.unread.push((id.clone(), text)),
+                (Some(text), None) => self.remote_works_for(text),
+                (None, _) => {}
+            }
             if let (Origin::Agent, Some(id)) = (prompt.origin, &result.message_id) {
                 let session = prompt.session().map(|_| gate::label(&prompt));
                 self.remote.steered.push((id.clone(), session));
@@ -1006,13 +1082,45 @@ impl App {
         true
     }
 
+    /// The model has this text now. What it does from here on is for its session too.
+    fn remote_works_for(&mut self, text: Joins) {
+        self.remote.works_for.add(text);
+        if let Some(visit) = &mut self.remote.visit {
+            visit.works_for.join(&self.remote.works_for);
+        }
+    }
+
+    fn model_read(&mut self, is_read: impl Fn(&str) -> bool) {
+        let (read, unread) = std::mem::take(&mut self.remote.unread).into_iter().partition(|(id, _)| is_read(id));
+        self.remote.unread = unread;
+        let read: Vec<_> = read;
+        for (_, text) in read {
+            self.remote_works_for(text);
+        }
+    }
+
+    /// For whom the engine asks for its decision; `None`: for the person. What asks in the background while a
+    /// task of another agent runs counts as asked by that task.
+    fn asks_for(&self) -> Option<&str> {
+        use crate::api::requests::Asker;
+        let remote = &self.remote;
+        let visit = remote.visit.as_ref().filter(|visit| remote.tasks.iter().any(|task| !visit.before.contains(task)));
+        let of_task = visit.and_then(|visit| visit.works_for.who.as_deref());
+        let of_turn = remote.works_for.who.as_deref();
+        match self.pending.current().map_or(Asker::Unknown, |request| request.asker) {
+            Asker::Background => of_task,
+            Asker::Turn => of_turn,
+            // The announcement is late. Rather too careful for a moment.
+            Asker::Unknown => of_turn.or(of_task),
+        }
+    }
+
     /// The engine works on the text of another agent from now on.
     fn begin_visit(&mut self, is_session: bool) {
         let before = &self.remote.tasks;
         let visit = self.remote.visit.get_or_insert_with(|| Visit {
             lent: None,
-            writers: BTreeSet::new(),
-            who: String::new(),
+            works_for: WorksFor::default(),
             is_session,
             before: before.clone(),
             had_tasks: false,
@@ -1079,6 +1187,16 @@ impl App {
         }
         agreed
     }
+}
+
+/// `None`: the text is the person's.
+fn joins(prompt: &RemotePrompt) -> Option<Joins> {
+    (prompt.origin == Origin::Agent).then(|| Joins {
+        who: who_is(prompt),
+        session: prompt.session(),
+        behind: prompt.standing.behind.clone(),
+        is_answer: prompt.standing.pass == Pass::Answer,
+    })
 }
 
 fn who_is(prompt: &RemotePrompt) -> String {

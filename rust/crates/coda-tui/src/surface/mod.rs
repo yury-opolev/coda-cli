@@ -133,6 +133,8 @@ pub enum SurfaceAction {
         answer: Option<String>,
     },
     /// Answer the question about a request of another session.
+    /// The dialog has a letter that waits for the next one.
+    HoldsLetter,
     /// The dialog of the engine closes without an answer.
     PutPromptAside,
     /// The person was typing and did not see the question: `text` belongs to the message box, and `then` is
@@ -325,6 +327,16 @@ pub trait Surface {
 
     /// The open question, for a surface that hosts one, so the application
     /// can attach a clipboard image to it.
+    /// A letter that waited is an answer now, because no other one followed.
+    fn due(&mut self) -> Option<SurfaceOutcome> {
+        None
+    }
+
+    /// The letters that wait.
+    fn held(&self) -> &str {
+        ""
+    }
+
     fn question_mut(&mut self) -> Option<&mut question::QuestionView> {
         None
     }

@@ -494,6 +494,7 @@ impl App {
     /// A terminal paste began: its text belongs to whatever editor has focus
     /// now, and nowhere else.
     pub(super) fn begin_paste(&mut self, txn: u64) {
+        self.paste_begins();
         let target = self.current_paste_target();
         self.paste_target = Some((txn, target));
         record_paste(PastePhase::Begin, PasteSource::Terminal, txn, None, "open");

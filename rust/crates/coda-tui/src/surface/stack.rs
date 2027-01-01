@@ -204,6 +204,23 @@ impl SurfaceStack {
             .is_some_and(|surface| surface.handle_paste(text))
     }
 
+    /// See [`Surface::due`].
+    pub fn due(&mut self) -> Option<SurfaceAction> {
+        match self.surfaces.last_mut()?.due()? {
+            SurfaceOutcome::Emit(action) => Some(action),
+            _ => None,
+        }
+    }
+
+    /// See [`Surface::held`].
+    pub fn held(&self) -> String {
+        self.surfaces.last().map(|surface| surface.held().to_owned()).unwrap_or_default()
+    }
+
+    pub fn holds_letters(&self) -> bool {
+        !self.held().is_empty()
+    }
+
     /// The question hosted by the top surface, if it hosts one.
     pub fn top_question_mut(&mut self) -> Option<&mut crate::surface::question::QuestionView> {
         self.surfaces.last_mut().and_then(|surface| surface.question_mut())

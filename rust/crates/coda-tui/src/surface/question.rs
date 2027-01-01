@@ -98,6 +98,7 @@ struct Layout {
     caret: Option<(u16, usize)>,
 }
 
+#[derive(Clone)]
 pub struct QuestionView {
     question: String,
     options: Vec<String>,
@@ -196,10 +197,6 @@ impl QuestionView {
     /// Whether this letter picks an option.
     pub fn picks(&self, letter: char) -> bool {
         self.focus == Zone::Options && self.row_count() > 0 && (letter == ' ' || letter.is_ascii_digit())
-    }
-
-    pub fn written(&self) -> String {
-        self.field.value()
     }
 
     fn row_count(&self) -> usize {

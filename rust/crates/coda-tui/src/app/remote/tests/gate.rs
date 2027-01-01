@@ -1642,6 +1642,36 @@ impl Chat {
         self.prompt().unwrap().was_long_ago();
         self.last_key_was(900);
         self.presses(key).await;
+        // And no other letter followed.
+        self.prompt().inspect(|open| open.hold_is_over());
+        self.steps().await;
+    }
+
+    /// The engine tells that the model read the text with this number of its queue.
+    fn model_read(&mut self, id: &str) {
+        let params = json!({ "messageIds": [id], "engineInstanceId": "e1" });
+        self.harness.app.remote_passes("event/steeringDelivered", Some(&params));
+    }
+
+    async fn next_turn(&mut self) {
+        self.ends_the_turn().await;
+        self.steps().await;
+    }
+
+    /// The engine announces a request, and then asks. Without a `turn` something in the background asks.
+    async fn engine_asks_in(&mut self, turn: Option<&str>, seq: i64) {
+        let mut request = json!({
+            "requestId": "r1", "kind": "permission", "issuedAt": "2027-01-01T00:00:00Z", "failClosedDefault": "deny",
+            "display": { "toolName": "run_command", "inputPreview": "ls" },
+        });
+        if let Some(turn) = turn {
+            request["turnId"] = json!(turn);
+        }
+        let params = json!({ "request": request, "requests": [request], "seq": seq, "engineInstanceId": "e1" });
+        self.harness.push(json!({ "jsonrpc": "2.0", "method": "event/requestPending", "params": params }));
+        let announced = self.harness.next_inbound().await;
+        self.harness.app.on_inbound(announced);
+        self.engine_asks(PERMISSION).await;
     }
 
     /// What the engine was answered.
@@ -1828,7 +1858,7 @@ async fn an_answer_can_be_written_to_a_question_of_another_session() {
 }
 
 #[tokio::test]
-async fn what_was_written_in_a_dialog_goes_to_the_message_box_when_it_closes() {
+async fn what_was_written_in_a_dialog_is_there_when_it_opens_again() {
     let mut chat = live("default").await;
     let _first = chat.gets("p1", "one", shop(false)).await;
     chat.engine_asks(QUESTION).await;
@@ -1836,7 +1866,13 @@ async fn what_was_written_in_a_dialog_goes_to_the_message_box_when_it_closes() {
         chat.decides(key).await;
     }
     assert!(chat.dialog().is_none() && chat.decision().await.is_none());
-    assert_eq!(chat.harness.app.composer.text(), "ok");
+    assert!(chat.harness.app.composer.is_empty());
+    chat.harness.app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)).await;
+    chat.steps().await;
+    assert!(chat.dialog().unwrap().contains("ok"));
+    chat.decides(KeyCode::Down).await;
+    chat.decides(KeyCode::Enter).await;
+    assert_eq!(chat.decision().await.unwrap()["answer"], "ok");
 }
 
 #[tokio::test]
@@ -1881,4 +1917,326 @@ impl crate::surface::Surface for PromptFormStub {
     fn render(&self, _: Rect, _: &coda_render::theme::Theme) -> Vec<ratatui::text::Line<'static>> {
         Vec::new()
     }
+}
+
+fn mail(approvals_off: bool) -> Value {
+    session("mail", "Mail", approvals_off)
+}
+
+#[tokio::test]
+async fn work_that_is_passed_on_still_counts_for_the_session_that_asked_first() {
+    for (value, later) in [("auto", "waiting"), ("ask", "waiting"), ("refuse", "closed")] {
+        let mut chat = live(YOLO).await;
+        chat.has_tools().await;
+        let _asks = chat.gets("p1", "ask mail", shop(true)).await;
+        chat.command(&format!("--session-requests {value}")).await;
+        chat.sent("c1", "@mail");
+        chat.next_turn().await;
+        let _answer = chat.gets("p2", "the answer of mail", mail(false)).await;
+        assert_eq!(chat.work(), ["ask mail", "the answer of mail"], "{value}");
+        // The report goes back in the turn of that answer.
+        chat.sent("c2", "@shop");
+        chat.next_turn().await;
+        let _next = chat.gets("p3", "the next request", shop(false)).await;
+        assert_eq!(chat.work().len(), 2, "{value}");
+        assert_eq!(chat.hears().await.states.last().unwrap(), &("p3".to_owned(), later.to_owned()), "{value}");
+    }
+}
+
+#[tokio::test]
+async fn a_chain_over_two_sessions_and_turns_back_and_forth_earn_nothing() {
+    let mut chat = live(YOLO).await;
+    chat.has_tools().await;
+    let _asks = chat.gets("p1", "ask around", shop(true)).await;
+    chat.command("--session-requests refuse").await;
+    chat.sent("c1", "@mail");
+    chat.next_turn().await;
+    let _mail = chat.gets("p2", "ask docs", mail(false)).await;
+    chat.sent("c2", "@docs");
+    chat.next_turn().await;
+    let _docs = chat.gets("p3", "here it is", session("docs", "Docs", false)).await;
+    assert_eq!(chat.work().len(), 3, "each answer passes");
+    chat.sent("c3", "@shop");
+    chat.sent("c4", "@mail");
+    chat.sent("c5", "@docs");
+    chat.next_turn().await;
+    for (id, sender) in [("p4", shop(false)), ("p5", mail(false)), ("p6", session("docs", "Docs", false))] {
+        let _next = chat.gets(id, "more", sender).await;
+    }
+    assert_eq!(chat.work().len(), 3);
+
+    // Between two sessions, over and over.
+    let mut chat = live(YOLO).await;
+    chat.has_tools().await;
+    for round in 0..3 {
+        let _shop = chat.gets(&format!("b{round}"), "from shop", shop(true)).await;
+        chat.sent(&format!("m{round}"), "@mail");
+        chat.next_turn().await;
+        let _mail = chat.gets(&format!("a{round}"), "from mail", mail(false)).await;
+        chat.sent(&format!("s{round}"), "@shop");
+        chat.sent(&format!("t{round}"), "@mail");
+        chat.next_turn().await;
+    }
+    assert_eq!(chat.work().len(), 6, "nobody was asked");
+    chat.command("--session-requests refuse").await;
+    for (id, sender) in [("p2", shop(true)), ("p3", mail(true))] {
+        let _next = chat.gets(id, "more", sender).await;
+    }
+    assert_eq!(chat.work().len(), 6);
+}
+
+#[tokio::test]
+async fn an_answer_that_comes_in_the_persons_turn_brings_the_session_behind_it() {
+    let mut chat = live(YOLO).await;
+    chat.has_tools().await;
+    let _asks = chat.gets("p1", "ask mail", shop(true)).await;
+    chat.sent("c1", "@mail");
+    chat.next_turn().await;
+    chat.command("--session-requests refuse").await;
+    chat.harness.app.submit_text("my own".into(), 0).await;
+    let _answer = chat.gets("p2", "the answer of mail", mail(false)).await;
+    chat.model_read("m1");
+    chat.sent("c2", "@shop");
+    // Mail itself only answered.
+    chat.sent("c3", "@mail");
+    chat.next_turn().await;
+    let _shop = chat.gets("p3", "more", shop(false)).await;
+    assert_eq!(chat.work().len(), 3);
+    let _mail = chat.gets("p4", "more of mail", mail(false)).await;
+    assert_eq!(chat.work().len(), 4);
+}
+
+#[tokio::test]
+async fn a_task_of_another_session_does_not_take_the_persons_next_turn() {
+    for from_phone in [false, true] {
+        let mut chat = live("default").await;
+        chat.has_tools().await;
+        let _first = chat.gets("p1", "one", shop(false)).await;
+        chat.task("event/taskStarted", "theirs");
+        chat.next_turn().await;
+        chat.command("--session-requests refuse").await;
+        if from_phone {
+            let _mine = chat.writes("p2", "remote", "ask the shop");
+            chat.drain().await;
+        } else {
+            chat.harness.app.submit_text("ask the shop".into(), 0).await;
+        }
+        chat.sent("c1", "@shop");
+        chat.last_key_was(2_000);
+        chat.engine_asks_in(Some("t2"), 1).await;
+        assert!(!chat.dialog().unwrap().contains("Shop"));
+        chat.decides(KeyCode::Char('y')).await;
+        assert_eq!(chat.decision().await.expect("the person's own dialog")["allow"], true);
+        chat.next_turn().await;
+        let _answer = chat.gets("p3", "the answer", shop(false)).await;
+        assert_eq!(chat.work().len(), 3, "{from_phone}");
+    }
+}
+
+#[tokio::test]
+async fn what_a_task_of_another_session_asks_is_never_the_persons_own() {
+    for (turn, is_theirs) in [(None, true), (Some("t2"), false)] {
+        let mut chat = live("default").await;
+        let _first = chat.gets("p1", "one", shop(false)).await;
+        chat.task("event/taskStarted", "theirs");
+        chat.next_turn().await;
+        chat.harness.app.submit_text("my own".into(), 0).await;
+        chat.last_key_was(2_000);
+        chat.engine_asks_in(turn, 1).await;
+        assert_eq!(chat.dialog().unwrap().contains("Shop"), is_theirs, "{turn:?}");
+        chat.decides(KeyCode::Char('y')).await;
+        assert_eq!(chat.decision().await.is_none(), is_theirs, "{turn:?}");
+    }
+    // And what the engine begins by itself when that task reports.
+    let mut chat = live("default").await;
+    chat.has_tools().await;
+    let _first = chat.gets("p1", "one", shop(false)).await;
+    chat.task("event/taskStarted", "theirs");
+    chat.next_turn().await;
+    chat.harness.app.submit_text("my own".into(), 0).await;
+    chat.next_turn().await;
+    chat.command("--session-requests refuse").await;
+    chat.sent("c1", "@shop");
+    let _next = chat.gets("p2", "more", shop(false)).await;
+    assert_eq!(chat.work().len(), 2);
+}
+
+#[tokio::test]
+async fn an_answer_in_the_persons_turn_adds_nobody_and_a_request_does_once_it_is_read() {
+    let mut chat = live(YOLO).await;
+    chat.has_tools().await;
+    chat.command("--session-requests refuse").await;
+    chat.harness.app.submit_text("talk to the shop".into(), 0).await;
+    for round in 0..3 {
+        chat.sent(&format!("c{round}"), "@shop");
+        let _answer = chat.gets(&format!("p{round}"), "an answer", shop(false)).await;
+        chat.model_read(&format!("m{}", round + 1));
+    }
+    assert_eq!(chat.work().len(), 4, "a whole dialogue of the person's turn");
+
+    chat.command("--session-requests auto").await;
+    let _request = chat.gets("p8", "a request", shop(true)).await;
+    // The model did not read it yet, so this is still for the person.
+    chat.sent("c8", "@shop");
+    chat.model_read("m4");
+    // And this is for the shop.
+    chat.sent("c9", "@shop");
+    chat.command("--session-requests refuse").await;
+    for id in ["p9", "p10"] {
+        let _next = chat.gets(id, "more", shop(false)).await;
+    }
+    assert_eq!(chat.work().len(), 6, "one answer passes");
+}
+
+#[tokio::test]
+async fn letters_for_a_dialog_never_reach_a_question_of_another_session() {
+    let mut chat = live(YOLO).await;
+    chat.harness.app.submit_text("my own".into(), 0).await;
+    let _first = chat.gets("p1", "one", shop(false)).await;
+    for key in [KeyCode::Down, KeyCode::Down, KeyCode::Enter] {
+        chat.question();
+        chat.surface().unwrap().was_long_ago();
+        chat.presses(key).await;
+    }
+    assert!(chat.question().unwrap().contains("Press y"));
+    chat.surface().unwrap().was_long_ago();
+    chat.keyboard_rests().await;
+    chat.engine_asks(PERMISSION).await;
+    assert!(chat.dialog().is_some());
+    chat.blindly("y", false).await;
+    assert_eq!(chat.harness.app.composer.text(), "y");
+    assert_eq!((chat.work(), chat.decision().await), (vec!["my own".to_owned()], None));
+    // The question comes back anew.
+    chat.harness.app.composer.clear();
+    chat.keyboard_rests().await;
+    chat.dialog().expect("the dialog first");
+    chat.harness.app.answer_open_prompt(false, None).await;
+    chat.keyboard_rests().await;
+    let anew = chat.question().unwrap();
+    assert!(!anew.contains("Press y") && !anew.contains(glyphs::OPTION_MARKER), "{anew}");
+}
+
+#[tokio::test]
+async fn a_stray_letter_and_esc_keep_what_was_ticked_and_written() {
+    for another in [false, true] {
+        let mut chat = live("default").await;
+        if another {
+            let _first = chat.gets("p1", "one", shop(false)).await;
+        } else {
+            chat.harness.app.submit_text("my own".into(), 0).await;
+        }
+        chat.last_key_was(2_000);
+        let params = json!({ "question": "Which?", "options": ["red", "blue"], "multiSelect": true, "allowFreeText": true,
+            "acceptsImages": true, "requestId": "r1" });
+        chat.harness.push(json!({ "jsonrpc": "2.0", "id": 900, "method": QUESTION, "params": params }));
+        let request = chat.harness.next_inbound().await;
+        chat.harness.app.on_inbound(request);
+        chat.steps().await;
+        if another {
+            chat.decides(KeyCode::Down).await;
+        }
+        chat.decides(KeyCode::Char(' ')).await;
+        let view = chat.harness.app.surfaces.top_question_mut().unwrap();
+        view.attach_image("image/png", "AAAA".into()).unwrap();
+        chat.decides(KeyCode::Char('h')).await;
+        assert!(chat.dialog().is_none(), "{another}");
+        assert_eq!(chat.harness.app.composer.text(), "h");
+        chat.harness.app.composer.clear();
+        chat.keyboard_rests().await;
+        let shown = chat.dialog().unwrap();
+        assert!(shown.contains(glyphs::CHECK_ON) && shown.contains("image-1"), "{another} {shown}");
+        if another {
+            chat.decides(KeyCode::Esc).await;
+            chat.harness.app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)).await;
+            chat.steps().await;
+            assert!(chat.dialog().unwrap().contains(glyphs::CHECK_ON));
+            chat.decides(KeyCode::Down).await;
+        }
+        chat.decides(KeyCode::Enter).await;
+        let given = chat.decision().await.unwrap();
+        assert_eq!((&given["answer"], given["images"].as_array().map(Vec::len)), (&json!("red"), Some(1)), "{another}");
+    }
+}
+
+#[tokio::test]
+async fn a_word_that_begins_with_y_or_a_digit_answers_nothing() {
+    for (kind, text) in [(PERMISSION, "yes"), (PERMISSION, "no way"), (PLAN, "yet"), (QUESTION, "2 files"), (QUESTION, "11 files")] {
+        let mut chat = live("default").await;
+        chat.harness.app.submit_text("my own".into(), 0).await;
+        chat.last_key_was(2_000);
+        chat.engine_asks(kind).await;
+        chat.dialog().unwrap();
+        chat.prompt().unwrap().was_long_ago();
+        for letter in text.chars() {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            chat.presses(KeyCode::Char(letter)).await;
+        }
+        assert_eq!(chat.decision().await, None, "{kind} {text}");
+        assert_eq!(chat.harness.app.composer.text(), text, "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn a_single_y_answers_after_a_moment_and_enter_answers_at_once() {
+    let own = || async {
+        let mut chat = live("default").await;
+        chat.harness.app.submit_text("my own".into(), 0).await;
+        chat.last_key_was(2_000);
+        chat.engine_asks(PERMISSION).await;
+        chat.dialog().unwrap();
+        chat.prompt().unwrap().was_long_ago();
+        chat
+    };
+    // The wait wakes the loop by itself. A key that is held down is the same letter again.
+    let mut chat = own().await;
+    chat.presses(KeyCode::Char('y')).await;
+    for kind in [crossterm::event::KeyEventKind::Repeat, crossterm::event::KeyEventKind::Press] {
+        chat.harness.app.on_key(KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, kind)).await;
+        chat.steps().await;
+    }
+    assert_eq!(chat.decision().await, None);
+    chat.turn_the_loop(1).await;
+    for _ in 0..20 {
+        if chat.decision().await.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        chat.steps().await;
+    }
+    assert_eq!(chat.decision().await.unwrap()["allow"], true);
+    assert!(chat.harness.app.composer.is_empty());
+
+    // n and then Enter is still no.
+    let mut chat = own().await;
+    chat.presses(KeyCode::Char('n')).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    chat.presses(KeyCode::Enter).await;
+    assert_eq!(chat.decision().await.unwrap()["allow"], false);
+
+    // A pasted line that the console sends as keys.
+    let mut chat = own().await;
+    chat.presses(KeyCode::Char('y')).await;
+    chat.harness.app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).await;
+    chat.steps().await;
+    assert_eq!((chat.decision().await, chat.harness.app.composer.text()), (None, "y"));
+
+    // A paste.
+    let mut chat = own().await;
+    chat.presses(KeyCode::Char('y')).await;
+    chat.harness.app.apply_input(crate::input::InputAction::PasteStarted { txn: 1 }).await;
+    let paste = crate::input::InputAction::PasteText { text: "es\n".into(), source: crate::input::PasteSource::Terminal, txn: 1 };
+    chat.harness.app.apply_input(paste).await;
+    chat.steps().await;
+    assert_eq!((chat.decision().await, chat.harness.app.composer.text()), (None, "yes\n"));
+
+    // The chat answers meanwhile, and the letter answers nothing else.
+    let mut chat = own().await;
+    chat.presses(KeyCode::Char('y')).await;
+    let (_, card) = chat.hears().await.cards.pop().unwrap();
+    card.respond(json!({ "allow": false }));
+    chat.drain().await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    chat.steps().await;
+    assert_eq!(chat.decision().await.unwrap()["allow"], false);
+    assert_eq!(chat.harness.app.composer.text(), "y");
 }

@@ -30,6 +30,23 @@ use coda_proto::state::{PendingRequestDto, PendingRequestKind};
 
 use crate::state::PendingPrompt;
 
+/// What raised a decision, as the engine announced it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asker {
+    /// Not announced yet: the raw frame does not say it.
+    Unknown,
+    /// The turn that runs, with what it waits for.
+    Turn,
+    /// Something in the background, in no turn.
+    Background,
+}
+
+impl Asker {
+    fn of(dto: &PendingRequestDto) -> Self {
+        if dto.turn_id.is_some() { Self::Turn } else { Self::Background }
+    }
+}
+
 /// One outstanding decision.
 pub struct Interaction {
     /// The engine's opaque handle, when it gave us one. `None` only for a
@@ -40,6 +57,7 @@ pub struct Interaction {
     /// instance that minted it.
     pub engine_instance_id: Option<String>,
     pub prompt: PendingPrompt,
+    pub asker: Asker,
     /// The raw round-trip, when this client is the one the engine asked.
     responder: Option<Responder>,
     /// Stable identity for an entry with no handle.
@@ -336,6 +354,7 @@ impl PendingInteractions {
             handle,
             engine_instance_id,
             prompt,
+            asker: Asker::Unknown,
             responder: Some(responder),
             local_id,
             // The raw round-trip carries no sequence and does not go through
@@ -376,6 +395,7 @@ impl PendingInteractions {
             .find(|e| e.handle.as_deref() == Some(dto.request_id.as_str()))
         {
             existing.learned_at_or_earlier(at);
+            existing.asker = Asker::of(dto);
             return false;
         }
         let Some(prompt) = prompt_from_dto(dto) else { return false };
@@ -385,6 +405,7 @@ impl PendingInteractions {
             handle: Some(dto.request_id.clone()),
             engine_instance_id,
             prompt,
+            asker: Asker::of(dto),
             responder: None,
             local_id,
             learned_at: at,
