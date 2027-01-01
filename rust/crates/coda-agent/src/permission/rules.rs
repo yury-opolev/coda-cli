@@ -117,7 +117,9 @@ fn spellings(pattern: &str) -> Vec<String> {
     let bare = pattern.replace(['"', '\''], "");
     let end = [" ", "*", ":*"].iter().filter_map(|end| bare.find(end)).min().unwrap_or(bare.len());
     let (first, rest) = bare.split_at(end);
-    vec![command_text::program(first) + rest, pattern, bare]
+    let mut all = vec![command_text::program(first) + rest, bare, pattern];
+    all.dedup();
+    all
 }
 
 fn lower_first_word(text: &str) -> String {
@@ -176,10 +178,7 @@ impl PermissionRuleStore {
             let read = || command_of(input_json).map(|command| command_text::every_command(&command, shell));
             let commands = commands.get_or_init(read).as_ref()?;
             let globs: Vec<_> = spellings(pattern).iter().flat_map(|pattern| globs(pattern)).collect();
-            let is_covered = |text: &String| {
-                let text = text.to_lowercase();
-                globs.iter().any(|glob| covers(glob, &text))
-            };
+            let is_covered = |text: &String| globs.iter().any(|glob| covers(glob, text));
             // A star does not reach over the end of a command, unless the rule itself names two.
             let lines = if command_text::has_separator(pattern) { &commands.lines[..] } else { &[] };
             if commands.texts.iter().chain(lines).any(is_covered) {

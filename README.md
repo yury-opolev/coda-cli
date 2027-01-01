@@ -1536,16 +1536,18 @@ for work without approvals:
 | `run_command(git push *)`, `run_command(git push:*)` | the same in whole words: `git push` and `git push origin`, but not `git pushx` |
 | `run_command(git push)` | without a `*`: each command that begins so, `git pushx` too |
 | `run_command(git push*--force*)` | `git push --force`, `git push origin --force-with-lease`. A `*` stays in one command: `git push; npm ci --force` is no match. |
-| `run_command(git pull*&&*)` | with `;`, `&`, `\|`, `<`, `>` or a line break in the rule, a `deny` rule is compared with the whole line too |
+| `run_command(*.env*)` | with a `*` in front: each command that names it anywhere, also in quoted text and as the file of a redirection (`echo KEY=x > .env`, `bash -c "cat .env"`, `git commit -m "add .env"`) |
+| `run_command(git pull*&&*)` | with `;`, `&`, `\|` or a line break in the rule, a `deny` rule is compared with the whole line too |
 
 Only `run_command` can have a pattern. MCP tools are called `mcp__<server>__<tool>`; those of push-messenger are
 `mcp__push_<tool>`.
 
 **How a command is compared.** A line can hold several commands, and each can be written in many ways.
 
-- **For `deny`, one match is enough.** Coda looks at each part of the line (`&&`, `||`, `;`, `|`, `&`, line breaks, brackets,
-  `$(…)`), without quotes, in any case, without folder and `.exe`, and without options before the
-  subcommand (`git -C dir push`). It looks into `cmd /c`, `powershell -Command`, `-EncodedCommand`, `bash -c`, `iex`, `eval`,
+- **For `deny`, one match is enough.** Coda splits the line into its commands (`&&`, `||`, `;`, `|`, `&`, line breaks, blocks in
+  brackets, `$(…)`) and compares the rule with each of them: with all its words, also quoted text and the files of its
+  redirections, in any case, with and without quotes, folder and `.exe`, and options before the
+  subcommand (`git -C dir push`). In addition it compares each command in a text that a shell would read. It looks into `cmd /c`, `powershell -Command`, `-EncodedCommand`, `bash -c`, `iex`, `eval`,
   `Start-Process`, `sudo`, `env`, `timeout`, `xargs`, `find -exec`, and what is piped into a shell. A line that is too
   deep or too long to check, and an encoded command that cannot be decoded, is refused when there is a deny rule with a pattern.
   On Windows, `cmd.exe` runs a `.cmd` program and reads `&`, `|`, `<`, `>`, `^` and `%` in its arguments again, also in quotes.
@@ -1554,10 +1556,10 @@ Only `run_command` can have a pattern. MCP tools are called `mcp__<server>__<too
 - **For `allow`, each part must be allowed**, and the line must be plain. With a variable, a bracket, `$(…)`, a redirection to a
   file, an escape character or a comment in it, you are asked. So is a program with a folder before it, unless the rule
   has the folder too. Arguments must have the case of the rule: `-d` is not `-D`. On Windows you are also asked for each
-  command with `&`, `|`, `<`, `>`, `^`, `%` or a line break in an argument, whatever the program.
+  command with `&`, `|`, `<`, `>`, `^`, `%`, `(`, `)` or a line break in an argument, whatever the program.
 
 > **A deny rule is a net for mistakes, no sandbox.** It compares text. It does not see what a script, a `Makefile` or an
-> `npm` script does, a command that a program builds itself (`python -c …`, `ssh host …`), a program in a variable
+> `npm` script does, what a download holds (`irm https://… | iex` runs unless a rule names a part of it), a command that a program builds itself (`python -c …`, `ssh host …`), a program in a variable
 > (`$g = 'git'; & $g push`), arguments that are put together (`& git ('pu' + 'sh')`), a shell in a container
 > (`docker run x sh -c …`), or another name for the same thing (a git alias; `del`, `ri` and `rm` for `Remove-Item`). A
 > model that wants to get around a rule can, and a tool that may write files can change your settings for the next start.

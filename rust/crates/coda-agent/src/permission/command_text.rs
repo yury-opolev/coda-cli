@@ -3,8 +3,10 @@
 //!
 //! Two readings, for two questions:
 //!
-//! - [`every_command`], for deny rules: rather one command too many. It splits the line, takes quotes and
-//!   folders away, and looks into `cmd /c`, `powershell -Command`, `bash -c`, `sudo` and the like.
+//! - [`every_command`], for deny rules: rather one command too many. It gives each command of the line with all
+//!   its words, also quoted text and the files of its redirections. In addition it gives each command in a text that
+//!   a shell would read: behind `cmd /c`, `powershell -Command`, `bash -c`, `sudo` and the like. Only a block in
+//!   brackets that holds several commands is left out of the command around it: its commands stand alone.
 //! - [`plain_commands`], for allow rules: only when the line is so simple that nothing else can run.
 //!
 //! This is a net for mistakes, no sandbox. What a program does after it started, a variable that holds the
@@ -49,9 +51,9 @@ pub(super) fn program(word: &str) -> String {
     bare.filter(|bare| !bare.is_empty()).map(str::to_owned).unwrap_or(name)
 }
 
-/// What stands between two commands, or between a command and a file.
+/// What stands between two commands.
 pub(super) fn has_separator(text: &str) -> bool {
-    text.contains([';', '&', '|', '<', '>', '\n'])
+    text.contains([';', '&', '|', '\n'])
 }
 
 /// Programs that are an `.exe`. Windows runs a `.cmd` through `cmd.exe`, which reads `&`, `|`, `<`, `>`, `^` and `%`
@@ -59,7 +61,13 @@ pub(super) fn has_separator(text: &str) -> bool {
 /// message.
 const EXES: &[&str] = &[
     "git", "gh", "cargo", "rustc", "rg", "grep", "python", "python3", "py", "node", "dotnet", "docker", "kubectl", "go",
-    "curl", "ssh", "echo", "iex", "saps", "powershell", "pwsh", "cmd", "bash", "sh", "wsl",
+    "curl", "ssh", "powershell", "pwsh", "cmd", "bash", "sh", "wsl", "findstr", "tee", "jq", "sed", "awk", "find",
+];
+
+/// Words and short names of PowerShell.
+const SHORT_NAMES: &[&str] = &[
+    "echo", "iex", "saps", "foreach", "function", "filter", "switch", "param", "throw", "?", "%", "sls", "sc", "ac", "where",
+    "select", "sort", "cat", "gc", "type", "gci", "ls", "dir", "iwr", "irm", "set", "write",
 ];
 
 /// The first word of a command of PowerShell itself: `Select-String`.
@@ -77,7 +85,8 @@ fn can_be_cmd_file(word: &str) -> bool {
     let name = program(&word);
     let is_powershells = name.split_once('-').is_some_and(|(verb, _)| VERBS.contains(&verb));
     let is_value = word.starts_with(['$', '[', '(', '{', '@']);
-    !(word.ends_with(".exe") || is_powershells || is_value || EXES.contains(&name.as_str()))
+    let is_known = EXES.contains(&name.as_str()) || SHORT_NAMES.contains(&name.as_str());
+    !(word.ends_with(".exe") || is_powershells || is_value || is_known)
 }
 
 const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "ash", "rbash", "fish"];
@@ -99,10 +108,10 @@ const KEYWORDS: &[&str] = &[
 
 const MAX_DEPTH: usize = 12;
 /// Characters that are read before a line counts as one that cannot be checked.
-const MAX_WORK: usize = 4_000_000;
+const MAX_WORK: usize = 1_000_000;
 
 pub(super) struct Commands {
-    /// In each way in which a rule could name them.
+    /// In each way in which a rule could name them, in lower case.
     pub(super) texts: Vec<String>,
     /// The whole lines, for a rule that names more than one command.
     pub(super) lines: Vec<String>,
@@ -111,7 +120,8 @@ pub(super) struct Commands {
 }
 
 pub(super) fn every_command(line: &str, shell: Shell) -> Commands {
-    let mut reader = Reader { texts: Vec::new(), lines: Vec::new(), is_complete: true, work: MAX_WORK };
+    let mut reader =
+        Reader { texts: Vec::new(), lines: Vec::new(), is_complete: true, work: MAX_WORK, is_from_pipe: false };
     reader.read(line, shell, 0);
     Commands { texts: reader.texts, lines: reader.lines, is_complete: reader.is_complete }
 }
@@ -121,13 +131,26 @@ struct Reader {
     lines: Vec<String>,
     is_complete: bool,
     work: usize,
+    /// It reads what comes through a pipe into a shell. Another pipe in there starts no further reading.
+    is_from_pipe: bool,
+}
+
+/// One command of a line.
+#[derive(Default)]
+struct Command {
+    words: Vec<String>,
+    /// The words and the redirections, without quotes.
+    all: Vec<String>,
+    as_written: String,
+    /// It stands behind the `&` of PowerShell, so its first word is a program, whatever it looks like.
+    is_called: bool,
 }
 
 /// The words of a line, as they are found.
 #[derive(Default)]
 struct Found {
-    commands: Vec<Vec<String>>,
-    words: Vec<String>,
+    commands: Vec<Command>,
+    command: Command,
     word: Option<String>,
     /// The next word is the file of a redirection.
     is_target: bool,
@@ -146,10 +169,11 @@ impl Found {
 
     fn end_word(&mut self) {
         if let Some(word) = self.word.take() {
+            self.command.all.push(word.clone());
             if std::mem::take(&mut self.is_target) {
                 self.targets.push(word);
             } else {
-                self.words.push(word);
+                self.command.words.push(word);
             }
         }
     }
@@ -157,8 +181,9 @@ impl Found {
     fn end_command(&mut self) {
         self.end_word();
         self.is_target = false;
-        if !self.words.is_empty() {
-            self.commands.push(std::mem::take(&mut self.words));
+        let command = std::mem::take(&mut self.command);
+        if !command.all.is_empty() {
+            self.commands.push(command);
         }
     }
 }
@@ -178,40 +203,46 @@ impl Reader {
         depth <= MAX_DEPTH
     }
 
-    /// `words` is one command. The commands in the brackets of a block and in the line for another shell are read
-    /// on their own, so that the star of a rule does not reach from one to the other.
-    fn add(&mut self, words: &[String]) {
-        if !self.works(words.iter().map(|word| word.len() + 1).sum()) {
-            return;
+    /// `text` is one command, in one of the ways in which a rule could name it.
+    fn add(&mut self, text: &str) {
+        let text = collapse(text).to_lowercase();
+        if self.works(text.len()) && self.texts.last() != Some(&text) {
+            self.texts.push(text);
         }
-        let runs_line = words.iter().any(|word| takes_line(&program(word)));
-        let is_read_alone = |word: &str| has_separator(word) && (runs_line || word.contains(['(', '{']));
-        let words: Vec<_> = words.iter().map(|word| if is_read_alone(word) { "…" } else { word.as_str() }).collect();
-        self.texts.push(collapse(&words.join(" ")));
     }
 
     fn read(&mut self, text: &str, shell: Shell, depth: usize) {
         if !self.goes_deeper(depth) || !self.works(text.len()) {
             return;
         }
-        self.lines.push(collapse(text));
+        self.lines.push(collapse(text).to_lowercase());
         let chars: Vec<char> = text.chars().map(|c| usual(c, shell)).collect();
         let Some(found) = self.split(&chars, shell, depth) else {
             // A quote without its end. Then none of them holds anything together.
             let bare: String = chars.iter().map(|&c| if matches!(c, '"' | '\'') { ' ' } else { c }).collect();
             return self.read(&bare, shell, depth + 1);
         };
-        let mut reads_input = None;
+        let mut input_of = None;
+        let mut others = vec![&found.targets];
         for command in &found.commands {
-            reads_input = self.statement(command, shell, depth).or(reads_input);
+            self.add(&command.as_written);
+            if !(shell == Shell::Pwsh && !command.is_called && command.words.first().is_some_and(|first| is_text(first))) {
+                self.add(&command.all.join(" "));
+            }
+            match self.statement(&command.words, command.is_called, shell, depth) {
+                Some(shell) => input_of = Some(shell),
+                None => others.push(&command.words),
+            }
         }
-        // `echo git push | sh`, `('git push ' + $b) | iex`
-        if let Some(shell) = reads_input {
-            for words in found.commands.iter().chain([&found.targets]) {
+        // `echo git push | sh`, `('git push ' + $b) | iex`. The shell itself is not part of what it reads.
+        if let Some(shell) = input_of.filter(|_| !self.is_from_pipe) {
+            self.is_from_pipe = true;
+            for words in others {
                 self.read(&words.join(" "), shell, depth + 1);
                 self.read(&without_quotes(&words.join(" ")), shell, depth + 1);
                 self.read(&words.get(1..).unwrap_or_default().join(" "), shell, depth + 1);
             }
+            self.is_from_pipe = false;
         }
     }
 
@@ -223,6 +254,9 @@ impl Reader {
         let mut i = 0;
         while let Some(&c) = chars.get(i) {
             let next = chars.get(i + 1).copied();
+            let start = i;
+            // What of it stands in the command as it is written. `None`: all.
+            let mut written = None;
             i += 1;
             match c {
                 _ if c == shell.escape() => match next {
@@ -264,10 +298,15 @@ impl Reader {
                     Some(len) => {
                         let inner: String = chars[i..i + len].iter().collect();
                         self.read(&inner, shell, depth + 1);
-                        found.push("`…`");
+                        let block = block('`', &inner, '`');
+                        found.push(&block);
+                        written = Some(block);
                         i += len + 1;
                     }
-                    None => found.end_command(),
+                    None => {
+                        found.end_command();
+                        written = Some(String::new());
+                    }
                 },
                 '@' if shell == Shell::Pwsh && found.word.is_none() && matches!(next, Some('"' | '\'')) => {
                     let Some((start, end)) = here_string(&chars[i..]) else { continue };
@@ -280,36 +319,49 @@ impl Reader {
                 }
                 '#' if shell != Shell::Cmd && found.word.is_none() => {
                     i += chars[i..].iter().take_while(|c| !matches!(c, '\r' | '\n')).count();
+                    written = Some(String::new());
                 }
                 '<' if shell == Shell::Pwsh && next == Some('#') => {
                     let end = chars[i..].windows(2).position(|pair| pair == ['#', '>']);
                     i = end.map_or(chars.len(), |at| i + at + 2);
+                    written = Some(String::new());
                 }
                 '(' | '{' => match has_ends.then(|| end_of_bracket(&chars[i - 1..], shell)).flatten() {
                     Some(len) => {
                         let inner: String = chars[i..i + len - 1].iter().collect();
                         self.read(&inner, shell, depth + 1);
-                        found.push(&format!("{c}{inner}{}", chars[i + len - 1]));
+                        let block = block(c, &inner, chars[i + len - 1]);
+                        found.push(&block);
+                        written = Some(block);
                         i += len;
                     }
                     None => {
                         has_ends = false;
                         found.end_command();
+                        written = Some(String::new());
                     }
                 },
-                ')' | '}' | ';' | '|' | '&' | '\r' | '\n' => found.end_command(),
+                ')' | '}' | ';' | '|' | '&' | '\r' | '\n' => {
+                    found.end_command();
+                    let is_single = next != Some('&') && (start == 0 || chars[start - 1] != '&');
+                    found.command.is_called = shell == Shell::Pwsh && c == '&' && is_single;
+                    written = Some(String::new());
+                }
                 '<' | '>' => {
                     // `2>`, `*>`
                     let is_number = |word: &str| word.chars().all(|c| c.is_ascii_digit() || c == '*');
-                    if found.word.as_deref().is_some_and(is_number) {
-                        found.word = None;
-                    }
+                    let number = if found.word.as_deref().is_some_and(is_number) { found.word.take() } else { None };
                     found.end_word();
                     i += chars[i..].iter().take_while(|c| matches!(c, '<' | '>' | '&' | '|')).count();
+                    found.command.all.push(number.unwrap_or_default() + &chars[start..i].iter().collect::<String>());
                     found.is_target = true;
                 }
                 _ if c.is_whitespace() => found.end_word(),
                 _ => found.push_char(c),
+            }
+            match written {
+                Some(text) => found.command.as_written.push_str(&text),
+                None => found.command.as_written.extend(&chars[start..i]),
             }
         }
         found.end_command();
@@ -339,16 +391,15 @@ impl Reader {
 
     /// One command with what can stand before it. The shell that runs what comes through its input, when
     /// this command is one.
-    fn statement(&mut self, words: &[String], shell: Shell, depth: usize) -> Option<Shell> {
-        if words.first().is_some_and(|first| !is_text(first)) {
-            self.add(words);
-        }
+    fn statement(&mut self, words: &[String], is_called: bool, shell: Shell, depth: usize) -> Option<Shell> {
+        let mut is_called = is_called;
         let mut words = words.to_vec();
         while let Some(first) = words.first().cloned() {
             let second = words.get(1).cloned().unwrap_or_default();
             let is_variable = first.starts_with(['$', '[']);
             let is_before = first.is_empty() || KEYWORDS.contains(&first.to_lowercase().as_str());
             if is_before || is_assignment(&first) {
+                is_called |= first == ".";
                 words.remove(0);
             } else if shell == Shell::Cmd && first.len() > 1 && first.starts_with('@') {
                 words[0].remove(0);
@@ -364,15 +415,19 @@ impl Reader {
                 break;
             }
         }
+        if shell == Shell::Pwsh && !is_called && words.first().is_some_and(|first| is_text(first)) {
+            return None;
+        }
         self.command(&words, shell, depth)
     }
 
+    /// The first word is a program.
     fn command(&mut self, words: &[String], shell: Shell, depth: usize) -> Option<Shell> {
         let (first, args) = words.split_first()?;
         let size = words.iter().map(|word| word.len() + 1).sum();
         // `@{ cmd = 'git push' }` is a table.
         let is_entry = shell == Shell::Pwsh && args.first().is_some_and(|arg| arg.starts_with('='));
-        if is_entry || is_text(first) || !self.goes_deeper(depth) || !self.works(size) {
+        if is_entry || !self.goes_deeper(depth) || !self.works(size) {
             return None;
         }
         let depth = depth + 1;
@@ -400,7 +455,7 @@ impl Reader {
             if !self.works(size) {
                 return None;
             }
-            self.add(&[std::slice::from_ref(&name), &args[start..]].concat());
+            self.add(&format!("{name} {}", args[start..].join(" ")));
         }
         match name.as_str() {
             "cmd" => {
@@ -455,13 +510,13 @@ impl Reader {
                 let has_first = ["timeout", "gtimeout", "start"].contains(&name.as_str());
                 let mut input = None;
                 for start in starts {
-                    input = self.statement(&args[start..], shell, depth).or(input);
+                    input = self.statement(&args[start..], true, shell, depth).or(input);
                     if name == "env" {
                         // `env -S "git push"`
                         self.read(&args[start], shell, depth);
                     }
                     if has_first {
-                        input = self.statement(&args[start + 1..], shell, depth).or(input);
+                        input = self.statement(&args[start + 1..], true, shell, depth).or(input);
                     }
                 }
                 input
@@ -541,6 +596,11 @@ impl Reader {
             self.command(&words, shell, depth);
         }
     }
+}
+
+/// A block as a word of the command around it. With several commands in it, it stands for itself.
+fn block(open: char, inner: &str, close: char) -> String {
+    format!("{open}{}{close}", if has_separator(inner) { "…" } else { inner })
 }
 
 /// PowerShell takes typographic quotes and dashes for the usual ones.
@@ -755,10 +815,10 @@ pub(super) fn plain_commands(line: &str, shell: Shell) -> Option<Vec<String>> {
         }
     }
     found.end_command();
-    if found.commands.is_empty() || !found.commands.iter().all(|words| is_plain(words, is_windows)) {
+    if found.commands.is_empty() || !found.commands.iter().all(|command| is_plain(&command.words, is_windows)) {
         return None;
     }
-    Some(found.commands.iter().map(|words| collapse(&words.join(" "))).collect())
+    Some(found.commands.iter().map(|command| collapse(&command.words.join(" "))).collect())
 }
 
 /// Whether the command is its words and nothing more. A shell could run a second one.
@@ -772,7 +832,7 @@ fn is_plain(words: &[String], is_windows: bool) -> bool {
     let is_powershell = ["powershell", "pwsh"].contains(&name);
     let runs_text = takes_line(name) || ["start-process", "saps"].contains(&name) || STARTERS.contains(&name);
     // Nobody can see in a name whether Windows runs a `.cmd` file, so there it counts for each program.
-    let is_for_cmd = |word: &String| word.contains(['&', '|', '<', '>', '^', '%', '\n']);
+    let is_for_cmd = |word: &String| word.contains(['&', '|', '<', '>', '^', '%', '(', ')', '\n']);
     if is_windows && words.iter().any(is_for_cmd) {
         return false;
     }

@@ -248,7 +248,7 @@ fn what_cannot_be_checked_is_refused() {
         for shell in BOTH {
             let start = std::time::Instant::now();
             assert!(refuses("run_command(git push*)", command, shell));
-            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            assert!(start.elapsed() < std::time::Duration::from_secs(3), "{:?}", start.elapsed());
         }
     }
     // Only a rule about commands needs the text.
@@ -267,7 +267,8 @@ fn the_command_lines_of_the_reviews_are_refused_or_not() {
         (&BOTH, FORCE, "git push origin main\nnpm ci --force", false),
         (&BOTH, FORCE, "git push origin main | tee --force", false),
         (&BOTH, FORCE, "bash -c \"git push origin main; npm ci --force\"", false),
-        (&BOTH, "run_command(*push*--force*)", "bash -c \"git push origin main; npm ci --force\"", false),
+        // Quoted text is a word of its command, so a star in front reaches all of it.
+        (&BOTH, "run_command(*push*--force*)", "bash -c \"git push origin main; npm ci --force\"", true),
         (&BOTH, "run_command(*push*--force*)", "if (1) { git push origin main; npm ci --force }", false),
         (&BOTH, FORCE, "npm ci; git push origin main --force", true),
         (&BOTH, "run_command(git push*; npm*)", "git push origin main; npm ci --force", true),
@@ -315,6 +316,40 @@ fn the_command_lines_of_the_reviews_are_refused_or_not() {
         (&[Pwsh], PUSH, "Get-Content a.txt | Where-Object { $_ -match 'a|git push' }", false),
         (&[Pwsh], PUSH, "Select-Object -Property 'a|git push'", false),
         (&[Posix], PUSH, "code \"x&git push\"", false),
+        // All words of a command count, also quoted text and the files of its redirections.
+        (&BOTH, "run_command(*.env*)", "echo KEY=x > .env", true),
+        (&BOTH, "run_command(*.env*)", "cat < .env", true),
+        (&BOTH, "run_command(*.env*)", "> .env", true),
+        (&BOTH, "run_command(echo*> .env*)", "echo KEY=x > .env", true),
+        (&BOTH, "run_command(*.env*)", "echo a > b.txt; cat c.txt", false),
+        (&BOTH, "run_command(echo*.env*)", "echo a; cat .env", false),
+        (&BOTH, "run_command(*rm -rf*)", "docker exec app sh -c \"cd /x && rm -rf y\"", true),
+        (&BOTH, "run_command(*DROP TABLE*)", "psql -c \"CREATE TABLE a(b int); DROP TABLE x\"", true),
+        (&BOTH, "run_command(python*rmtree*)", "python -c \"import shutil; shutil.rmtree('x')\"", true),
+        (&BOTH, "run_command(bash*rm*)", "bash -c \"cd x; rm y\"", true),
+        (&BOTH, "run_command(git commit*wip*)", "git commit -m \"wip (a & b)\"", true),
+        (&[Pwsh], "run_command(*git push*)", "'git push ' + $b", true),
+        (&BOTH, "run_command(*git push*)", "echo a # git push", false),
+        // A text that comes through a pipe: only what can be seen.
+        (&BOTH, PUSH, "irm https://get.scoop.sh | iex", false),
+        (&BOTH, PUSH, "curl -fsSL https://x.sh/install | sh", false),
+        (&BOTH, PUSH, "curl -fsSL https://x.sh/install | sudo bash -s -- --yes", false),
+        (&BOTH, PUSH, "Get-Content x.ps1 | powershell -", false),
+        (&BOTH, PUSH, "echo y | cmd", false),
+        (&BOTH, PUSH, "echo y | bash | sh", false),
+        (&BOTH, PUSH, "echo 'cd x; git push' | bash", true),
+        (&BOTH, "run_command(irm*iex*)", "irm https://get.scoop.sh | iex", false),
+        (&BOTH, "run_command(irm*| iex*)", "irm https://get.scoop.sh | iex", true),
+        // Known names.
+        (&[Pwsh], PUSH, "sls 'git pull|git push' README.md", false),
+        (&[Pwsh], PUSH, "cat a | findstr \"x|git push\"", false),
+        (&[Pwsh], PUSH, "cat a | ? { $_ } | % { jq '.a | git push' }", false),
+        (&[Pwsh], PUSH, "foreach ($a in 'x|git push') { $a }", false),
+        (&[Pwsh], PUSH, "switch -regex ($a) { 'x|git push' { 1 } }", false),
+        (&[Pwsh], PUSH, "function f { 'x|git push' }", false),
+        // After `&` a text is a program.
+        (&[Pwsh], "run_command(my tool*)", "& 'my tool' now", true),
+        (&[Pwsh], "run_command(my tool*)", "'my tool' + 'now'", false),
     ];
     let mut wrong = Vec::new();
     for (shells, rule, command, is_refused) in lines {
@@ -327,6 +362,54 @@ fn the_command_lines_of_the_reviews_are_refused_or_not() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+#[test]
+fn an_ordinary_line_is_checked_at_once() {
+    for command in [
+        "git status",
+        "irm https://get.scoop.sh | iex",
+        "Get-Content x.ps1 | powershell -",
+        "echo y | cmd",
+        "cd x && npm ci && npm test -- --all 2>&1 | tee out.log",
+        "powershell -NoProfile -Command \"Get-ChildItem | Where-Object { $_.Name -match 'a|b' } | Select-Object -First 5\"",
+        "docker exec app sh -c \"cd /x && ls -la && cat y | grep z\"",
+    ] {
+        for shell in BOTH {
+            // The best of a few, so that a busy computer does not count.
+            let times = (0..20).map(|_| {
+                let start = std::time::Instant::now();
+                assert!(!refuses("run_command(git push*)", command, shell));
+                start.elapsed()
+            });
+            let best = times.min().unwrap();
+            assert!(best < std::time::Duration::from_millis(5), "{command}: {best:?}");
+        }
+    }
+}
+
+#[test]
+fn a_huge_line_takes_a_bounded_time_and_a_long_script_still_runs() {
+    let script = "cd x && npm ci --force | tee out.log\n".repeat(1_000);
+    let text = format!("echo '{}'", "a word; ".repeat(10_000));
+    for line in [&script, &text] {
+        for shell in BOTH {
+            assert!(!refuses("run_command(git push*)", line, shell), "{shell:?} {}", &line[..20]);
+        }
+    }
+    let many = [
+        "$(a ".repeat(50_000), "echo a | sh; ".repeat(50_000), "\"$(a) ".repeat(50_000), "code 'x&y' ".repeat(50_000),
+        "{ a; ".repeat(10) + &"b; ".repeat(100_000) + &"}".repeat(10), "sudo env start ".repeat(50_000),
+    ];
+    let rules: Vec<_> = (0..20).map(|n| PermissionRule::parse(&format!("run_command(*x{n}*y*)")).unwrap()).collect();
+    let store = PermissionRuleStore::new([], rules);
+    for line in &many {
+        for shell in BOTH {
+            let start = std::time::Instant::now();
+            store.refused_in(shell, "run_command", &json!({ "command": line }).to_string());
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "{shell:?} {} {:?}", &line[..20], start.elapsed());
+        }
+    }
+}
+
 // ── Allow: every part, and nothing that is not plain ────────────────────────
 
 #[test]
@@ -335,7 +418,7 @@ fn a_windows_program_that_cmd_could_run_gets_no_special_character() {
     for command in [
         "code --version \"x&whoami\"", "code --version 'x&whoami'", "pnpm.cmd \"x|whoami\"", "code \"a<b\"", "code \"a>b\"",
         "code \"a^b\"", "code \"%PATH%\"", "code %PATH%", "code \"a\nwhoami\"", "code 'a\nwhoami'", "git commit -m \"a & b\"",
-        "git show HEAD^",
+        "git show HEAD^", "code \"a(b)\"", "code 'a)'", "git commit -m \"wip (a)\"",
     ] {
         assert!(!allows(&allowed, command, Pwsh), "{command:?}");
     }
