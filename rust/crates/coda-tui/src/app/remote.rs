@@ -527,12 +527,16 @@ impl App {
         }
         let Some(task) = params.and_then(|params| params.get("taskId")).and_then(Value::as_str) else { return };
         if has_begun {
-            self.remote.tasks.insert(task.to_owned());
             let text = |key: &str| params.and_then(|params| params.get(key)).and_then(Value::as_str);
+            let is_scheduled = text("kind") == Some("scheduled");
+            if !is_scheduled {
+                // What a run of a schedule calls is not among the events.
+                self.remote.tasks.insert(task.to_owned());
+            }
             let works_for = match text("ownerTaskId") {
                 Some(owner) => self.remote.owners.get(owner).cloned().unwrap_or_default(),
                 // It belongs to no turn, whenever it begins.
-                None if text("kind") == Some("scheduled") => WorksFor::default(),
+                None if is_scheduled => WorksFor::default(),
                 None => self.remote.works_for.clone(),
             };
             if let Some(visit) = self.remote.visit.as_mut().filter(|_| works_for.who.is_some()) {
@@ -1131,10 +1135,14 @@ impl App {
         }
     }
 
-    /// For whom the tasks work that run for another agent.
+    /// For whom the tasks work that run.
+    fn running_tasks(&self) -> impl Iterator<Item = &WorksFor> {
+        self.remote.tasks.iter().filter_map(|task| self.remote.owners.get(task))
+    }
+
+    /// The same, only those of another agent.
     fn visiting_tasks(&self) -> impl Iterator<Item = &WorksFor> {
-        let owners = self.remote.tasks.iter().filter_map(|task| self.remote.owners.get(task));
-        owners.filter(|owner| owner.who.is_some())
+        self.running_tasks().filter(|owner| owner.who.is_some())
     }
 
     /// For whom the engine asks for its decision; `None`: for the person. What asks in the background while a

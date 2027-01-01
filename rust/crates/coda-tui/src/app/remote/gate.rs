@@ -92,6 +92,8 @@ impl App {
         let Some(tools) = self.remote.active.as_ref().and_then(|active| active.tools.as_ref()) else { return };
         let send_message = format!("mcp__{}_send_message", tools.name);
         let WorksFor { behind, earns, .. } = self.remote.works_for.clone();
+        // The engine does not say whether the turn or a task in the background writes.
+        let earns = earns && !self.running_tasks().any(|owner| owner.who.is_none() && !owner.earns);
         let of_task: BTreeSet<_> = self.visiting_tasks().flat_map(|owner| owner.behind.iter().cloned()).collect();
         let gate = &mut self.remote.gate;
         match Event::parse(method, params) {

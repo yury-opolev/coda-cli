@@ -2471,6 +2471,8 @@ enum NotKnown {
     AfterASchedule,
     /// The same report comes into a turn of the person.
     IntoTheirTurn,
+    /// The subagent still runs in a turn of the person, and nobody can say which of the two writes.
+    StillRuns,
     /// A run of the schedule and its own subagent write to the main agent.
     OfARun,
     /// A task that was there before this engine, or whose start got lost.
@@ -2486,7 +2488,7 @@ enum NotKnown {
 #[tokio::test]
 async fn a_turn_that_nobody_known_began_earns_nothing() {
     use NotKnown::*;
-    for case in [AfterASchedule, IntoTheirTurn, OfARun, Resumed, NoPrompt, NoRest, NoTurn] {
+    for case in [AfterASchedule, IntoTheirTurn, StillRuns, OfARun, Resumed, NoPrompt, NoRest, NoTurn] {
         for (value, sender_is_off, later) in
             [("ask", false, "waiting"), ("refuse", false, "closed"), ("auto", false, "waiting"), ("auto", true, "taken")]
         {
@@ -2508,6 +2510,13 @@ async fn a_turn_that_nobody_known_began_earns_nothing() {
                     }
                     chat.task("event/taskCompleted", "child");
                     chat.delivers("taskCompletion", "child");
+                }
+                StillRuns => {
+                    chat.engine_begins().await;
+                    chat.delivers("scheduledTask", "run-1");
+                    chat.starts("subagent", "child", None);
+                    chat.engine_ends().await;
+                    chat.harness.app.submit_text(ERRAND.into(), 0).await;
                 }
                 OfARun => {
                     chat.harness.app.submit_text(ERRAND.into(), 0).await;
@@ -2564,8 +2573,9 @@ async fn a_task_of_the_person_leaves_their_turn_as_it_is() {
     chat.harness.app.submit_text("my own".into(), 0).await;
     chat.starts("subagent", "mine", None);
     chat.starts("subagent", "its-child", Some("mine"));
-    // A run of a schedule that ends meanwhile tells the turn nothing.
+    // A run of a schedule writes nowhere that is seen here, and tells the turn nothing when it ends.
     chat.starts("scheduled", "run-1", None);
+    chat.starts("scheduled", "run-2", None);
     chat.task("event/taskCompleted", "run-1");
     for task in ["its-child", "mine"] {
         chat.task("event/taskCompleted", task);

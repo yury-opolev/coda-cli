@@ -669,8 +669,8 @@ or run `/yolo` in it, and then run `/remote-control`.
   command. One line warns you then.
 - **An answer is no request.** After this session wrote to another one, the next text of that session comes in
   without a question, also with `refuse`. This holds only for messages from a turn that you or a text of another
-  session began. In every other turn, such as one after a schedule, and after a text of unknown origin, messages earn
-  no answer: the next text is a request. One answer at a time: several messages to a session
+  session began. In every other turn, such as one after a schedule, messages earn no answer:
+  the next text is a request. The same holds while a task or a text of unknown origin is in the turn. One answer at a time: several messages to a session
   earn one free text, and its further texts are requests. What this session writes
   to a session while it works for that session earns nothing: it is the answer itself. A question back in
   that turn earns nothing either, so the reply to it counts as a request.
