@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 
 use coda_proto::messages::{PromptSender, WireImage};
 use coda_render::text::is_hidden;
-use unicode_segmentation::UnicodeSegmentation;
 
 use crate::render::{glyphs, untrusted_line};
 
@@ -222,13 +221,11 @@ impl Shown {
     pub fn card(&self, takes_long: bool) -> Card {
         let (_, missing) = self.cut();
         if missing > 0 && takes_long {
-            // Each line of the text has a bar, and nothing else has one. The chat can begin a new message in the
-            // middle of a long line, so that one comes in pieces.
-            let (lines, pieces) = (self.text.split('\n').count(), self.text.split('\n').flat_map(pieces).collect::<Vec<_>>());
-            let wrapped = (pieces.len() > lines).then(|| "Long lines are wrapped.".to_owned());
-            let theirs: String = pieces.iter().map(|piece| format!("\n{} {piece}", glyphs::RULE_VERTICAL)).collect();
-            let notes: String = self.notes().into_iter().chain(wrapped).map(|note| format!("\n{note}")).collect();
-            let text = format!("Session {} asks:{theirs}{notes}", self.label);
+            // Each line of the text has a bar, and nothing else has one. None is broken here: the bridge could not
+            // mask a secret that is in two pieces. It repeats the bar where it begins a new message.
+            let lines: String = self.text.split('\n').map(|line| format!("\n{} {line}", glyphs::RULE_VERTICAL)).collect();
+            let notes: String = self.notes().into_iter().map(|note| format!("\n{note}")).collect();
+            let text = format!("Session {} asks:{lines}{notes}", self.label);
             return Card { text, can_allow: true };
         }
         let text = self.question(true);
@@ -256,38 +253,6 @@ pub struct Card {
     pub text: String,
     /// The phone shows all of it, so it can be allowed there.
     pub can_allow: bool,
-}
-
-/// So long is a piece of a line in the chat. The bridge ends a message at a line break only when one is among its
-/// last 200 characters, and its marks for secrets can make a piece a little longer.
-const LINE_CHARS: usize = 160;
-
-/// `line` in pieces that are short enough, broken behind a space where there is one. Together they are all of it.
-fn pieces(line: &str) -> Vec<&str> {
-    let mut pieces = Vec::new();
-    let mut rest = line;
-    while rest.chars().count() > LINE_CHARS {
-        let (mut end, mut space, mut chars) = (0, None, 0);
-        for (at, grapheme) in rest.grapheme_indices(true) {
-            chars += grapheme.chars().count();
-            if chars > LINE_CHARS {
-                break;
-            }
-            end = at + grapheme.len();
-            if grapheme == " " {
-                space = Some(end);
-            }
-        }
-        // A letter with more marks than a piece is long stands for itself.
-        let first = rest.graphemes(true).next().map_or(rest.len(), str::len);
-        let (piece, more) = rest.split_at(space.unwrap_or(end.max(first)));
-        pieces.push(piece);
-        rest = more;
-    }
-    if !rest.is_empty() || pieces.is_empty() {
-        pieces.push(rest);
-    }
-    pieces
 }
 
 /// So much of a question a bridge of before shows.
@@ -351,39 +316,17 @@ mod tests {
         Shown::of(&sender, text, &vec![image; images], false)
     }
 
-    /// The chat can begin a new message in the middle of a line, and what has no bar looks like Coda's own.
+    /// The bridge masks secrets, and finds only a whole one. So no line is broken here, whatever its length.
     #[test]
-    fn no_piece_of_a_long_line_is_without_its_bar() {
-        let words = (0..3_000).map(|word| format!("word{word}")).collect::<Vec<_>>().join("  ");
-        let family = ['\u{1f468}', '\u{200d}', '\u{1f469}'].iter().collect::<String>();
-        let text = format!("{words}\n  short\n\n{}\n{}", "x".repeat(5_000), family.repeat(500));
+    fn each_line_goes_to_the_chat_whole_behind_one_bar() {
+        let secret = "c2VjcmV0".repeat(60);
+        let text = format!("token {secret} end\n\tshort\n\n{}", "word ".repeat(2_000).trim_end());
         let card = asked(&text, 1).card(true);
         assert!(card.can_allow);
-        let lines: Vec<&str> = card.text.lines().collect();
-        assert_eq!(lines[0], "Session \"Shop\" (@shop) asks:");
-        let bar = format!("{} ", glyphs::RULE_VERTICAL);
-        let theirs: Vec<&str> = lines[1..].iter().map_while(|line| line.strip_prefix(&bar)).collect();
-        // All of it, in its order, and only broken where that is possible.
-        assert_eq!(theirs.concat(), text.replace('\n', ""));
-        assert!(theirs.iter().all(|piece| piece.chars().count() <= LINE_CHARS), "{theirs:?}");
-        assert!(theirs.iter().filter(|piece| piece.contains("word")).rev().skip(1).all(|piece| piece.ends_with(' ')));
-        assert!(theirs.iter().all(|piece| !piece.starts_with('\u{200d}') && !piece.ends_with('\u{200d}')));
-        // What follows is from Coda.
-        assert_eq!(lines[1 + theirs.len()..], ["With 1 image that Coda did not check: image/png 1 KB.", "Long lines are wrapped."]);
-        assert!(!asked(&"line\n".repeat(50), 0).card(true).text.contains("wrapped"));
-    }
-
-    /// It ends a message behind the last line break among the last 200 characters of 4,000, if there is one.
-    #[test]
-    fn each_message_that_the_bridge_makes_begins_with_a_bar() {
-        for start in 1..220 {
-            let text = format!("{}\n{}", "a".repeat(start), "x".repeat(9_000));
-            let card: Vec<char> = asked(&text, 0).card(true).text.chars().collect();
-            let end = card[3_800..4_000].iter().rposition(|c| *c == '\n');
-            let end = end.unwrap_or_else(|| panic!("no line break: {start}"));
-            let next: String = card[3_801 + end..].iter().collect();
-            assert!(next.starts_with(glyphs::RULE_VERTICAL), "{start}");
-        }
+        let bar = glyphs::RULE_VERTICAL;
+        let theirs: String = text.split('\n').map(|line| format!("\n{bar} {line}")).collect();
+        let note = "With 1 image that Coda did not check: image/png 1 KB.";
+        assert_eq!(card.text, format!("Session \"Shop\" (@shop) asks:{theirs}\n{note}"));
     }
 
     #[test]
