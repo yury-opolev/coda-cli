@@ -368,18 +368,22 @@ mod tests {
         assert!(theirs.iter().all(|piece| piece.chars().count() <= LINE_CHARS), "{theirs:?}");
         assert!(theirs.iter().filter(|piece| piece.contains("word")).rev().skip(1).all(|piece| piece.ends_with(' ')));
         assert!(theirs.iter().all(|piece| !piece.starts_with('\u{200d}') && !piece.ends_with('\u{200d}')));
-        // The bridge begins a new message at most 4,000 characters later, behind the last line break if one is
-        // among the last 200.
-        let mut rest: Vec<char> = card.text.chars().collect();
-        while rest.len() > 4_000 {
-            let window = &rest[3_800..4_000];
-            let end = 3_801 + window.iter().rposition(|c| *c == '\n').expect("a line break");
-            rest.drain(..end);
-            assert!(rest.starts_with(&bar.chars().collect::<Vec<_>>()) || rest.len() < 100);
-        }
         // What follows is from Coda.
         assert_eq!(lines[1 + theirs.len()..], ["With 1 image that Coda did not check: image/png 1 KB.", "Long lines are wrapped."]);
         assert!(!asked(&"line\n".repeat(50), 0).card(true).text.contains("wrapped"));
+    }
+
+    /// It ends a message behind the last line break among the last 200 characters of 4,000, if there is one.
+    #[test]
+    fn each_message_that_the_bridge_makes_begins_with_a_bar() {
+        for start in 1..220 {
+            let text = format!("{}\n{}", "a".repeat(start), "x".repeat(9_000));
+            let card: Vec<char> = asked(&text, 0).card(true).text.chars().collect();
+            let end = card[3_800..4_000].iter().rposition(|c| *c == '\n');
+            let end = end.unwrap_or_else(|| panic!("no line break: {start}"));
+            let next: String = card[3_801 + end..].iter().collect();
+            assert!(next.starts_with(glyphs::RULE_VERTICAL), "{start}");
+        }
     }
 
     #[test]
