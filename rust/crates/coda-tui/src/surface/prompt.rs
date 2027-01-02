@@ -15,19 +15,21 @@
 //! a moment: when another one follows, it was the start of a word. In a turn of another session it can come at any
 //! time: there it is answered with the arrows and Enter only, and Esc leaves it for later.
 
+use super::approval::Approval;
+use super::reading::Reading;
 use super::question::{QuestionOutcome, QuestionView};
-use super::session_request::{SessionRequestSurface, TOO_EARLY, TOO_FAST};
+use super::session_request::{Progress, SessionRequestSurface, TOO_EARLY, TOO_FAST, WHEEL_ROWS};
 use super::{Modality, Surface, SurfaceAction, SurfaceOutcome};
 use crate::api::requests::RequestKey;
 use crate::remote::requests::{Choice, Shown};
-use crate::render::{glyphs, untrusted_line};
+use crate::remote::requests::visible_line;
+use crate::render::glyphs;
 use crate::state::PendingPrompt;
 use coda_proto::messages::WireImage;
-use coda_render::text;
-use coda_render::theme::{Role, Theme};
+use coda_render::theme::Theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
@@ -58,12 +60,24 @@ struct Guard {
     is_time_still: Cell<bool>,
 }
 
+/// What the person did in the dialog, for the next time that it opens for the same request.
+#[derive(Clone)]
+pub enum PromptView {
+    Question(Box<QuestionView>),
+    Own(Reading),
+    Asked(Progress),
+}
+
 pub struct PromptSurface {
+    /// Something else is drawn over it.
+    is_covered: Cell<bool>,
     /// The request that it shows.
     request: Option<RequestKey>,
     guard: Option<Guard>,
     /// Permission and plan in a turn of another session.
     asked: Option<SessionRequestSurface>,
+    /// The same in the person's own turn.
+    own: Option<Approval>,
     prompt: PendingPrompt,
     /// The question's state, for a question prompt.
     question: Option<QuestionView>,
@@ -87,16 +101,16 @@ impl PromptSurface {
             )),
             _ => None,
         };
-        Self { request: None, guard: None, asked: None, prompt, question }
+        Self { is_covered: Cell::new(false), request: None, guard: None, asked: None, own: Approval::of(&prompt), prompt, question }
     }
 
-    /// The dialog in a turn for the text of `who`; `None`: in the person's own turn. `kept` is the question as
-    /// the person left it.
-    pub fn for_turn_of(who: Option<&str>, prompt: PendingPrompt, kept: Option<QuestionView>) -> Self {
+    /// The dialog in a turn for the text of `who`; `None`: in the person's own turn. `kept` is how the
+    /// person left it.
+    pub fn for_turn_of(who: Option<&str>, prompt: PendingPrompt, kept: Option<PromptView>) -> Self {
         let asked = who.and_then(|who| {
             let (head, choices, text) = match &prompt {
                 PendingPrompt::Permission { tool, preview } => {
-                    (format!("For {who}: allow {}?", untrusted_line(tool)), &ALLOW, preview)
+                    (format!("For {who}: allow {}?", visible_line(tool)), &ALLOW, preview)
                 }
                 PendingPrompt::PlanApproval { plan } => (format!("For {who}: approve this plan?"), &APPROVE, plan),
                 PendingPrompt::Question { .. } => return None,
@@ -104,11 +118,17 @@ impl PromptSurface {
             Some(SessionRequestSurface::with(PROMPT_KEY.to_owned(), head, choices, Shown::of_engine(text)))
         });
         let mut surface = Self::new(prompt);
-        surface.question = kept.or(surface.question);
+        surface.own = surface.own.filter(|_| asked.is_none());
+        surface.asked = asked;
+        match (kept, &mut surface.question, &mut surface.own, &mut surface.asked) {
+            (Some(PromptView::Question(kept)), Some(question), _, _) => *question = *kept,
+            (Some(PromptView::Own(reading)), _, Some(own), _) => own.goes_on(reading),
+            (Some(PromptView::Asked(progress)), _, _, Some(asked)) => asked.goes_on(progress),
+            _ => {}
+        }
         if let Some(question) = &mut surface.question {
             question.sleeps(who.is_some());
         }
-        surface.asked = asked;
         surface.guard = Some(Guard { who: who.map(str::to_owned), ..Guard::default() });
         surface
     }
@@ -116,6 +136,22 @@ impl PromptSurface {
     pub fn of_request(mut self, request: Option<RequestKey>) -> Self {
         self.request = request;
         self
+    }
+
+    /// Only the start of the request is here, as `note` says: it can only be denied.
+    pub fn has_only_the_start(mut self, note: Option<String>) -> Self {
+        if let Some(asked) = &mut self.asked {
+            asked.has_only_the_start(note);
+        } else if let Some(own) = &mut self.own {
+            own.has_only_the_start(note);
+        }
+        self
+    }
+
+    pub fn view(&self) -> Option<PromptView> {
+        let question = self.question.clone().map(Box::new).map(PromptView::Question);
+        let asked = || self.asked.as_ref().map(|asked| PromptView::Asked(asked.progress()));
+        question.or_else(asked).or_else(|| self.own.as_ref().map(|own| PromptView::Own(own.reading())))
     }
 
     pub fn request(&self) -> Option<&RequestKey> {
@@ -168,9 +204,7 @@ impl PromptSurface {
             Some(question) => {
                 Self::question_outcome(question.handle_key(KeyEvent::from(KeyCode::Char(letter))))
             }
-            None if "yY".contains(letter) => {
-                SurfaceOutcome::Emit(SurfaceAction::AnswerPrompt { allowed: true, answer: None })
-            }
+            None if "yY".contains(letter) => self.allow(),
             None => Self::deny(),
         }
     }
@@ -190,6 +224,12 @@ impl PromptSurface {
         }
         if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
             return (is_early || (is_for_another && !is_used)).then_some(SurfaceOutcome::Handled);
+        }
+        if key.code == KeyCode::Char(' ') && !is_early && !is_for_another {
+            if let Some(own) = self.own.as_ref().filter(|own| own.has_more()) {
+                own.turn_page(true);
+                return Some(SurfaceOutcome::Handled);
+            }
         }
         if let KeyCode::Char(letter) = key.code {
             let is_answer = !is_early
@@ -306,6 +346,14 @@ impl PromptSurface {
             .unwrap_or_default()
     }
 
+    /// Nobody allows what was not shown to the end.
+    fn allow(&self) -> SurfaceOutcome {
+        if self.own.as_ref().is_some_and(|own| !own.allows()) {
+            return SurfaceOutcome::Emit(SurfaceAction::NotShownYet);
+        }
+        SurfaceOutcome::Emit(SurfaceAction::AnswerPrompt { allowed: true, answer: None })
+    }
+
     fn deny() -> SurfaceOutcome {
         SurfaceOutcome::Emit(SurfaceAction::AnswerPrompt {
             allowed: false,
@@ -363,12 +411,28 @@ impl Surface for PromptSurface {
         if let Some(question) = &self.question {
             return question.hints();
         }
+        let only_no = self.own.as_ref().is_some_and(Approval::can_only_be_denied);
+        let hides_the_end = self.own.as_ref().is_some_and(Approval::hides_the_end);
         match &self.prompt {
+            PendingPrompt::PlanApproval { .. } if hides_the_end => "PgDn: scroll    n: reject    Esc: reject".into(),
+            _ if hides_the_end => "PgDn: scroll    n: deny    Esc: deny".into(),
+            PendingPrompt::PlanApproval { .. } if only_no => "n: reject    Esc: reject".into(),
+            _ if only_no => "n: deny    Esc: deny".into(),
             PendingPrompt::PlanApproval { .. } => {
                 "y: approve    n: reject    Esc: reject".into()
             }
             _ => "y: allow    n: deny    Esc: deny".into(),
         }
+    }
+
+    fn is_drawn_over(&self, is_covered: bool) {
+        self.is_covered.set(is_covered);
+        self.asked.iter().for_each(|asked| asked.is_drawn_over(is_covered));
+        self.own.iter().for_each(|own| own.covered(is_covered));
+    }
+
+    fn has_hints_for_its_size(&self) -> bool {
+        self.own.is_some()
     }
 
     fn placement(&self) -> super::Placement {
@@ -432,13 +496,19 @@ impl Surface for PromptSurface {
         }
 
         match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                SurfaceOutcome::Emit(SurfaceAction::AnswerPrompt {
-                    allowed: true,
-                    answer: None,
-                })
-            }
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.allow(),
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Self::deny(),
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                if let Some(own) = &self.own {
+                    match key.code {
+                        KeyCode::Up | KeyCode::Down => {
+                            own.scroll_by(1, key.code == KeyCode::Down);
+                        }
+                        _ => own.turn_page(key.code == KeyCode::PageDown),
+                    }
+                }
+                SurfaceOutcome::Handled
+            }
             // Everything else is swallowed rather than ignored. Ignored would
             // let the stack's Esc handling pop a prompt the engine is still
             // waiting on.
@@ -455,7 +525,17 @@ impl Surface for PromptSurface {
         }
         match self.question.as_mut() {
             Some(question) => Self::question_outcome(question.handle_mouse(event, content)),
-            None => SurfaceOutcome::Ignored,
+            None => {
+                let down = match event.kind {
+                    MouseEventKind::ScrollUp => false,
+                    MouseEventKind::ScrollDown => true,
+                    _ => return SurfaceOutcome::Ignored,
+                };
+                match &self.own {
+                    Some(own) if own.scroll_by(WHEEL_ROWS, down) => SurfaceOutcome::Handled,
+                    _ => SurfaceOutcome::Ignored,
+                }
+            }
         }
     }
 
@@ -501,8 +581,8 @@ impl Surface for PromptSurface {
                 (max_width, height.min(usize::from(u16::MAX / 2)) as u16)
             }
             None => {
-                let probe = Rect::new(0, 0, max_width.max(1), u16::MAX / 2);
-                (max_width, self.render(probe, theme).len() as u16)
+                let height = self.own.as_ref().map_or(0, |own| own.height(usize::from(max_width.max(1)), theme));
+                (max_width, height.min(usize::from(u16::MAX / 2)) as u16)
             }
         }
     }
@@ -515,31 +595,14 @@ impl Surface for PromptSurface {
         if let Some(asked) = &self.asked {
             return asked.render(area, theme);
         }
-        if let Some(guard) = &self.guard {
+        if let Some(guard) = self.guard.as_ref().filter(|_| !self.is_covered.get()) {
             guard.drawn.set(guard.drawn.get().or_else(|| Some(Instant::now())));
         }
         if let Some(question) = &self.question {
             return question.render(area, theme);
         }
 
-        let width = area.width.max(1) as usize;
-        let mut lines: Vec<Line<'static>> = Vec::new();
-
-        let body = match &self.prompt {
-            PendingPrompt::Permission { tool, preview } => format!("{tool}\n\n{preview}"),
-            PendingPrompt::PlanApproval { plan } => plan.clone(),
-            PendingPrompt::Question { question, .. } => question.clone(),
-        };
-
-        let prose = theme.style(Role::PromptText);
-        for line in body.lines() {
-            for row in text::wrap(&text::sanitize(line), width) {
-                lines.push(Line::from(Span::styled(row, prose)));
-            }
-        }
-
-        lines.truncate(area.height as usize);
-        lines
+        self.own.as_ref().map(|own| own.render(area, theme)).unwrap_or_default()
     }
 }
 
@@ -553,10 +616,198 @@ mod tests {
     }
 
     fn permission() -> PromptSurface {
-        PromptSurface::new(PendingPrompt::Permission {
-            tool: "write_file".into(),
-            preview: "src/main.rs".into(),
-        })
+        asks_to_run("src/main.rs")
+    }
+
+    /// On the screen, in a window where a short text fits.
+    fn asks_to_run(preview: &str) -> PromptSurface {
+        let surface = PromptSurface::new(PendingPrompt::Permission { tool: "write_file".into(), preview: preview.into() });
+        rows(&surface, 60, 20);
+        surface
+    }
+
+    fn rows(surface: &PromptSurface, width: u16, height: u16) -> Vec<String> {
+        let lines = surface.render(Rect::new(0, 0, width, height), &Theme::default());
+        lines.iter().map(|line| line.spans.iter().map(|span| span.content.to_string()).collect()).collect()
+    }
+
+    fn steps(count: usize) -> String {
+        (0..count).map(|step| format!("step-{step}")).collect::<Vec<_>>().join("\n")
+    }
+
+    fn allows(surface: &mut PromptSurface, code: KeyCode) -> bool {
+        matches!(surface.handle_key(key(code)), SurfaceOutcome::Emit(SurfaceAction::AnswerPrompt { allowed: true, .. }))
+    }
+
+    fn denies(surface: &mut PromptSurface, code: KeyCode) -> bool {
+        matches!(surface.handle_key(key(code)), SurfaceOutcome::Emit(SurfaceAction::AnswerPrompt { allowed: false, .. }))
+    }
+
+    #[test]
+    fn a_text_that_fits_looks_and_answers_as_always() {
+        let mut asked = asks_to_run(&steps(18));
+        let shown = rows(&asked, 60, 20);
+        assert_eq!((shown.len(), shown[0].as_str(), shown[19].as_str()), (20, "write_file", "step-17"));
+        assert!(allows(&mut asked, KeyCode::Char('y')));
+        assert!(allows(&mut asked, KeyCode::Enter));
+    }
+
+    #[test]
+    fn a_long_text_is_allowed_only_after_its_end_was_shown() {
+        for is_plan in [false, true] {
+            let mut asked = if is_plan {
+                PromptSurface::new(PendingPrompt::PlanApproval { plan: steps(60) })
+            } else {
+                asks_to_run(&steps(60))
+            };
+            let first = rows(&asked, 60, 20);
+            assert!(first.len() <= 20 && first.iter().any(|row| row.contains("rows below")), "{first:?}");
+            assert!(first.join(" ").contains("PgDn"), "{first:?}");
+            for code in [KeyCode::Char('y'), KeyCode::Char('Y'), KeyCode::Enter] {
+                assert!(!allows(&mut asked, code));
+                let why = rows(&asked, 60, 20).join(" ");
+                assert!(why.contains("Nothing was approved") && why.contains("not shown yet"), "{why}");
+            }
+            // Keys that come faster than the screen skip nothing.
+            for _ in 0..20 {
+                asked.handle_key(key(KeyCode::PageDown));
+            }
+            let mut seen = first;
+            for _ in 0..20 {
+                seen.extend(rows(&asked, 60, 20));
+                asked.handle_key(key(KeyCode::PageDown));
+            }
+            assert!((0..60).all(|step| seen.iter().any(|row| *row == format!("step-{step}"))));
+            assert!(rows(&asked, 60, 20).iter().any(|row| row.contains("0 rows below")));
+            assert!(allows(&mut asked, KeyCode::Char('y')) && allows(&mut asked, KeyCode::Enter));
+            asked.handle_key(key(KeyCode::PageUp));
+            rows(&asked, 60, 20);
+            assert!(allows(&mut asked, KeyCode::Char('y')), "what was shown stays shown");
+        }
+    }
+
+    #[test]
+    fn a_page_is_the_height_of_the_window_less_one_row_and_space_turns_it() {
+        for code in [KeyCode::PageDown, KeyCode::Char(' ')] {
+            let mut asked = PromptSurface::for_turn_of(None, run(&steps(60)), None);
+            let first = rows(&asked, 60, 30);
+            asked.was_long_ago();
+            let text = first.iter().filter(|row| row.starts_with("step-")).count() + 2;
+            asked.handle_key(key(code));
+            let second = rows(&asked, 60, 30);
+            assert_eq!(second[0], first[text - 1], "{code:?}");
+            assert!(second.join(" ").contains("Space"), "{second:?}");
+        }
+        // All of it was shown: Space is typing again.
+        let mut asked = PromptSurface::for_turn_of(None, run("ls"), None);
+        rows(&asked, 60, 30);
+        asked.was_long_ago();
+        assert!(matches!(
+            asked.handle_key(key(KeyCode::Char(' '))),
+            SurfaceOutcome::Emit(SurfaceAction::TypedOverSession { .. })
+        ));
+    }
+
+    fn run(preview: &str) -> PendingPrompt {
+        PendingPrompt::Permission { tool: "write_file".into(), preview: preview.into() }
+    }
+
+    #[test]
+    fn the_footer_offers_yes_only_when_it_works() {
+        use crate::surface::stack::SurfaceStack;
+        let mut stack = SurfaceStack::default();
+        stack.push(Box::new(PromptSurface::new(run(&steps(60)))));
+        let footer = |stack: &SurfaceStack| stack.render(Rect::new(0, 0, 80, 24), &Theme::default()).remove(0).hints;
+        assert_eq!(footer(&stack), "PgDn: scroll    n: deny    Esc: deny", "from the first frame on");
+        for _ in 0..8 {
+            stack.handle_key(key(KeyCode::PageDown));
+            footer(&stack);
+        }
+        assert_eq!(footer(&stack), "y: allow    n: deny    Esc: deny");
+        let mut stack = SurfaceStack::default();
+        stack.push(Box::new(PromptSurface::new(run("ls"))));
+        assert_eq!(footer(&stack), "y: allow    n: deny    Esc: deny");
+        let mut stack = SurfaceStack::default();
+        stack.push(Box::new(PromptSurface::new(PendingPrompt::PlanApproval { plan: steps(60) })));
+        assert_eq!(footer(&stack), "PgDn: scroll    n: reject    Esc: reject");
+    }
+
+    #[test]
+    fn what_something_else_covers_was_not_shown() {
+        use crate::surface::stack::SurfaceStack;
+        let (area, theme) = (Rect::new(0, 0, 80, 24), Theme::default());
+        let mut stack = SurfaceStack::default();
+        stack.push(Box::new(PromptSurface::new(run("ls"))));
+        stack.render_below(area, &theme, true);
+        assert!(!allowed(stack.handle_key(key(KeyCode::Char('y')))));
+        stack.render(area, &theme);
+        assert!(allowed(stack.handle_key(key(KeyCode::Char('y')))));
+    }
+
+    fn allowed(outcome: crate::surface::stack::StackOutcome) -> bool {
+        use crate::surface::stack::StackOutcome;
+        matches!(outcome, StackOutcome::Action(SurfaceAction::AnswerPrompt { allowed: true, .. }))
+    }
+
+    #[test]
+    fn a_long_text_is_denied_at_once() {
+        for code in [KeyCode::Char('n'), KeyCode::Char('N'), KeyCode::Esc] {
+            assert!(denies(&mut asks_to_run(&steps(60)), code));
+        }
+    }
+
+    #[test]
+    fn a_row_and_the_wheel_scroll_too() {
+        let mut asked = asks_to_run(&steps(60));
+        asked.handle_key(key(KeyCode::Down));
+        assert_eq!(rows(&asked, 60, 20)[0], "");
+        asked.handle_key(key(KeyCode::Up));
+        assert_eq!(rows(&asked, 60, 20)[0], "write_file");
+        let wheel = |kind| MouseEvent { kind, column: 0, row: 0, modifiers: KeyModifiers::NONE };
+        asked.handle_mouse(wheel(MouseEventKind::ScrollDown), Rect::new(0, 0, 60, 20));
+        assert_eq!(rows(&asked, 60, 20)[0], "step-1");
+    }
+
+    /// What was shown counts, not how far down the window is.
+    #[test]
+    fn another_size_of_the_window_shows_no_end_that_was_not_there() {
+        let text = (0..400).map(|word| format!("word{word:03}")).collect::<Vec<_>>().join(" ");
+        for (width, height) in [(30, 12), (45, 12), (60, 9), (90, 14)] {
+            let mut asked = asks_to_run(&text);
+            let mut seen = rows(&asked, 60, 20).join(" ");
+            let mut is_allowed = false;
+            for step in 0..200 {
+                let (width, height) = if step % 2 == 0 { (width, height) } else { (40, 16) };
+                seen += &rows(&asked, width, height).join(" ");
+                if allows(&mut asked, KeyCode::Char('y')) {
+                    is_allowed = true;
+                    break;
+                }
+                asked.handle_key(key(KeyCode::PageDown));
+            }
+            assert!(is_allowed);
+            assert!((0..400).all(|word| seen.contains(&format!("word{word:03}"))), "{width}x{height}");
+        }
+        // A window that grows until all of it fits has shown all of it.
+        let mut asked = asks_to_run(&steps(60));
+        assert!(!allows(&mut asked, KeyCode::Char('y')));
+        rows(&asked, 60, 80);
+        assert!(allows(&mut asked, KeyCode::Char('y')));
+        // One that is too small to show anything allows nothing.
+        assert!(rows(&asked, 60, 2).join(" ").contains("larger"));
+        assert!(!allows(&mut asked, KeyCode::Char('y')));
+        assert!(denies(&mut asked, KeyCode::Char('n')));
+    }
+
+    #[test]
+    fn hidden_characters_are_marks() {
+        let asked = PromptSurface::new(PendingPrompt::Permission {
+            tool: "run\u{202e}x".into(),
+            preview: "ls\u{200b} \u{1b}[8mrm -rf\u{1b}[0m".into(),
+        });
+        let shown = rows(&asked, 60, 20).join(" ");
+        assert!(shown.contains("run<U+202E>x") && shown.contains("ls<U+200B> \u{241b}[8mrm -rf\u{241b}[0m"), "{shown}");
+        assert!(shown.contains("It has hidden characters."), "{shown}");
     }
 
     fn question() -> PromptSurface {

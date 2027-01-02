@@ -66,6 +66,8 @@ pub struct Interaction {
     pub engine_instance_id: Option<String>,
     pub prompt: PendingPrompt,
     pub asker: Asker,
+    /// Only the start of the text is here: so many bytes, of so many. Nobody allows such a one.
+    shortened: Option<(usize, usize)>,
     /// The raw round-trip, when this client is the one the engine asked.
     responder: Option<Responder>,
     /// Stable identity: no other entry ever has it, and one whose text changes gets another.
@@ -108,6 +110,18 @@ impl Interaction {
 
     pub fn id(&self) -> u64 {
         self.local_id
+    }
+
+    /// Only the start of its text is here.
+    pub fn is_shortened(&self) -> bool {
+        self.shortened.is_some()
+    }
+
+    /// Why nobody can allow it, when only the start of its text is here. A question can be answered all the same.
+    pub fn only_start(&self) -> Option<String> {
+        let (start, all) = self.shortened.filter(|_| !matches!(self.prompt, PendingPrompt::Question { .. }))?;
+        let kb = |bytes: usize| bytes.div_ceil(1024);
+        Some(format!("Only the start of it is here: {} KB of {} KB. It can be denied, but not allowed.", kb(start), kb(all)))
     }
 
     /// The name of its card in the chat. A handle would not do: another engine can use it again.
@@ -361,7 +375,7 @@ impl PendingInteractions {
                         "superseded by a second request with the same handle",
                     );
                 }
-                if existing.prompt != prompt {
+                if existing.shortened.take().is_some() || existing.prompt != prompt {
                     // The announcement had a shorter text. What was shown is not what an answer would allow.
                     existing.prompt = prompt;
                     existing.local_id = self.next_local;
@@ -381,6 +395,7 @@ impl PendingInteractions {
             engine_instance_id,
             prompt,
             asker: Asker::Unknown,
+            shortened: None,
             responder: Some(responder),
             local_id,
             // The raw round-trip carries no sequence and does not go through
@@ -432,6 +447,7 @@ impl PendingInteractions {
             engine_instance_id,
             prompt,
             asker: Asker::of(dto),
+            shortened: shortened(dto),
             responder: None,
             local_id,
             learned_at: at,
@@ -658,6 +674,18 @@ impl PendingInteractions {
     }
 }
 
+/// The sign of the engine that a text in `dto` is cut: what is here of it, and how long it is.
+fn shortened(dto: &PendingRequestDto) -> Option<(usize, usize)> {
+    ["inputPreview", "plan", "question", "toolName"].iter().find_map(|key| {
+        let cut = dto.display.get(key)?;
+        let start = cut.get("text")?.as_str()?.len();
+        let all = cut.get("fullLength").and_then(serde_json::Value::as_u64).map_or(start, |all| all as usize);
+        Some((start, all))
+    })
+}
+
+const ONLY_START_OF_QUESTION: &str = "(Only the start of this question is here.)";
+
 /// Reconstructs the prompt a discovery DTO describes.
 ///
 /// The `display` payload is the engine's own bounded projection, so this
@@ -678,7 +706,10 @@ pub fn prompt_from_dto(dto: &PendingRequestDto) -> Option<PendingPrompt> {
             preview: text("inputPreview").unwrap_or_default(),
         }),
         PendingRequestKind::Question => Some(PendingPrompt::Question {
-            question: text("question")?,
+            question: match shortened(dto) {
+                Some(_) => format!("{ONLY_START_OF_QUESTION}\n{}", text("question")?),
+                None => text("question")?,
+            },
             options: display
                 .get("options")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -1165,7 +1196,7 @@ mod tests {
         let prompt = prompt_from_dto(&dto).expect("a question prompt");
         match prompt {
             PendingPrompt::Question { question, options, .. } => {
-                assert_eq!(question, "Which one?");
+                assert_eq!(question, "(Only the start of this question is here.)\nWhich one?");
                 assert_eq!(options, ["a", "b"]);
             }
             other => panic!("expected a question, got {other:?}"),

@@ -94,9 +94,11 @@ pub enum Choice {
     Later,
 }
 
+pub const REFUSE: &str = "Refuse";
+
 /// The answers of the question, in their order.
 pub const CHOICES: [(Choice, &str); 3] =
-    [(Choice::Once, "Allow once"), (Choice::All, "Allow all from this session"), (Choice::Refuse, "Refuse")];
+    [(Choice::Once, "Allow once"), (Choice::All, "Allow all from this session"), (Choice::Refuse, REFUSE)];
 
 /// The handle without `@`, in lower case as the server compares them.
 pub fn plain_handle(handle: &str) -> Option<String> {
@@ -157,6 +159,11 @@ fn frame_header(handle: &str) -> String {
     )
 }
 
+/// On one line, with a mark for each hidden character and each line break.
+pub fn visible_line(text: &str) -> String {
+    coda_render::text::visible(text).0.replace('\n', "<U+000A>").replace('\t', " ")
+}
+
 const CUT_CHARS: usize = 600;
 const CUT_LINES: usize = 12;
 
@@ -209,21 +216,47 @@ impl Shown {
         pictures.into_iter().chain(self.has_marks.then(|| MARKS.to_owned())).collect()
     }
 
-    /// The question of the card. The text is on one line, so what stands on the next ones is not
-    /// from the other session.
-    pub fn question(&self) -> String {
+    /// The card. `takes_long`: the chat shows a text of each length to its end. Else a long one can only be
+    /// refused there.
+    pub fn card(&self, takes_long: bool) -> Card {
+        let (_, missing) = self.cut();
+        if missing > 0 && takes_long {
+            // Each line of the text has a bar, and nothing else has one. None is broken here: the bridge could not
+            // mask a secret that is in two pieces. It repeats the bar where it begins a new message.
+            let lines: String = self.text.split('\n').map(|line| format!("\n{} {line}", glyphs::RULE_VERTICAL)).collect();
+            let notes: String = self.notes().into_iter().map(|note| format!("\n{note}")).collect();
+            let text = format!("Session {} asks:{lines}{notes}", self.label);
+            return Card { text, can_allow: true };
+        }
+        let text = self.question(true);
+        let can_allow = missing == 0 && (takes_long || text.chars().count() <= QUESTION_CHARS);
+        Card { text: if can_allow { text } else { self.question(false) }, can_allow }
+    }
+
+    /// The text is on one line, so what stands on the next ones is not from the other session.
+    fn question(&self, can_allow: bool) -> String {
         let (text, missing) = self.cut();
         let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut question = format!("Session {} asks: {line}", self.label);
+        if !can_allow {
+            let more = if missing > 0 { format!("{missing} more characters. ") } else { String::new() };
+            question.push_str(&format!("\n({more}You can refuse it here, or allow it at the computer.)"));
+        }
         for note in self.notes() {
             question.push_str(&format!("\n{note}"));
-        }
-        if missing > 0 {
-            question.push_str(&format!("\n({missing} more characters. The terminal shows all of it.)"));
         }
         question
     }
 }
+
+pub struct Card {
+    pub text: String,
+    /// The phone shows all of it, so it can be allowed there.
+    pub can_allow: bool,
+}
+
+/// So much of a question a bridge of before shows.
+const QUESTION_CHARS: usize = 1_000;
 
 /// What became of a message to another session, as the person reads it.
 pub fn delivery(label: &str, state: &str) -> Option<String> {
@@ -275,6 +308,38 @@ mod tests {
         ] {
             assert_eq!(unframed(&text, "s-7f_3.k"), text);
         }
+    }
+
+    fn asked(text: &str, images: usize) -> Shown {
+        let sender = PromptSender { handle: "shop".into(), title: "Shop".into(), is_session: true, approvals_off: false };
+        let image = WireImage { media_type: "image/png".into(), base64: "AAAA".into() };
+        Shown::of(&sender, text, &vec![image; images], false)
+    }
+
+    /// The bridge masks secrets, and finds only a whole one. So no line is broken here, whatever its length.
+    #[test]
+    fn each_line_goes_to_the_chat_whole_behind_one_bar() {
+        let secret = "c2VjcmV0".repeat(60);
+        let text = format!("token {secret} end\n\tshort\n\n{}", "word ".repeat(2_000).trim_end());
+        let card = asked(&text, 1).card(true);
+        assert!(card.can_allow);
+        let bar = glyphs::RULE_VERTICAL;
+        let theirs: String = text.split('\n').map(|line| format!("\n{bar} {line}")).collect();
+        let note = "With 1 image that Coda did not check: image/png 1 KB.";
+        assert_eq!(card.text, format!("Session \"Shop\" (@shop) asks:{theirs}\n{note}"));
+    }
+
+    #[test]
+    fn a_card_that_allows_nothing_says_where_to_allow_it() {
+        for (text, images) in [("fix it".to_owned(), 60), ("line\n".repeat(50), 0), ("line\n".repeat(50), 60)] {
+            let card = asked(&text, images).card(false);
+            assert!(!card.can_allow);
+            // A bridge of before cuts after 1,000 characters.
+            let shown: String = card.text.chars().take(950).collect();
+            assert!(shown.contains("You can refuse it here, or allow it at the computer."), "{shown}");
+        }
+        let card = asked("fix it", 1).card(false);
+        assert!(card.can_allow && !card.text.contains("at the computer"));
     }
 
     #[test]

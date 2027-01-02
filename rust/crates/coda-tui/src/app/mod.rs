@@ -1289,7 +1289,7 @@ impl App {
         // Surfaces draw last and bottom-up, so a detail sits over its list
         // and the whole stack sits over the shell. Rendered as a second
         // pass rather than a tenth parameter on draw_with_pin.
-        for rendered in self.surfaces.render(frame.area(), &self.theme) {
+        for rendered in self.surfaces.render_below(frame.area(), &self.theme, self.restart.is_some()) {
             surface_content = rendered.content;
             draw::draw_surface(frame, &rendered, &self.theme);
         }
@@ -1590,6 +1590,7 @@ impl App {
             }
             SurfaceAction::AnswerSession { key, choice } => self.answer_session(&key, choice),
             SurfaceAction::HoldsLetter => self.prompt_holds_a_letter(),
+            SurfaceAction::NotShownYet => self.dirty = true,
             SurfaceAction::PutPromptAside => self.put_prompt_aside(),
             SurfaceAction::TypedOverSession { key, text, then } => {
                 self.remote_was_typed_over(&key, &text, then).await;

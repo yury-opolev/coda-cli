@@ -382,6 +382,9 @@ impl App {
         if self.remote.shown != self.current_request() {
             return self.answer_has_no_request();
         }
+        if let Some(why) = self.pending.current().and_then(|request| request.only_start()).filter(|_| allowed) {
+            return self.notice(format!("Nothing was approved. {why}"), NoticeLevel::Warning);
+        }
         // A decline sends nothing, so it can carry no images either.
         let images = if allowed { images } else { Vec::new() };
         self.dirty = true;

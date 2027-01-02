@@ -7,6 +7,7 @@
 //! be forgotten.
 
 mod again;
+mod cards;
 mod commands;
 mod gate;
 mod names;
@@ -28,6 +29,7 @@ use super::{image, App};
 use gate::Gate;
 pub(in crate::app) use again::resumes;
 use again::Otherwise;
+use cards::Card;
 pub(in crate::app) use names::named_by;
 use names::Untold;
 use news::News;
@@ -45,7 +47,8 @@ use crate::remote::requests::{label_of, Pass, Verdict};
 use crate::render::{untrusted, untrusted_line};
 use crate::remote::bridge::{self, Computer, Refusal};
 use crate::state::{PendingPrompt, UiEvent};
-use crate::surface::question::QuestionView;
+use crate::surface::prompt::PromptView;
+use crate::surface::session_request::Progress;
 use crate::transcript::NoticeLevel;
 
 const TOOLS_WAIT: Duration = Duration::from_secs(60);
@@ -57,6 +60,8 @@ const PLANS: &str = "plan";
 const BYPASS: &str = "bypassPermissions";
 const NO_PROVIDER: &str = "No provider is connected in this session, so nothing can run. Your text waits until somebody \
                            connects one at the computer, with /login. To take it back, send /stop.";
+/// The whole text of a request follows its start within this.
+const WHOLE_TEXT_WAIT: Duration = Duration::from_secs(3);
 /// A steer that came too early or too late is tried again after this.
 const STEER_AGAIN: Duration = Duration::from_millis(500);
 /// The engine reads the report of a task at once. Without a turn after this, there is none.
@@ -248,6 +253,8 @@ pub(in crate::app) struct Remote {
     /// The outcome of a turn is on its way to the reducer.
     pub(in crate::app) outcome_is_due: bool,
     pub(in crate::app) turns: Turns,
+    /// The request of which only the start is here, and how long its card waits for the rest.
+    rest_is_due: Option<(u64, Instant)>,
     /// The chat was told that nothing can run now.
     is_signed_out_told: bool,
     /// A turn ran at the last look, also one that the engine started by itself.
@@ -277,7 +284,9 @@ pub(in crate::app) struct Remote {
     /// That Enter came.
     has_held_enter: bool,
     /// The question that the person closed, with what they ticked, wrote and attached, by its key.
-    kept: Option<(RequestKey, QuestionView)>,
+    kept: Option<(RequestKey, PromptView)>,
+    /// How far the person read each request of another session whose question closed, by its key.
+    kept_requests: HashMap<String, Progress>,
     /// The request on the screen: that of `state.prompt`. An answer goes to this one or to none.
     pub(in crate::app) shown: Option<RequestKey>,
     /// The person closed the dialog of the engine without an answer.
@@ -342,6 +351,7 @@ impl Default for Remote {
             goal_is_ending: false,
             outcome_is_due: false,
             turns: Turns::default(),
+            rest_is_due: None,
             is_signed_out_told: false,
             was_busy: false,
             model: None,
@@ -359,6 +369,7 @@ impl Default for Remote {
             holds_enter: false,
             has_held_enter: false,
             kept: None,
+            kept_requests: HashMap::new(),
             shown: None,
             is_prompt_aside: false,
             is_called: false,
@@ -461,31 +472,6 @@ fn wire_mode(chosen: &str) -> &'static str {
         "acceptEdits" => "acceptEdits",
         "plan" => PLANS,
         _ => BYPASS,
-    }
-}
-
-fn request_of(prompt: &PendingPrompt) -> (&'static str, Value) {
-    match prompt {
-        PendingPrompt::Permission { tool, preview } => {
-            (server_method::PERMISSION, json!({ "toolName": tool, "inputPreview": preview }))
-        }
-        PendingPrompt::Question { question, options, multi_select, allow_free_text, .. } => (
-            server_method::QUESTION,
-            json!({
-                "question": question, "options": options, "multiSelect": multi_select,
-                "allowFreeText": allow_free_text,
-            }),
-        ),
-        PendingPrompt::PlanApproval { plan } => (server_method::PLAN_APPROVAL, json!({ "plan": plan })),
-    }
-}
-
-/// The decision in `answer`; `None` when it does not fit the request.
-fn decision(prompt: &PendingPrompt, answer: &Value) -> Option<(bool, Option<String>)> {
-    match prompt {
-        PendingPrompt::Permission { .. } => Some((answer.get("allow")?.as_bool()?, None)),
-        PendingPrompt::PlanApproval { .. } => Some((answer.get("approve")?.as_bool()?, None)),
-        PendingPrompt::Question { .. } => Some((true, Some(answer.get("answer")?.as_str()?.to_owned()))),
     }
 }
 
@@ -1166,15 +1152,17 @@ impl App {
         if !matches!(active.phase, Phase::Live { .. }) {
             return;
         }
-        let current = self.pending.current();
+        let waits = self.waits_for_the_rest();
+        let Some(active) = &mut self.remote.active else { return };
+        let current = self.pending.current().filter(|_| !waits);
         let key = current.map(|request| request.card());
         if active.asked != key {
             if let Some(gone) = &active.asked {
                 active.link.resolved(gone);
             }
             if let (Some(key), Some(request)) = (&key, current) {
-                let (method, params) = request_of(&request.prompt);
-                active.link.ask(key, method, params);
+                let card = Card::of(&request.prompt, request.is_shortened(), active.link.takes_long_texts());
+                active.link.ask(key, card.method, card.params);
             }
             active.asked = key;
         }
@@ -1185,12 +1173,30 @@ impl App {
         self.remote_compares_question();
     }
 
+    /// The whole text of a request comes right after its start, so the card waits for it a moment.
+    fn waits_for_the_rest(&mut self) -> bool {
+        let Some(id) = self.pending.current().filter(|request| request.is_shortened()).map(|request| request.id()) else {
+            self.remote.rest_is_due = None;
+            return false;
+        };
+        match self.remote.rest_is_due {
+            Some((known, due)) if known == id => Instant::now() < due,
+            _ => {
+                self.remote.rest_is_due = Some((id, Instant::now() + WHOLE_TEXT_WAIT));
+                self.remote.look_after(WHOLE_TEXT_WAIT);
+                true
+            }
+        }
+    }
+
     async fn take_remote_answer(&mut self, key: &str, answer: &Value) {
         if self.take_session_answer(key, answer) {
             return;
         }
         let Some(request) = self.pending.current().filter(|request| request.card() == key) else { return };
-        let Some((allowed, answer)) = decision(&request.prompt, answer) else { return };
+        let takes_long = self.remote.active.as_ref().is_some_and(|active| active.link.takes_long_texts());
+        let card = Card::of(&request.prompt, request.is_shortened(), takes_long);
+        let Some((allowed, answer)) = card.decision(&request.prompt, answer) else { return };
         // The answer has the form of this request, whatever the screen shows.
         self.state.prompt = Some(request.prompt.clone());
         self.remote.shown = self.current_request();

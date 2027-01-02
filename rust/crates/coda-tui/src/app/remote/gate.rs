@@ -11,7 +11,7 @@ use coda_proto::Event;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::*;
-use crate::remote::requests::{clean, delivery, plain_handle, Choice, Pass, SessionRequests, Shown, CHOICES};
+use crate::remote::requests::{clean, delivery, plain_handle, Choice, Pass, SessionRequests, visible_line, Shown, CHOICES, REFUSE};
 use crate::api::requests::RequestKey;
 use crate::surface::prompt::{PromptSurface, HOLD, PROMPT_KEY};
 use crate::surface::session_request::SessionRequestSurface;
@@ -277,8 +277,10 @@ impl App {
         }
         if let (Some(key), Some(prompt)) = (&key, first) {
             let options = CHOICES.map(|(_, label)| label);
+            let card = shown(prompt).card(active.link.takes_long_texts());
+            let options = if card.can_allow { options.to_vec() } else { vec![REFUSE] };
             let params = json!({
-                "question": shown(prompt).question(), "options": options, "multiSelect": false, "allowFreeText": false,
+                "question": card.text, "options": options, "multiSelect": false, "allowFreeText": false, "isCut": false,
             });
             active.link.ask(key, server_method::QUESTION, params);
         }
@@ -306,19 +308,34 @@ impl App {
         let is_over = top.is_some_and(|open| !waits(open.key()));
         self.cover_questions(top.is_none());
         if is_over {
-            self.surfaces.pop();
+            self.close_question();
             self.dirty = true;
         }
         let next = self.next_question().map(|prompt| (key_of(prompt), shown(prompt)));
         if let (Some((key, shown)), true) = (next, self.surfaces.is_empty() && !is_asked) {
             if is_called || self.keyboard_rests() {
-                self.surfaces.push(Box::new(SessionRequestSurface::new(key, shown)));
+                let kept = self.remote.kept_requests.remove(&key);
+                let mut question = SessionRequestSurface::new(key, shown);
+                kept.into_iter().for_each(|progress| question.goes_on(progress));
+                self.surfaces.push(Box::new(question));
                 self.remote.is_typing = false;
                 self.dirty = true;
             }
         }
         let line = self.line_about_prompt().or_else(|| self.line_about_requests());
         self.dirty |= self.state.hints.set_standing(line);
+    }
+
+    /// Closes the question about a request of another session. While the request waits, it keeps how far the
+    /// person read.
+    fn close_question(&mut self) {
+        let Some(closed) = self.surfaces.pop() else { return };
+        if let Some(open) = closed.as_any().downcast_ref::<SessionRequestSurface>() {
+            self.remote.kept_requests.insert(open.key().to_owned(), open.progress());
+        }
+        let requests = self.remote.active.as_ref().map(|active| &active.requests);
+        let waits = |key: &String| requests.is_some_and(|all| all.iter().any(|one| key_of(one) == *key));
+        self.remote.kept_requests.retain(|key, _| waits(key));
     }
 
     /// The dialog for the decision that the engine waits for. It opens when nobody types. `false`: there is
@@ -334,6 +351,7 @@ impl App {
         if wants_to && self.surfaces.takes_one_more() {
             let view = self.remote.kept.take().filter(|(kept, _)| Some(kept) == key.as_ref()).map(|(_, view)| view);
             let dialog = PromptSurface::for_turn_of(self.asks_for(), prompt, view).of_request(key);
+            let dialog = dialog.has_only_the_start(self.pending.current().and_then(|request| request.only_start()));
             self.cover_questions(true);
             self.surfaces.push(Box::new(dialog));
             self.remote.is_typing = false;
@@ -351,7 +369,8 @@ impl App {
 
     /// Closes the dialog and keeps what the person did in it.
     fn close_prompt(&mut self) {
-        let view = self.surfaces.top_question_mut().cloned();
+        let dialog = self.surfaces.top().and_then(|top| top.as_any().downcast_ref::<PromptSurface>());
+        let view = dialog.and_then(PromptSurface::view);
         self.remote.kept = self.remote.shown.clone().zip(view);
         self.retire_prompt_surface();
     }
@@ -430,7 +449,7 @@ impl App {
             return None;
         }
         let what = match prompt {
-            PendingPrompt::Permission { tool, .. } => format!("asks for permission to use {}", untrusted_line(tool)),
+            PendingPrompt::Permission { tool, .. } => format!("asks for permission to use {}", visible_line(tool)),
             PendingPrompt::Question { .. } => "has a question".to_owned(),
             PendingPrompt::PlanApproval { .. } => "has a plan for you to approve".to_owned(),
         };
@@ -495,13 +514,13 @@ impl App {
     pub(in crate::app) async fn remote_was_typed_over(&mut self, key: &str, text: &str, then: Option<KeyEvent>) {
         let top = self.surfaces.top().and_then(|top| top.as_any().downcast_ref::<SessionRequestSurface>());
         if top.is_some_and(|open| open.key() == key) {
-            self.surfaces.pop();
+            self.close_question();
         } else if key == PROMPT_KEY {
             self.close_prompt();
         }
         // A question of another session never gets what was typed for another window. It comes back later.
         while self.surfaces.top().is_some_and(|top| top.as_any().is::<SessionRequestSurface>()) {
-            self.surfaces.pop();
+            self.close_question();
         }
         self.remote.is_typing = true;
         if self.surfaces.is_empty() {
@@ -570,8 +589,11 @@ impl App {
         };
         // Its card is closed. When the answer is none of the choices, it is asked again.
         active.question = None;
+        let asked = active.requests.iter().find(|prompt| key_of(prompt) == key);
+        let can_allow = asked.is_some_and(|prompt| shown(prompt).card(active.link.takes_long_texts()).can_allow);
         let given = answer.get("answer").and_then(Value::as_str);
-        if let Some((choice, label)) = CHOICES.iter().find(|(_, label)| given == Some(label)) {
+        let chosen = CHOICES.iter().find(|(_, label)| given == Some(label));
+        if let Some((choice, label)) = chosen.filter(|(choice, _)| can_allow || *choice == Choice::Refuse) {
             self.notice(format!("Answered in push-messenger: {label}."), NoticeLevel::Info);
             self.answer_session(key, *choice);
         }

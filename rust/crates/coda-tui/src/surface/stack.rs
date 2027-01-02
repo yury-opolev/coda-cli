@@ -246,42 +246,27 @@ impl SurfaceStack {
     /// scrolls itself, so telling it the wrong height would make it scroll
     /// against one figure while being drawn into another.
     pub fn render(&self, area: Rect, theme: &Theme) -> Vec<RenderedSurface> {
+        self.render_below(area, theme, false)
+    }
+
+    /// The same. `is_covered`: something else is drawn over all of them.
+    pub fn render_below(&self, area: Rect, theme: &Theme, is_covered: bool) -> Vec<RenderedSurface> {
         let top = self.surfaces.len().saturating_sub(1);
         self.surfaces
             .iter()
             .enumerate()
             .map(|(index, surface)| {
                 let placement = surface.placement().resolve(area);
-                let hints = surface.hints();
-
-                // FitContent is sized by the surface's own desired_size rather
-                // than by a percentage of the terminal. The width used to measure
-                // is always the width the surface renders at, so there is no
-                // mismatch between the height computed for sizing and the height
-                // the content is actually drawn into.
-                let (region, content) = if let super::Placement::FitContent { preferred_width } =
-                    placement
-                {
-                    let max_content_w = preferred_width
-                        .min(area.width.saturating_sub(super::chrome::BORDER_COLS * 2))
-                        .max(1);
-                    let size = surface.desired_size(max_content_w, theme);
-                    // Anchored beside the pointer when the surface asks (a
-                    // context menu), centred otherwise. Both size the box the
-                    // same way, so only its position differs.
-                    let region = match surface.anchor() {
-                        Some(anchor) => {
-                            super::chrome::anchored_region(size, &hints, area, anchor)
-                        }
-                        None => super::chrome::fit_content_region(size, &hints, area),
-                    };
-                    let content = super::chrome::content(region, &hints, placement);
-                    (region, content)
-                } else {
-                    let region = super::region_for(placement, area);
-                    let content = super::chrome::content(region, &hints, placement);
-                    (region, content)
-                };
+                let mut hints = surface.hints();
+                let (mut region, mut content) = place(surface.as_ref(), placement, &hints, area, theme);
+                if surface.has_hints_for_its_size() {
+                    // Once without a reader, to know which hints it needs.
+                    surface.is_drawn_over(true);
+                    surface.render(content, theme);
+                    hints = surface.hints();
+                    (region, content) = place(surface.as_ref(), placement, &hints, area, theme);
+                }
+                surface.is_drawn_over(is_covered || index < top);
 
                 // Only the top surface gets a caret: two visible carets would
                 // be worse than none, and the terminal only has one.
@@ -289,18 +274,46 @@ impl SurfaceStack {
                     .then(|| surface.cursor(content, theme))
                     .flatten()
                     .map(|(x, y)| (content.x + x, content.y + y));
-                RenderedSurface {
-                    region,
-                    placement,
-                    content,
-                    title: surface.title(),
-                    hints,
-                    lines: surface.render(content, theme),
-                    cursor,
+                let lines = surface.render(content, theme);
+                if surface.has_hints_for_its_size() {
+                    // This frame can be the one that shows the end.
+                    hints = surface.hints();
                 }
+                RenderedSurface { region, placement, content, title: surface.title(), hints, lines, cursor }
             })
             .collect()
     }
+}
+
+/// The box of a surface, and the part of it that the surface draws.
+fn place(
+    surface: &dyn Surface,
+    placement: super::Placement,
+    hints: &str,
+    area: Rect,
+    theme: &Theme,
+) -> (Rect, Rect) {
+    // FitContent is sized by the surface's own desired_size rather
+    // than by a percentage of the terminal. The width used to measure
+    // is always the width the surface renders at, so there is no
+    // mismatch between the height computed for sizing and the height
+    // the content is actually drawn into.
+    let region = if let super::Placement::FitContent { preferred_width } = placement {
+        let max_content_w = preferred_width
+            .min(area.width.saturating_sub(super::chrome::BORDER_COLS * 2))
+            .max(1);
+        let size = surface.desired_size(max_content_w, theme);
+        // Anchored beside the pointer when the surface asks (a
+        // context menu), centred otherwise. Both size the box the
+        // same way, so only its position differs.
+        match surface.anchor() {
+            Some(anchor) => super::chrome::anchored_region(size, hints, area, anchor),
+            None => super::chrome::fit_content_region(size, hints, area),
+        }
+    } else {
+        super::region_for(placement, area)
+    };
+    (region, super::chrome::content(region, hints, placement))
 }
 
 #[cfg(test)]
