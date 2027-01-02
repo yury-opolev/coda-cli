@@ -281,6 +281,7 @@ in one line. No snapshot has it: show it also when the cursor of `session/getSta
 |---|---|
 | `permissionRuleRefused` | a deny rule refused a call, also one of a subagent or a scheduled run |
 | `permissionRuleInvalid` | once, before the answer to `initialize`: a rule or a settings file cannot be used as it stands |
+| `sessionLost` | another program took the session while it was handed over (not on Windows), and this engine saves nothing any more |
 | `sessionNotLocked` | once: [a session cannot be locked here](#one-session-in-one-engine-rust--sessionlock-capability), so a second engine on it is not noticed |
 
 ### Host system context (Rust) — `session.systemContext` capability
@@ -375,16 +376,22 @@ again with the same session or another one:
 
 ```jsonc
 { "code": -32018,
+  // The command is missing when the id has characters that a shell could take for something else.
   "message": "This session is already open in another window (process 4711, since 08:12). To work on a separate copy, run coda --fork <id>.",
   "data": { "kind": "sessionInUse", "sessionId": "<id>", "processId": 4711, "since": "2027-01-02T07:12:00+00:00" } }
 ```
 
 - **Capability:** `initialize` → `capabilities["session.lock"]` is `{ "supported": true }`. An older engine omits it,
   and does not notice that a session is active elsewhere.
-- **The lock** is one of the operating system, on `<cwd>/.coda/sessions/<sessionId>.lock`, so it ends with the process,
+- **The lock** is one of the operating system, on `<cwd>/.coda/sessions/<sessionId>.coda-lock`, so it ends with the process,
   however that ends. It belongs to the folder and the id together. The text of the file is information only: it names
-  the process for the person, and `processId` and `since` are missing when it cannot be read. A file without a holder
-  blocks nothing, and it is not deleted.
+  the process for the person. `processId` and `since` are missing when it cannot be read, or when that process does not
+  run or is not Coda. A file without a holder blocks nothing, and it is not deleted.
+- **What a project brings under this name** is never written and does not switch the lock off. The engine writes only in
+  a regular file without a second name. It replaces a link, a hard link, a junction and a read-only file, and leaves
+  alone what they point to. A folder that is not empty, or a pipe, is kept as `<sessionId>.coda-lock.<random>.old`. The
+  folders `.coda` and `sessions` may be links, because a person can have moved them: the lock is then where the
+  sessions are, and all ways to them share it.
 - **When it is taken:** before the session is read, and for a new session with its first save.
 - **When it ends:** with the process, when the client closes stdin, with `shutdown`, after a successful
   `session/prepareRestart`, and when the engine goes to another session (`initialize`, `session/fork`). The engine saves
@@ -412,7 +419,8 @@ To replace an engine by another one on the same session, without a moment in whi
 ```
 
 From `session/handOver` until `session/takeBack` the old engine saves nothing and begins no turn. `session/handOver`
-waits up to ten seconds for a turn that is running, and is then refused (`-32603`). The key works once. It is missing when
+waits up to ten seconds for a turn that is running, and is then refused (`-32603`). An engine that does not answer at all
+hangs: end its process, and the session is free. Send `session/takeBack` only when the new engine is gone. The key works once. It is missing when
 the new engine needs none: the session was never saved, or there are no locks.
 
 An older Coda, or an engine on another computer, does not know the lock. Before a client goes on with a session after

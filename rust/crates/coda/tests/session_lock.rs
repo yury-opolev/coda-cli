@@ -320,7 +320,7 @@ async fn a_program_that_outlives_coda_does_not_keep_the_session() {
             engine.shutdown(Duration::from_secs(10)).await.unwrap();
         }
         // On Windows a program that had the handle could not keep the lock, but the file.
-        let deleted = std::fs::remove_file(world.file(&format!("{id}.lock")));
+        let deleted = std::fs::remove_file(world.file(&format!("{id}.coda-lock")));
         let was_running = is_running(child);
         kill(child);
         assert!(was_running, "the test needs a program that goes on");
@@ -335,10 +335,18 @@ async fn without_locks_it_opens_as_before_and_says_so_once() {
     let first = world.window("FIRST").await;
     let id = first.session_id.clone();
     close(first).await;
-    // A folder cannot be locked.
-    let lock = world.file(&format!("{id}.lock"));
-    let _ = std::fs::remove_file(&lock);
-    std::fs::create_dir(&lock).unwrap();
+    let lock = world.file(&format!("{id}.coda-lock"));
+    // Another program keeps the file for itself, or nobody may open it.
+    #[cfg(windows)]
+    let _open = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(&lock).unwrap()
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0)).unwrap();
+    }
     let mut windows = [world.resume(&id).await.unwrap(), world.resume(&id).await.unwrap()];
     for window in &mut windows {
         let params = serde_json::to_value(PromptParams::text("HELLO")).unwrap();
@@ -366,12 +374,45 @@ async fn without_locks_it_opens_as_before_and_says_so_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_project_cannot_make_coda_write_elsewhere_or_switch_the_lock_off() {
+    let world = World::new().await;
+    let mine = world.sandbox.home.path().join("mine.txt");
+    let links: &[fn(&std::path::Path, &std::path::Path)] = &[
+        |target, place| std::fs::hard_link(target, place).unwrap(),
+        #[cfg(unix)]
+        |target, place| std::os::unix::fs::symlink(target, place).unwrap(),
+    ];
+    for link in links {
+        let first = world.window("FIRST").await;
+        let id = first.session_id.clone();
+        close(first).await;
+        std::fs::write(&mine, "MINE").unwrap();
+        let before = std::fs::metadata(&mine).unwrap().permissions();
+        let mut read_only = before.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&mine, read_only).unwrap();
+        let lock = world.file(&format!("{id}.coda-lock"));
+        std::fs::remove_file(&lock).unwrap();
+        link(&mine, &lock);
+
+        let mut window = world.resume(&id).await.unwrap();
+        assert_refusal(&refused(world.resume(&id).await), process_id(&window), &id);
+        prompt(&mut window, "MORE").await;
+        close(window).await;
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "MINE");
+        assert!(std::fs::metadata(&mine).unwrap().permissions().readonly());
+        std::fs::set_permissions(&mine, before).unwrap();
+        std::fs::remove_file(&mine).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_replaced_engine_hands_its_session_over_and_nobody_gets_in_between() {
     let world = World::new().await;
     let mut old = world.window("FIRST").await;
     let id = old.session_id.clone();
     let intent = SessionIntent::Resume(id.clone());
-    let replaces = |old: &Booted| Predecessor { connection: old.connection.clone(), session_id: Some(old.session_id.clone()) };
+    let replaces = |old: &Booted| Predecessor { connection: old.connection.clone(), session_id: Some(old.session_id.clone()), ends: None };
 
     // The replacement fails after the old engine handed over.
     let before = replaces(&old);
@@ -544,6 +585,49 @@ mod windows {
         assert_eq!(again.0.wait_exit(Duration::from_secs(30)), Some(0));
     }
 
+    #[test]
+    fn a_window_whose_engine_hangs_gets_its_session_back() {
+        if std::env::var(HELPER_ENV).is_ok() {
+            return;
+        }
+        let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let world = runtime.block_on(World::new());
+        let window = Window::open(&world, "");
+        window.shows("ready");
+        window.says("MY-FIRST");
+        window.shows("FIXTURE-REPLY");
+        let mine = world.files().into_iter().find_map(|name| name.strip_suffix(".json").map(str::to_owned)).unwrap();
+        wait_for(&world, &mine, "MY-FIRST");
+        let engine = holder(&world, &mine).unwrap().as_u64().unwrap() as u32;
+        suspend(engine);
+        window.says(&format!("/resume {mine}"));
+        let text = window.shows("The engine of this window did not answer, so Coda ended it.");
+        assert!(text.contains(&format!("Resumed session {mine}.")), "{text}");
+        assert!(!is_running(engine));
+        window.says("MY-SECOND");
+        wait_for(&world, &mine, "MY-SECOND");
+        window.says("/exit");
+        assert_eq!(window.0.wait_exit(Duration::from_secs(30)), Some(0));
+    }
+
+    /// The process does nothing any more, and is there.
+    fn suspend(process: u32) {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
+        #[link(name = "ntdll", kind = "raw-dylib")]
+        unsafe extern "system" {
+            fn NtSuspendProcess(process: HANDLE) -> i32;
+        }
+        // SAFETY: the handle is checked, used for this one call, and closed.
+        unsafe {
+            let handle = OpenProcess(PROCESS_SUSPEND_RESUME, 0, process);
+            assert!(!handle.is_null());
+            assert_eq!(NtSuspendProcess(handle), 0);
+            CloseHandle(handle);
+        }
+    }
+
     fn wait_for(world: &World, id: &str, text: &str) {
         let deadline = Instant::now() + TIMEOUT;
         while !world.text(id).contains(text) {
@@ -554,7 +638,7 @@ mod windows {
     }
 
     fn holder(world: &World, id: &str) -> Option<Value> {
-        let text = std::fs::read_to_string(world.file(&format!("{id}.lock"))).ok()?;
+        let text = std::fs::read_to_string(world.file(&format!("{id}.coda-lock"))).ok()?;
         serde_json::from_str::<Value>(&text).ok()?.get("processId").cloned()
     }
 }

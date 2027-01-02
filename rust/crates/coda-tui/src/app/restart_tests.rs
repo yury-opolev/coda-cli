@@ -560,6 +560,83 @@ async fn the_present_engine_goes_on_with_its_session_when_no_new_one_came() {
     }
 }
 
+/// Until the replacement is gone it may write, and then both would.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_present_engine_takes_its_session_back_only_when_the_replacement_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = dir.path().join("held.bin");
+    let mut harness = harness();
+    let calls = Arc::clone(&harness.calls);
+    let app = &mut harness.app;
+    let mut events = app.restarts.take_events();
+    app.shutdown_grace = Duration::from_millis(1500);
+    app.restart_boot = succeeding_booter(holding(&held), Arc::new(Mutex::new(None)));
+    assert!(app.start_restart(RestartKind::Reload, "s1".into()));
+    wait_until_held(&held).await;
+    app.auth.hold_booting_for_test(tokio::spawn(std::future::pending::<()>()));
+    drive_to_finish(app, &mut events, Duration::from_secs(30)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !calls.lock().unwrap().iter().any(|call| call == "session/takeBack") {
+        assert!(tokio::time::Instant::now() < deadline, "the session was not taken back");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(std::fs::File::open(&held).is_ok(), "the replacement still ran");
+}
+
+/// A window never locks itself out: an engine of its own that hangs is ended, and the restart goes on.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_window_ends_its_own_engine_when_that_does_not_answer() {
+    for comes in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let held = dir.path().join("held.bin");
+        let mut harness = harness();
+        let app = &mut harness.app;
+        let mut events = app.restarts.take_events();
+        let (engine, _inbound) = coda_client::Engine::spawn(holding(&held)).unwrap();
+        app.owned_engine = Some(engine);
+        wait_until_held(&held).await;
+        let file = held.clone();
+        app.restart_boot = Arc::new(move |_, _, _, _, old| {
+            let file = file.clone();
+            async move {
+                assert!(old.ends_if_ours().await, "it is the engine of this window");
+                assert!(std::fs::File::open(&file).is_ok(), "it is gone before the new one goes on");
+                if comes { Ok(fake_booted(sleeping(), true).await.0) } else { Err(BootError::NoSessions) }
+            }
+            .boxed()
+        });
+        assert!(app.start_restart(RestartKind::Resume, "s1".into()));
+        drive_to_finish(app, &mut events, Duration::from_secs(30)).await;
+        assert_eq!(app.engine_connected, comes, "the loop does not read the one that is gone");
+        let said = notices(app).join("\n");
+        assert!(said.contains("The engine of this window did not answer, so Coda ended it."), "{said}");
+        assert_eq!(said.contains("run /resume s1 to start one"), !comes, "{said}");
+        assert!(!said.contains("keeps running"), "{said}");
+    }
+}
+
+/// With an engine that somebody else started, the window can only say what is the matter.
+#[tokio::test]
+async fn an_engine_of_somebody_else_is_not_ended() {
+    let mut harness = harness();
+    let app = &mut harness.app;
+    let mut events = app.restarts.take_events();
+    app.restart_boot = Arc::new(|_, _, _, _, old| {
+        async move {
+            assert!(!old.ends_if_ours().await);
+            Err(BootError::NoAnswer)
+        }
+        .boxed()
+    });
+    assert!(app.start_restart(RestartKind::Resume, "s1".into()));
+    drive_to_finish(app, &mut events, Duration::from_secs(5)).await;
+    let said = notices(app).join("\n");
+    assert!(said.contains("the engine of this window does not answer, and it has the session"), "{said}");
+    assert!(app.engine_connected);
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn a_sign_in_started_during_the_boot_discards_the_replacement() {

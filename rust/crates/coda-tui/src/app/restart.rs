@@ -90,6 +90,8 @@ pub(in crate::app) struct Restart {
     /// Taken by the first cancel, so a cancel is sent once and "was a cancel
     /// asked for" is simply whether it is gone.
     cancel: Option<oneshot::Sender<()>>,
+    /// The engine before hung and was ended.
+    has_ended_one: bool,
     pub(in crate::app) handle: tokio::task::JoinHandle<()>,
     /// Set by the task as it sends its outcome. A task that has ended
     /// without setting it never will, and nothing else would end the modal.
@@ -102,6 +104,8 @@ pub(in crate::app) struct Restart {
 /// What the restart task reports.
 pub(crate) enum RestartEvent {
     Phase { generation: u64, status: Status },
+    /// The present engine hangs. It says whether it was ended.
+    Hangs { generation: u64, ended: oneshot::Sender<bool> },
     Finished { generation: u64, result: Result<Box<Replacement>, BootError> },
 }
 
@@ -361,7 +365,7 @@ impl App {
         let reported = Arc::new(AtomicBool::new(false));
         let handle = tokio::spawn(run(Job {
             boot: Arc::clone(&self.restart_boot),
-            old: self.as_predecessor(),
+            old: Predecessor { ends: Some(self.ends_when_hanging(generation)), ..self.as_predecessor() },
             command: self.engine_command.clone(),
             kind,
             session_id: session_id.clone(),
@@ -377,6 +381,7 @@ impl App {
             session_id,
             progress: Progress::new(kind.title(), boot::PHASE_STARTING),
             cancel: Some(cancel),
+            has_ended_one: false,
             handle,
             reported,
             generation,
@@ -402,6 +407,26 @@ impl App {
                 }
                 self.dirty = true;
             }
+            RestartEvent::Hangs { generation, ended } => {
+                let is_current = current == Some(generation);
+                let Some(engine) = self.owned_engine.take_if(|_| is_current) else {
+                    let _ = ended.send(false);
+                    return;
+                };
+                if let Some(restart) = &mut self.restart {
+                    restart.has_ended_one = true;
+                }
+                // First: the loop takes the end of a connected engine for the end of everything.
+                let instance = self.view.engine_instance_id().map(str::to_string);
+                self.pending.decline_live(instance.as_deref());
+                self.pending.clear();
+                self.set_engine_connected(false);
+                self.retiring.push(tokio::spawn(async move {
+                    let _ = engine.shutdown(Duration::ZERO).await;
+                    let _ = ended.send(true);
+                }));
+                self.dirty = true;
+            }
             RestartEvent::Finished { generation, result } if current != Some(generation) => {
                 if let Ok(replacement) = result {
                     self.retire_engine(replacement.booted.engine, Duration::ZERO);
@@ -424,6 +449,9 @@ impl App {
                     Err(BootError::Stopped(reason)) => self.report_stopped(restart.kind, reason),
                     Err(_) if cancelled => self.report_stopped(restart.kind, StopReason::Cancelled),
                     Err(error) => self.report_restart_failure(restart.kind, error),
+                }
+                if restart.has_ended_one {
+                    self.notice("The engine of this window did not answer, so Coda ended it.", NoticeLevel::Warning);
                 }
             }
         }
@@ -493,25 +521,48 @@ impl App {
     }
 
     fn as_predecessor(&self) -> Predecessor {
-        Predecessor { connection: self.connection.clone(), session_id: self.state.session_id.clone() }
+        Predecessor { connection: self.connection.clone(), session_id: self.state.session_id.clone(), ends: None }
+    }
+
+    /// Only the loop has the engine.
+    fn ends_when_hanging(&self, generation: u64) -> boot::Ends {
+        let tx = self.restarts.tx.clone();
+        Arc::new(move || {
+            let (ended, answer) = oneshot::channel();
+            let _ = tx.send(RestartEvent::Hangs { generation, ended });
+            async move { answer.await.unwrap_or(false) }.boxed()
+        })
+    }
+
+    /// What the person has now, when no new engine came.
+    fn what_goes_on(&self) -> String {
+        if self.engine_connected {
+            return KEEPS_RUNNING.to_owned();
+        }
+        let id = coda_render::text::sanitize(self.state.session_id.as_deref().unwrap_or_default());
+        format!("This window has no engine now; run /resume {id} to start one.")
     }
 
     /// A replacement that is not adopted. The present engine goes on with the session it may have handed over.
     fn retire_replacement(&mut self, engine: coda_client::Engine) {
-        self.retire_engine(engine, self.shutdown_grace);
-        let old = self.as_predecessor();
-        tokio::spawn(async move { old.takes_back().await });
+        let (old, grace) = (self.as_predecessor(), self.shutdown_grace);
+        self.retiring.push(tokio::spawn(async move {
+            // Until it is gone, both could write.
+            let _ = engine.shutdown(grace).await;
+            old.takes_back().await;
+        }));
     }
 
     fn report_stopped(&mut self, kind: RestartKind, reason: StopReason) {
+        let goes_on = self.what_goes_on();
         match reason {
             StopReason::Cancelled => {
-                self.notice(format!("{} {KEEPS_RUNNING}", kind.cancelled()), NoticeLevel::Info)
+                self.notice(format!("{} {goes_on}", kind.cancelled()), NoticeLevel::Info)
             }
             StopReason::TimedOut(bound) => self.notice(
                 format!(
                     "The new engine did not finish starting within {}, so it was stopped. \
-                     {KEEPS_RUNNING}",
+                     {goes_on}",
                     seconds(bound)
                 ),
                 NoticeLevel::Error,
@@ -520,6 +571,7 @@ impl App {
     }
 
     fn report_restart_failure(&mut self, kind: RestartKind, error: BootError) {
+        let goes_on = self.what_goes_on();
         let reason = error.to_string();
         let reason = untrusted_line(reason.trim_end_matches('.'));
         let text = match (kind, &error) {
@@ -530,10 +582,10 @@ impl App {
                     .to_string()
             }
             (RestartKind::Reload, _) => {
-                format!("Could not restart the engine: {reason}. {KEEPS_RUNNING}")
+                format!("Could not restart the engine: {reason}. {goes_on}")
             }
             (RestartKind::Resume, _) => {
-                format!("Could not resume the session: {reason}. {KEEPS_RUNNING}")
+                format!("Could not resume the session: {reason}. {goes_on}")
             }
         };
         self.notice(text, NoticeLevel::Error);

@@ -539,9 +539,13 @@ This holds for `coda --resume`, `coda --continue` (Coda takes no older session i
 `coda serve`. New sessions, forks and the list of the sessions are always free, and so are other sessions of the same
 folder. A session that was closed a moment ago is free within about three seconds, also after a crash.
 
-If Coda says that a session is open and there is no window with it, end the process with the number in the message: in
-the Task Manager on Windows, or with `kill <number>` elsewhere. Do not delete the `.lock` file for that: without a
-process it blocks nothing, and with one the deletion is refused (Windows) or lets a second window in (other systems).
+If Coda says that a session is open and there is no window with it, look up the number in the message in the Task Manager
+(Windows) or with `ps -p <number>`, check that the process is Coda, and end it. Do not delete the `.coda-lock` file for
+that: without a process it blocks nothing, and with one the deletion is refused (Windows) or lets a second window in
+(other systems).
+
+The number is missing when Coda is not sure that it is right. When the engine of a window hangs, `/resume <id>` in that
+window ends it after some seconds and starts a new one.
 
 Where the file system has no locks, Coda opens the session as before and tells you once. An older Coda and another
 computer do not know the lock: do not use the same session there at the same time.
@@ -1570,7 +1574,7 @@ project files if they exist (it never writes to them).
 | Project settings | `<project>/.coda/settings.json` | overrides user settings. Of its permission rules only `deny` counts |
 | Credentials | `~/.coda/credentials/` | DPAPI-encrypted (Windows) / AES-GCM (other OS) |
 | Session transcripts | `<project>/.coda/sessions/<id>.json` | for `/resume` |
-| Session locks | `<project>/.coda/sessions/<id>.lock` | Rust only: [one window for each session](#a-session-is-open-in-one-window-only). The file stays, and means nothing without a process that holds it |
+| Session locks | `<project>/.coda/sessions/<id>.coda-lock` | Rust only: [one window for each session](#a-session-is-open-in-one-window-only). The file stays, and means nothing without a process that holds it |
 | Scheduled tasks | `<project>/.coda/scheduled_tasks.json` | C# engine only: persisted definitions, resume on next startup. The Rust engine keeps schedules **in memory only** and writes nothing here. |
 | Plugins | `~/.coda/`, `<project>/.coda/plugins/` | |
 | Skills | `~/.coda/skills/`, `<project>/.coda/skills/` (+ read-only `~/.claude/skills/`) | `SKILL.md` per skill |

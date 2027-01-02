@@ -19,6 +19,9 @@ const NOT_LOCKED: &str = "Coda cannot lock this session here, so it cannot notic
                           window. Use it in one window only: otherwise the older one overwrites the work of the \
                           newer one.";
 
+const LOST: &str = "Another program took this session, so nothing more is saved here. Close this window, or load \
+                    the session again with /resume.";
+
 enum Hold {
     /// A new session that was not written yet.
     NotYet,
@@ -99,7 +102,7 @@ impl SessionLease {
         }
         let lock = match SessionLock::try_take(&self.working_dir, session, active.since, None) {
             Ok(lock) => Some(lock),
-            Err(NotLocked::InUse(holder)) => return Err(std::io::Error::other(holder.refusal(session))),
+            Err(NotLocked::InUse(holder)) => return Err(std::io::Error::other(holder.checked().refusal(session))),
             Err(NotLocked::Unavailable(error)) => {
                 tracing::warn!(%error, "cannot lock the session");
                 None
@@ -120,9 +123,20 @@ impl SessionLease {
         let mut active = self.active();
         let (Hold::Held(lock) | Hold::Offered(lock)) = &mut active.hold else { return Ok(None) };
         let mut lock = lock.take();
-        let key = lock.as_mut().map(SessionLock::offer).transpose();
-        active.hold = if key.is_ok() { Hold::Offered(lock) } else { Hold::Held(lock) };
-        key
+        match lock.as_mut().map(SessionLock::offer).transpose() {
+            Ok(key) => {
+                active.hold = Hold::Offered(lock);
+                Ok(key)
+            }
+            Err(failed) => {
+                active.hold = if failed.is_lost { Hold::Gone } else { Hold::Held(lock) };
+                drop(active);
+                if failed.is_lost {
+                    self.sink.emit(AgentEvent::Notice { kind: "sessionLost".into(), message: LOST.into() });
+                }
+                Err(failed.error)
+            }
+        }
     }
 
     pub fn is_offered(&self) -> bool {

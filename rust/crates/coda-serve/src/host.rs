@@ -21443,7 +21443,7 @@ mod tests {
                 assert_eq!(error.code, RpcError::session_not_found().code);
             }
             assert!(is_free(dir.path(), "broken"));
-            assert!(!sessions.join("nothing.lock").exists());
+            assert!(!sessions.join("nothing.coda-lock").exists());
             assert!(!is_free(dir.path(), &id), "the engine keeps the session that it has");
             prompt(&first, "more").await.unwrap();
 

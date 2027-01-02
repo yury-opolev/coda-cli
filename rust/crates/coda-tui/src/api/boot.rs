@@ -46,6 +46,8 @@ pub enum BootError {
     NotFound(String),
     /// Another engine has the session active. The text is the engine's own.
     InUse(String),
+    /// The engine that is to be replaced has the session and hangs, and it is not for this client to end it.
+    NoAnswer,
     /// `--resume`/`--fork` was asked for and this workspace has no sessions.
     ///
     /// Deliberately *not* raised for `--continue`: "carry on from where I
@@ -139,6 +141,9 @@ impl std::fmt::Display for BootError {
                 "No session '{}' in this directory.",
                 coda_render::text::sanitize(id)
             ),
+            BootError::NoAnswer => {
+                write!(f, "the engine of this window does not answer, and it has the session")
+            }
             BootError::InUse(text) => write!(f, "{}", coda_render::text::sanitize(text)),
             BootError::NoSessions => write!(f, "No sessions in this directory yet."),
             BootError::Rpc(error) => write!(f, "the engine rejected the handshake: {error}"),
@@ -180,17 +185,31 @@ pub struct Booted {
 pub struct Predecessor {
     pub connection: Connection,
     pub session_id: Option<String>,
+    /// Ends it when it hangs, if it belongs to this client. `false`: it does not.
+    pub ends: Option<Ends>,
 }
 
+pub type Ends = std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
+
 impl Predecessor {
-    /// The key for `initialize`. One that does not answer, or does not know sessions that are active only once,
-    /// gives none: then the new engine finds out by itself whether the session is free.
-    async fn hands_over(&self) -> Result<Option<String>, ClientError> {
+    /// The key for `initialize`. One that is gone, or does not know sessions that are active only once, gives
+    /// none: then the new engine finds out by itself whether the session is free. One that hangs would keep the
+    /// session for ever, and the person would be locked out by the own window.
+    async fn hands_over(&self) -> Result<Option<String>, BootError> {
         let asked = self.connection.request(method::HAND_OVER, None);
         match tokio::time::timeout(HAND_OVER_WAIT, asked).await {
             Ok(Ok(answer)) => Ok(answer["key"].as_str().map(str::to_owned)),
-            Ok(Err(error @ ClientError::Rpc(_))) if !is_unknown(&error) => Err(error),
-            _ => Ok(None),
+            Ok(Err(error @ ClientError::Rpc(_))) if !is_unknown(&error) => Err(BootError::Rpc(error)),
+            Ok(Err(_)) => Ok(None),
+            Err(_) if self.ends_if_ours().await => Ok(None),
+            Err(_) => Err(BootError::NoAnswer),
+        }
+    }
+
+    pub async fn ends_if_ours(&self) -> bool {
+        match &self.ends {
+            Some(ends) => ends().await,
+            None => false,
         }
     }
 
@@ -261,7 +280,7 @@ pub async fn boot_replacing(
                 (Some(old), SessionIntent::Resume(id)) if old.session_id.as_ref() == Some(id) => {
                     // Its answer means that the new engine is up. Only then the old one has to stand back.
                     connection.request(method::GET_STATE, None).await.map_err(BootError::Rpc)?;
-                    old.hands_over().await.map_err(BootError::Rpc)?
+                    old.hands_over().await?
                 }
                 _ => None,
             };
