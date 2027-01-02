@@ -122,7 +122,7 @@ async fn a_request_of_which_only_the_start_is_here_is_never_allowed() {
         chat.steps().await;
         let shown = chat.dialog().unwrap_or_else(|| panic!("no dialog: {who} {kind}")).split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(shown.contains("It can be denied, but not allowed."), "{kind} {shown}");
-        // No card, because a phone could allow it, but a line.
+        // No card yet: the whole text comes at once as a rule.
         assert!(chat.hears().await.cards.is_empty());
         for key in if who { [KeyCode::Down, KeyCode::Enter] } else { [KeyCode::Char('y'), KeyCode::Enter] } {
             chat.decides(key).await;
@@ -152,31 +152,6 @@ async fn a_request_of_which_only_the_start_is_here_can_be_denied() {
     chat.decides(KeyCode::Char('n')).await;
     assert!(chat.harness.app.state.prompt.is_none());
     assert_eq!(chat.engine_was_asked("session/resolveRequest")[0]["outcome"]["allow"], false);
-}
-
-#[tokio::test]
-async fn the_chat_is_told_once_when_a_request_cannot_be_allowed_there() {
-    let mut chat = live("default").await;
-    announces(&mut chat, "permission", "inputPreview");
-    chat.steps().await;
-    chat.silent().await;
-    chat.harness.app.remote.short_since = Some((chat.harness.app.pending.current().unwrap().id(), Instant::now(), false));
-    chat.harness.app.remote_step().await;
-    let note = chat.expect("attach/note").await["text"].as_str().unwrap().to_owned();
-    assert!(note.contains("run_command") && note.contains("at the computer"), "{note}");
-    chat.harness.app.remote_step().await;
-    chat.silent().await;
-}
-
-#[tokio::test]
-async fn the_chat_gets_the_whole_text_with_marks_for_hidden_characters() {
-    let mut chat = live("default").await;
-    let long = turned("ls^") + &"x".repeat(10_000);
-    let _wire = asks(&mut chat, PERMISSION, json!({ "toolName": turned("run^"), "inputPreview": long, "requestId": "r1" }));
-    chat.steps().await;
-    let (card, _) = chat.hears().await.cards.pop().expect("a card");
-    assert_eq!(card["inputPreview"], format!("ls<U+202E>{}", "x".repeat(10_000)));
-    assert_eq!(card["toolName"], "run<U+202E>");
 }
 
 /// An engine gives its tasks the same numbers as the one before.

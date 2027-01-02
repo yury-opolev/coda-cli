@@ -94,9 +94,11 @@ pub enum Choice {
     Later,
 }
 
+pub const REFUSE: &str = "Refuse";
+
 /// The answers of the question, in their order.
 pub const CHOICES: [(Choice, &str); 3] =
-    [(Choice::Once, "Allow once"), (Choice::All, "Allow all from this session"), (Choice::Refuse, "Refuse")];
+    [(Choice::Once, "Allow once"), (Choice::All, "Allow all from this session"), (Choice::Refuse, REFUSE)];
 
 /// The handle without `@`, in lower case as the server compares them.
 pub fn plain_handle(handle: &str) -> Option<String> {
@@ -214,21 +216,45 @@ impl Shown {
         pictures.into_iter().chain(self.has_marks.then(|| MARKS.to_owned())).collect()
     }
 
-    /// The question of the card. The text is on one line, so what stands on the next ones is not
-    /// from the other session.
-    pub fn question(&self) -> String {
+    /// The card. `takes_long`: the chat shows a text of each length to its end. Else a long one can only be
+    /// refused there.
+    pub fn card(&self, takes_long: bool) -> Card {
+        let (_, missing) = self.cut();
+        if missing > 0 && takes_long {
+            // Each line of the text has a bar, and nothing else has one.
+            let lines = self.text.split('\n').map(|line| format!("\n{} {line}", glyphs::RULE_VERTICAL));
+            let notes = self.notes().into_iter().map(|note| format!("\n{note}"));
+            let text = format!("Session {} asks:{}{}", self.label, lines.collect::<String>(), notes.collect::<String>());
+            return Card { text, can_allow: true };
+        }
+        let text = self.question();
+        let can_allow = missing == 0 && (takes_long || text.chars().count() <= QUESTION_CHARS);
+        Card { text, can_allow }
+    }
+
+    /// The text is on one line, so what stands on the next ones is not from the other session.
+    fn question(&self) -> String {
         let (text, missing) = self.cut();
         let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut question = format!("Session {} asks: {line}", self.label);
+        if missing > 0 {
+            question.push_str(&format!("\n({missing} more characters. You can refuse it here, or allow it at the computer.)"));
+        }
         for note in self.notes() {
             question.push_str(&format!("\n{note}"));
-        }
-        if missing > 0 {
-            question.push_str(&format!("\n({missing} more characters. The terminal shows all of it.)"));
         }
         question
     }
 }
+
+pub struct Card {
+    pub text: String,
+    /// The phone shows all of it, so it can be allowed there.
+    pub can_allow: bool,
+}
+
+/// So much of a question a bridge of before shows.
+const QUESTION_CHARS: usize = 1_000;
 
 /// What became of a message to another session, as the person reads it.
 pub fn delivery(label: &str, state: &str) -> Option<String> {

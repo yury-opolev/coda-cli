@@ -8,7 +8,7 @@ use std::cell::Cell;
 
 /// A row, and the place in the text where it ends. A place counts the characters that are no spaces, and the
 /// ends of lines: each way to wrap the text has the same ones.
-pub(super) struct Row {
+pub struct Row {
     pub line: Line<'static>,
     pub end: usize,
 }
@@ -35,17 +35,19 @@ pub(super) fn end_of(text: &str) -> usize {
     text.chars().filter(|c| !" \t\n".contains(*c)).count() + text.split('\n').count()
 }
 
-#[derive(Default)]
-pub(super) struct Reading {
+#[derive(Default, Clone)]
+pub struct Reading {
     /// The first row that is shown. A page puts it back when there are no more rows.
     scroll: Cell<usize>,
     /// The rows of the last page.
     room: Cell<usize>,
     /// All before this place was on the screen.
     seen: Cell<usize>,
+    /// Something else is drawn over it, so nobody reads it now.
+    is_covered: Cell<bool>,
 }
 
-pub(super) struct Page {
+pub struct Page {
     pub lines: Vec<Line<'static>>,
     pub above: usize,
     pub below: usize,
@@ -66,8 +68,18 @@ impl Reading {
         Page { lines: shown.into_iter().map(|row| row.line).collect(), above, below }
     }
 
+    pub fn covered(&self, is_covered: bool) {
+        self.is_covered.set(is_covered);
+    }
+
+    pub fn is_covered(&self) -> bool {
+        self.is_covered.get()
+    }
+
     pub fn saw(&self, end: usize) {
-        self.seen.set(self.seen.get().max(end));
+        if !self.is_covered.get() {
+            self.seen.set(self.seen.get().max(end));
+        }
     }
 
     pub fn has_seen(&self, end: usize) -> bool {
@@ -77,6 +89,11 @@ impl Reading {
     pub fn scroll_by(&self, rows: usize, down: bool) {
         let (from, rows) = (self.scroll.get(), rows.min(self.room.get().max(1)));
         self.scroll.set(if down { from.saturating_add(rows) } else { from.saturating_sub(rows) });
+    }
+
+    /// The last row of a page is the first one of the next.
+    pub fn turn_page(&self, down: bool) {
+        self.scroll_by(self.room.get().saturating_sub(1).max(1), down);
     }
 
     pub fn to_the_start(&self) {

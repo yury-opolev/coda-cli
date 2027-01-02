@@ -23,6 +23,7 @@ fn turned(text: &str) -> String {
 
 mod approvals;
 mod idle;
+mod long_texts;
 mod same_request;
 
 /// What the bridge heard.
@@ -996,12 +997,6 @@ async fn a_long_text_is_cut_and_says_how_to_see_all_of_it() {
     let text = (0..200).map(|line| format!("line {line} of the task")).collect::<Vec<_>>().join("\n");
     let mut chat = live(YOLO).await;
     let _first = chat.gets("p1", &framed(&text), shop(false)).await;
-    let (card, _open) = chat.hears().await.cards.pop().unwrap();
-    let question = card["question"].as_str().unwrap();
-    assert!(question.chars().count() < 1_000, "{question}");
-    let hint = question.lines().last().unwrap();
-    assert!(hint.starts_with("(") && hint.contains("more characters. The terminal shows all of it."), "{hint}");
-
     let cut = chat.question().unwrap();
     assert!(cut.contains("line 3 ") && !cut.contains("line 199"), "{cut}");
     assert!(cut.contains("more characters: press v to see all of it."), "{cut}");

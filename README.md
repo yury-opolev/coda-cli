@@ -561,12 +561,14 @@ You need a push-messenger server that has computers turned on, and its program `
   places when the turn ends. You can go on meanwhile: write the next message, use commands, or quit with `Ctrl+C` twice.
   A line above the message box tells of the question, and `Ctrl+O` opens it, also with text in the box.
 - **You can allow only what you saw to the end.** When a command or a plan is longer than the window, a line says how
-  many rows are hidden. `PgDn`, `PgUp`, the arrows and the mouse wheel scroll. Before the last row was on the screen,
-  `y` and `Enter` approve nothing and say why. `n` and `Esc` deny at once. Hidden characters, and those that change the
-  direction of the text, are shown as marks, such as `<U+202E>`. When only the start of a very long request has
-  reached Coda, you can deny it, but not allow it. This holds without `/remote-control` too.
-- **The chat gets the whole text of an approval,** with the same marks. How much of it a card shows is up to
-  `push-agent-bridge`: version 0.1.26 and older end it after 4,000 characters.
+  many rows are hidden. `PgDn` and `PgUp` turn the page, and so does `Space` while rows are below. The arrows and the
+  mouse wheel scroll. Before the last row was on the screen, `y` and `Enter` approve nothing and say why. `n` and `Esc`
+  deny at once. When the dialog closes because you type, it opens again at the same place. Hidden characters, and those
+  that change the direction of the text, are shown as marks, such as `<U+202E>`. When only the start of a very long
+  request has reached Coda, you can deny it, but not allow it. This holds without `/remote-control` too.
+- **The same on the phone.** The chat shows a long text to its end, and the card that allows it comes below. This needs
+  `push-agent-bridge` 0.1.27. With an older one, a card for a command or a plan of more than 3,800 characters, or for a
+  longer request of another session, can only refuse. Allow it at the computer then.
 - **While no provider is connected,** for example after `/logout`, a text from the phone waits, and the chat says so.
   It runs when you connect one with `/login`. `/stop` in the chat takes it back.
 - **Text from the phone is text for the model.** A `/` or a `!` at its start does nothing here, and

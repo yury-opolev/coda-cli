@@ -20,6 +20,8 @@ pub(super) struct Approval {
     end: usize,
     /// The last frame showed a part of the text.
     is_long: Cell<bool>,
+    /// Rows are below the last one of the window.
+    has_more: Cell<bool>,
     /// The window has no room for the text.
     is_tiny: Cell<bool>,
     /// The person tried to allow it too early.
@@ -42,6 +44,7 @@ impl Approval {
             only_start: None,
             reading: Reading::default(),
             is_long: Cell::new(false),
+            has_more: Cell::new(false),
             is_tiny: Cell::new(false),
             is_refused: Cell::new(false),
         })
@@ -62,11 +65,38 @@ impl Approval {
         allows
     }
 
+    /// The last frame showed a part of it, and its end was not shown yet.
+    pub fn hides_the_end(&self) -> bool {
+        self.is_long.get() && !self.reading.has_seen(self.end)
+    }
+
+    /// Space turns the page then, and is no typing.
+    pub fn has_more(&self) -> bool {
+        self.has_more.get()
+    }
+
     /// `false`: all of it is on the screen.
     pub fn scroll_by(&self, rows: usize, down: bool) -> bool {
         self.is_refused.set(false);
         self.reading.scroll_by(rows, down);
         self.is_long.get()
+    }
+
+    pub fn turn_page(&self, down: bool) {
+        self.is_refused.set(false);
+        self.reading.turn_page(down);
+    }
+
+    pub fn covered(&self, is_covered: bool) {
+        self.reading.covered(is_covered);
+    }
+
+    pub fn reading(&self) -> Reading {
+        self.reading.clone()
+    }
+
+    pub fn goes_on(&mut self, reading: Reading) {
+        self.reading = reading;
     }
 
     fn notes(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
@@ -94,6 +124,7 @@ impl Approval {
         }
         let end_of_text = self.end - 1;
         self.is_tiny.set(false);
+        self.has_more.set(false);
         self.is_long.set(rows.len() + notes.len() > height);
         if !self.is_long.get() {
             self.reading.saw(self.end);
@@ -121,6 +152,7 @@ impl Approval {
         if ends.last().is_some_and(|last| *last == end_of_text && self.reading.has_seen(*last)) {
             self.reading.saw(self.end);
         }
+        self.has_more.set(page.below > 0);
         let hidden = ends.iter().filter(|end| !self.reading.has_seen(**end)).count();
         let status = note(&status(page.above, page.below, (hidden > 0).then_some(hidden), self.is_refused.get()));
         page.lines.into_iter().chain(notes).chain(status).collect()
@@ -129,7 +161,8 @@ impl Approval {
 
 /// Where the window stands in the text, and what the person can do. `hidden`: so many rows were not shown yet.
 fn status(above: usize, below: usize, hidden: Option<usize>, is_refused: bool) -> String {
-    let place = format!("{above} rows above, {below} rows below. PgDn and PgUp scroll.");
+    let space = if below > 0 { "Space, " } else { "" };
+    let place = format!("{above} rows above, {below} rows below. {space}PgDn and PgUp scroll.");
     match hidden {
         None => place,
         Some(hidden) if is_refused => format!("{place} Nothing was approved: {hidden} rows were not shown yet."),

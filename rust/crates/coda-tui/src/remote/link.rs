@@ -225,6 +225,11 @@ impl Link {
         self.offers("gate")
     }
 
+    /// Whether the bridge shows a text of each length to its end before its card can allow anything.
+    pub fn takes_long_texts(&self) -> bool {
+        self.offers("longTexts") == Some(true)
+    }
+
     /// Tells what becomes of the prompt `id` of another session. A bridge of before gets nothing.
     pub fn prompt_state(&self, id: &str, state: &str) {
         if self.gates() == Some(true) {

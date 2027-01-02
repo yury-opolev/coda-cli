@@ -308,6 +308,14 @@ pub trait Surface {
         Modality::Normal
     }
 
+    /// Something else is drawn over it in the next frame, so nobody reads it then.
+    fn is_drawn_over(&self, _is_covered: bool) {}
+
+    /// The hints depend on what fits into the window.
+    fn has_hints_for_its_size(&self) -> bool {
+        false
+    }
+
     fn handle_key(&mut self, key: KeyEvent) -> SurfaceOutcome;
 
     /// Handles a pointer event landing on this surface.

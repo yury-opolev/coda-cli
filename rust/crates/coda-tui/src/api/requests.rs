@@ -112,6 +112,11 @@ impl Interaction {
         self.local_id
     }
 
+    /// Only the start of its text is here.
+    pub fn is_shortened(&self) -> bool {
+        self.shortened.is_some()
+    }
+
     /// Why nobody can allow it, when only the start of its text is here. A question can be answered all the same.
     pub fn only_start(&self) -> Option<String> {
         let (start, all) = self.shortened.filter(|_| !matches!(self.prompt, PendingPrompt::Question { .. }))?;

@@ -11,7 +11,7 @@ use coda_proto::Event;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::*;
-use crate::remote::requests::{clean, delivery, plain_handle, Choice, Pass, SessionRequests, Shown, CHOICES};
+use crate::remote::requests::{clean, delivery, plain_handle, Choice, Pass, SessionRequests, visible_line, Shown, CHOICES, REFUSE};
 use crate::api::requests::RequestKey;
 use crate::surface::prompt::{PromptSurface, HOLD, PROMPT_KEY};
 use crate::surface::session_request::SessionRequestSurface;
@@ -277,8 +277,10 @@ impl App {
         }
         if let (Some(key), Some(prompt)) = (&key, first) {
             let options = CHOICES.map(|(_, label)| label);
+            let card = shown(prompt).card(active.link.takes_long_texts());
+            let options = if card.can_allow { options.to_vec() } else { vec![REFUSE] };
             let params = json!({
-                "question": shown(prompt).question(), "options": options, "multiSelect": false, "allowFreeText": false,
+                "question": card.text, "options": options, "multiSelect": false, "allowFreeText": false, "isCut": false,
             });
             active.link.ask(key, server_method::QUESTION, params);
         }
@@ -312,7 +314,10 @@ impl App {
         let next = self.next_question().map(|prompt| (key_of(prompt), shown(prompt)));
         if let (Some((key, shown)), true) = (next, self.surfaces.is_empty() && !is_asked) {
             if is_called || self.keyboard_rests() {
-                self.surfaces.push(Box::new(SessionRequestSurface::new(key, shown)));
+                let kept = self.remote.kept_request.take().filter(|(kept, _)| *kept == key);
+                let mut question = SessionRequestSurface::new(key, shown);
+                kept.into_iter().for_each(|(_, progress)| question.goes_on(progress));
+                self.surfaces.push(Box::new(question));
                 self.remote.is_typing = false;
                 self.dirty = true;
             }
@@ -352,7 +357,8 @@ impl App {
 
     /// Closes the dialog and keeps what the person did in it.
     fn close_prompt(&mut self) {
-        let view = self.surfaces.top_question_mut().cloned();
+        let dialog = self.surfaces.top().and_then(|top| top.as_any().downcast_ref::<PromptSurface>());
+        let view = dialog.and_then(PromptSurface::view);
         self.remote.kept = self.remote.shown.clone().zip(view);
         self.retire_prompt_surface();
     }
@@ -495,7 +501,8 @@ impl App {
     /// Then `then` does its work in the message box.
     pub(in crate::app) async fn remote_was_typed_over(&mut self, key: &str, text: &str, then: Option<KeyEvent>) {
         let top = self.surfaces.top().and_then(|top| top.as_any().downcast_ref::<SessionRequestSurface>());
-        if top.is_some_and(|open| open.key() == key) {
+        if let Some(open) = top.filter(|open| open.key() == key) {
+            self.remote.kept_request = Some((open.key().to_owned(), open.progress()));
             self.surfaces.pop();
         } else if key == PROMPT_KEY {
             self.close_prompt();
@@ -571,8 +578,11 @@ impl App {
         };
         // Its card is closed. When the answer is none of the choices, it is asked again.
         active.question = None;
+        let asked = active.requests.iter().find(|prompt| key_of(prompt) == key);
+        let can_allow = asked.is_some_and(|prompt| shown(prompt).card(active.link.takes_long_texts()).can_allow);
         let given = answer.get("answer").and_then(Value::as_str);
-        if let Some((choice, label)) = CHOICES.iter().find(|(_, label)| given == Some(label)) {
+        let chosen = CHOICES.iter().find(|(_, label)| given == Some(label));
+        if let Some((choice, label)) = chosen.filter(|(choice, _)| can_allow || *choice == Choice::Refuse) {
             self.notice(format!("Answered in push-messenger: {label}."), NoticeLevel::Info);
             self.answer_session(key, *choice);
         }

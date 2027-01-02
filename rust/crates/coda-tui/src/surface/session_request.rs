@@ -21,7 +21,6 @@ use super::{Placement, Surface, SurfaceAction, SurfaceOutcome};
 use crate::remote::requests::{Choice, Shown, CHOICES};
 use crate::render::glyphs;
 
-pub(super) const PAGE: usize = 10;
 pub(super) const WHEEL_ROWS: usize = 3;
 /// A key that comes sooner was meant for what was on the screen before. A letter that comes sooner after
 /// another key is part of a word.
@@ -30,6 +29,14 @@ pub(super) const TOO_EARLY: Duration = Duration::from_millis(700);
 pub(super) const TOO_FAST: Duration = Duration::from_millis(100);
 /// A `v` that is older opened the text, and is no start of a word.
 const WORD: Duration = Duration::from_secs(2);
+
+/// How far the person read, for the next time that the question opens.
+#[derive(Clone)]
+pub struct Progress {
+    reading: Reading,
+    is_whole: bool,
+    is_read: bool,
+}
 
 pub struct SessionRequestSurface {
     key: String,
@@ -84,6 +91,16 @@ impl SessionRequestSurface {
             has_room: Cell::new(false),
             reading: Reading::default(),
         }
+    }
+
+    pub fn progress(&self) -> Progress {
+        Progress { reading: self.reading.clone(), is_whole: self.is_whole, is_read: self.is_read.get() }
+    }
+
+    pub fn goes_on(&mut self, from: Progress) {
+        self.reading = from.reading;
+        self.is_whole = from.is_whole;
+        self.is_read.set(from.is_read);
     }
 
     pub(super) fn has_only_the_start(&mut self, note: Option<String>) {
@@ -243,6 +260,10 @@ impl Surface for SessionRequestSurface {
         )
     }
 
+    fn is_drawn_over(&self, is_covered: bool) {
+        self.reading.covered(is_covered);
+    }
+
     fn placement(&self) -> Placement {
         Placement::FitContent { preferred_width: 110 }
     }
@@ -286,8 +307,8 @@ impl Surface for SessionRequestSurface {
             KeyCode::Enter if is_meant && key.modifiers.is_empty() => return self.confirm(),
             KeyCode::Up if is_meant => self.move_to(|at| at?.checked_sub(1)),
             KeyCode::Down if is_meant => self.move_to(|at| Some(at.map_or(0, |at| (at + 1).min(self.choices.len() - 1)))),
-            KeyCode::PageUp => self.scroll_by(PAGE, false),
-            KeyCode::PageDown => self.scroll_by(PAGE, true),
+            KeyCode::PageUp => self.reading.turn_page(false),
+            KeyCode::PageDown => self.reading.turn_page(true),
             _ => {}
         }
         SurfaceOutcome::Handled
@@ -305,7 +326,9 @@ impl Surface for SessionRequestSurface {
 
     /// Only the text scrolls, or all but the choices when the window is small. A row says what is hidden.
     fn render(&self, area: Rect, theme: &Theme) -> Vec<Line<'static>> {
-        self.drawn.set(self.drawn.get().or_else(|| Some(Instant::now())));
+        if !self.reading.is_covered() {
+            self.drawn.set(self.drawn.get().or_else(|| Some(Instant::now())));
+        }
         let (width, height) = (usize::from(area.width.max(1)), usize::from(area.height));
         let Parts { mut head, mut theirs, mut notes, foot, is_cut } = self.parts(width, theme);
         let note = |text: &str| Line::from(Span::styled(text.to_owned(), theme.style(Role::Notification)));
@@ -315,7 +338,7 @@ impl Surface for SessionRequestSurface {
         if is_wide && head.len() + theirs.len() + notes.len() + 1 + foot.len() <= height {
             self.reading.to_the_start();
             self.reading.saw(end);
-            self.is_read.set(self.is_read.get() || !is_cut);
+            self.is_read.set(self.is_read.get() || (self.reading.has_seen(end) && !is_cut));
             let theirs = theirs.into_iter().map(|row| row.line).collect();
             return [head, theirs, notes, vec![Line::default()], foot].concat();
         }
@@ -337,7 +360,7 @@ impl Surface for SessionRequestSurface {
         };
         let Page { lines: shown, above, below } = self.reading.page(theirs, room);
         // The notes belong to what must be seen.
-        let is_end = self.reading.has_seen(end) && (below == 0 || !scrolls_all);
+        let is_end = !self.reading.is_covered() && self.reading.has_seen(end) && (below == 0 || !scrolls_all);
         self.is_read.set(self.is_read.get() || (is_end && !is_cut));
         let mut hidden = format!("{above} rows above, {below} rows below.");
         if !self.is_read.get() && !is_cut {
@@ -445,6 +468,41 @@ mod tests {
         assert!(asked.is_read.get());
         let missing: Vec<_> = (0..400).filter(|word| !seen.contains(&format!("word{word:03}"))).collect();
         assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn a_question_below_another_window_is_not_read() {
+        use crate::surface::stack::SurfaceStack;
+        let theme = Theme::default();
+        let text = (0..60).map(|line| format!("line {line}")).collect::<Vec<_>>().join("\n");
+        let mut asked = surface(&text);
+        asked.is_whole = true;
+        let mut stack = SurfaceStack::default();
+        stack.push(Box::new(asked));
+        stack.render(Rect::new(0, 0, 80, 20), &theme);
+        let is_read = |stack: &SurfaceStack| stack.top().unwrap().as_any().downcast_ref::<SessionRequestSurface>().unwrap().is_read.get();
+        stack.push(Box::new(super::super::settings::SettingsSurface::new(&crate::config::Settings::empty_at("x".into()))));
+        // The window grows, so all of it would fit.
+        stack.render(Rect::new(0, 0, 80, 100), &theme);
+        stack.pop();
+        assert!(!is_read(&stack));
+        stack.render(Rect::new(0, 0, 80, 100), &theme);
+        assert!(is_read(&stack));
+    }
+
+    #[test]
+    fn a_page_is_the_height_of_the_text_less_one_row() {
+        let text = (0..90).map(|line| format!("line {line}")).collect::<Vec<_>>().join("\n");
+        let mut asked = surface(&text);
+        asked.is_whole = true;
+        let theirs = |asked: &SessionRequestSurface| {
+            rows(asked, 60, 40).into_iter().filter(|row| row.contains("line ")).collect::<Vec<_>>()
+        };
+        let first = theirs(&asked);
+        assert!(first.len() > 20);
+        asked.was_long_ago();
+        asked.handle_key(KeyEvent::new(KeyCode::PageDown, PLAIN));
+        assert_eq!(theirs(&asked)[0], *first.last().unwrap());
     }
 
     #[test]

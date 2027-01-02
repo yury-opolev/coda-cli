@@ -7,6 +7,7 @@
 //! be forgotten.
 
 mod again;
+mod cards;
 mod commands;
 mod gate;
 mod names;
@@ -28,6 +29,7 @@ use super::{image, App};
 use gate::Gate;
 pub(in crate::app) use again::resumes;
 use again::Otherwise;
+use cards::Card;
 pub(in crate::app) use names::named_by;
 use names::Untold;
 use news::News;
@@ -41,11 +43,12 @@ use crate::remote::link::{Link, LinkEvent, Origin, RemotePrompt, State};
 use coda_client::Connection;
 use coda_proto::mcp::{McpAttachResult, McpAttachedServer};
 use crate::api::mcp_attach;
-use crate::remote::requests::{label_of, visible_line, Pass, Verdict};
+use crate::remote::requests::{label_of, Pass, Verdict};
 use crate::render::{untrusted, untrusted_line};
 use crate::remote::bridge::{self, Computer, Refusal};
 use crate::state::{PendingPrompt, UiEvent};
-use crate::surface::question::QuestionView;
+use crate::surface::prompt::PromptView;
+use crate::surface::session_request::Progress;
 use crate::transcript::NoticeLevel;
 
 const TOOLS_WAIT: Duration = Duration::from_secs(60);
@@ -250,8 +253,8 @@ pub(in crate::app) struct Remote {
     /// The outcome of a turn is on its way to the reducer.
     pub(in crate::app) outcome_is_due: bool,
     pub(in crate::app) turns: Turns,
-    /// The request of which only the start is here, when the chat hears of it, and whether it did.
-    short_since: Option<(u64, Instant, bool)>,
+    /// The request of which only the start is here, and how long its card waits for the rest.
+    rest_is_due: Option<(u64, Instant)>,
     /// The chat was told that nothing can run now.
     is_signed_out_told: bool,
     /// A turn ran at the last look, also one that the engine started by itself.
@@ -281,7 +284,9 @@ pub(in crate::app) struct Remote {
     /// That Enter came.
     has_held_enter: bool,
     /// The question that the person closed, with what they ticked, wrote and attached, by its key.
-    kept: Option<(RequestKey, QuestionView)>,
+    kept: Option<(RequestKey, PromptView)>,
+    /// How far the person read the request of another session whose question closed, by its key.
+    kept_request: Option<(String, Progress)>,
     /// The request on the screen: that of `state.prompt`. An answer goes to this one or to none.
     pub(in crate::app) shown: Option<RequestKey>,
     /// The person closed the dialog of the engine without an answer.
@@ -346,7 +351,7 @@ impl Default for Remote {
             goal_is_ending: false,
             outcome_is_due: false,
             turns: Turns::default(),
-            short_since: None,
+            rest_is_due: None,
             is_signed_out_told: false,
             was_busy: false,
             model: None,
@@ -364,6 +369,7 @@ impl Default for Remote {
             holds_enter: false,
             has_held_enter: false,
             kept: None,
+            kept_request: None,
             shown: None,
             is_prompt_aside: false,
             is_called: false,
@@ -466,34 +472,6 @@ fn wire_mode(chosen: &str) -> &'static str {
         "acceptEdits" => "acceptEdits",
         "plan" => PLANS,
         _ => BYPASS,
-    }
-}
-
-/// A request for the chat: all of its text, with a mark for each hidden character. The options stay as they
-/// are, because the answer is one of them.
-fn request_of(prompt: &PendingPrompt) -> (&'static str, Value) {
-    let visible = |text: &str| coda_render::text::visible(text).0;
-    match prompt {
-        PendingPrompt::Permission { tool, preview } => {
-            (server_method::PERMISSION, json!({ "toolName": visible(tool), "inputPreview": visible(preview) }))
-        }
-        PendingPrompt::Question { question, options, multi_select, allow_free_text, .. } => (
-            server_method::QUESTION,
-            json!({
-                "question": visible(question), "options": options, "multiSelect": multi_select,
-                "allowFreeText": allow_free_text,
-            }),
-        ),
-        PendingPrompt::PlanApproval { plan } => (server_method::PLAN_APPROVAL, json!({ "plan": visible(plan) })),
-    }
-}
-
-/// The decision in `answer`; `None` when it does not fit the request.
-fn decision(prompt: &PendingPrompt, answer: &Value) -> Option<(bool, Option<String>)> {
-    match prompt {
-        PendingPrompt::Permission { .. } => Some((answer.get("allow")?.as_bool()?, None)),
-        PendingPrompt::PlanApproval { .. } => Some((answer.get("approve")?.as_bool()?, None)),
-        PendingPrompt::Question { .. } => Some((true, Some(answer.get("answer")?.as_str()?.to_owned()))),
     }
 }
 
@@ -1105,7 +1083,6 @@ impl App {
         }
         self.remote_tells_that_nothing_runs();
         self.remote_compares();
-        self.remote_tells_of_a_start();
         self.remote_shows_question();
         self.remote_tells_name();
         self.remote_tells_of_an_old_bridge();
@@ -1175,16 +1152,17 @@ impl App {
         if !matches!(active.phase, Phase::Live { .. }) {
             return;
         }
-        // One of which only the start is here gets no card: a phone could allow it.
-        let current = self.pending.current().filter(|request| request.only_start().is_none());
+        let waits = self.waits_for_the_rest();
+        let Some(active) = &mut self.remote.active else { return };
+        let current = self.pending.current().filter(|_| !waits);
         let key = current.map(|request| request.card());
         if active.asked != key {
             if let Some(gone) = &active.asked {
                 active.link.resolved(gone);
             }
             if let (Some(key), Some(request)) = (&key, current) {
-                let (method, params) = request_of(&request.prompt);
-                active.link.ask(key, method, params);
+                let card = Card::of(&request.prompt, request.is_shortened(), active.link.takes_long_texts());
+                active.link.ask(key, card.method, card.params);
             }
             active.asked = key;
         }
@@ -1195,30 +1173,19 @@ impl App {
         self.remote_compares_question();
     }
 
-    /// The whole text of a request comes right after its start. When it does not, the chat hears of it.
-    fn remote_tells_of_a_start(&mut self) {
-        let current = self.pending.current().filter(|request| request.only_start().is_some());
-        let Some((id, prompt)) = current.map(|request| (request.id(), request.prompt.clone())) else {
-            self.remote.short_since = None;
-            return;
+    /// The whole text of a request comes right after its start, so the card waits for it a moment.
+    fn waits_for_the_rest(&mut self) -> bool {
+        let Some(id) = self.pending.current().filter(|request| request.is_shortened()).map(|request| request.id()) else {
+            self.remote.rest_is_due = None;
+            return false;
         };
-        let (due, is_told) = match self.remote.short_since {
-            Some((known, due, is_told)) if known == id => (due, is_told),
+        match self.remote.rest_is_due {
+            Some((known, due)) if known == id => Instant::now() < due,
             _ => {
+                self.remote.rest_is_due = Some((id, Instant::now() + WHOLE_TEXT_WAIT));
                 self.remote.look_after(WHOLE_TEXT_WAIT);
-                (Instant::now() + WHOLE_TEXT_WAIT, false)
+                true
             }
-        };
-        let tells = !is_told && Instant::now() >= due;
-        self.remote.short_since = Some((id, due, is_told || tells));
-        if tells {
-            let what = match &prompt {
-                PendingPrompt::Permission { tool, .. } => format!("permission to use {}", visible_line(tool)),
-                _ => "approval of a plan".to_owned(),
-            };
-            self.remote_note(&format!(
-                "Coda asks for {what}. Only the start of the request is here, so nobody can allow it. Deny it at the computer."
-            ));
         }
     }
 
@@ -1227,7 +1194,9 @@ impl App {
             return;
         }
         let Some(request) = self.pending.current().filter(|request| request.card() == key) else { return };
-        let Some((allowed, answer)) = decision(&request.prompt, answer) else { return };
+        let takes_long = self.remote.active.as_ref().is_some_and(|active| active.link.takes_long_texts());
+        let card = Card::of(&request.prompt, request.is_shortened(), takes_long);
+        let Some((allowed, answer)) = card.decision(&request.prompt, answer) else { return };
         // The answer has the form of this request, whatever the screen shows.
         self.state.prompt = Some(request.prompt.clone());
         self.remote.shown = self.current_request();
