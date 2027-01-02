@@ -2856,8 +2856,10 @@ impl ServeHost {
                 }
             }
         }
-        // Only succeeds once the directory is empty.
-        let _ = tokio::fs::remove_dir(&tasks_dir).await;
+        // Only succeeds once the directory is empty. A link is not Coda's.
+        if !coda_agent::session::private_file::is_link(&tasks_dir) {
+            let _ = tokio::fs::remove_dir(&tasks_dir).await;
+        }
         restored
     }
 
@@ -3256,6 +3258,13 @@ impl ServeHost {
         let tasks_dir = store.tasks_dir(&file.session_id);
         // The files are deleted when they are restored, so nothing behind a link of the project is used.
         let is_linked = coda_agent::session::private_file::is_link(&tasks_dir);
+        if is_linked {
+            let message = format!(
+                "The suspended subagents of this session were not restored, because {} is a link.",
+                tasks_dir.display()
+            );
+            self.sink.emit(AgentEvent::Notice { kind: "subagentsNotRestored".into(), message });
+        }
         let mut checkpoints = Vec::new();
         for id in &file.tasks {
             let canonical = id
@@ -4304,7 +4313,7 @@ impl ServeBackend for ServeHost {
                 .lease
                 .claim(&id, p.hand_over_key.as_deref())
                 .await
-                .map_err(|holder| RpcError::session_in_use(&id, &holder))?;
+                .map_err(|refused| RpcError::session_in_use(&id, &refused))?;
             let stored = store.load_session(req_id).await;
             if !is_fork {
                 session_name = stored.as_ref().and_then(|stored| stored.name.clone());
@@ -6636,7 +6645,7 @@ impl ServeHost {
             .lease
             .claim(&new_id, None)
             .await
-            .map_err(|holder| RpcError::session_in_use(&new_id, &holder))?;
+            .map_err(|refused| RpcError::session_in_use(&new_id, &refused))?;
         self.write_fork(&source_id, &new_id, &history).await;
 
         // Adopt the new id so future turns write to the forked session.
@@ -21007,13 +21016,16 @@ mod tests {
                 assert!(made.status.success(), "{made:?}");
             }
             let client = RecordingClient::new(team(LONG, false)) as Arc<dyn LlmClient>;
-            let (b, _rx) = new_host(client, dir.path(), StartupOptions::default());
+            let (b, mut rx) = new_host(client, dir.path(), StartupOptions::default());
             let r = initialize(&b, json!({ "sessionId": session_id, "restore": true })).await.unwrap();
             assert_eq!(r["restored"]["tasks"], json!([]), "{r}");
+            let told = drain_events(&mut rx).into_iter().find(|(method, _)| method == "event/notice").expect("the reason");
+            assert!(told.1["message"].as_str().unwrap().contains(&tasks_dir.display().to_string()), "{told:?}");
             assert_eq!(r["restored"]["applied"], true);
             for id in [&outer, &inner] {
                 assert!(moved.join(format!("{id}.json")).exists(), "{id}");
             }
+            assert!(coda_agent::session::private_file::is_link(&tasks_dir), "the link stays too");
         }
 
         #[tokio::test]
@@ -21459,7 +21471,7 @@ mod tests {
             match SessionLock::try_take(dir, id, Utc::now(), None) {
                 Ok(_) => true,
                 Err(NotLocked::InUse(_)) => false,
-                Err(NotLocked::Unavailable(error)) => panic!("{error}"),
+                Err(other) => panic!("{other:?}"),
             }
         }
 

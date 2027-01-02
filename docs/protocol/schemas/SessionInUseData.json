@@ -3,7 +3,7 @@
   "properties": {
     "kind": {
       "type": "string",
-      "description": "`sessionInUse`."
+      "description": "`sessionInUse`, or `sessionLockUnclear` when it cannot be found out."
     },
     "sessionId": {
       "type": "string"

@@ -39,6 +39,9 @@ const HINT: &str = "Esc or Ctrl+C: cancel · scrolling still works";
 
 const KEEPS_RUNNING: &str = "Nothing was changed; the current engine keeps running.";
 
+/// An engine that answers a stop does it at once. After this time a turn does not hold a restart back.
+const INTERRUPT_WAIT: Duration = Duration::from_secs(5);
+
 /// How long the teardown waits for a cancelled restart before aborting it.
 /// A cancelled boot kills and reaps its child within about a second.
 const CLOSE_BOUND: Duration = Duration::from_secs(2);
@@ -105,6 +108,8 @@ pub(in crate::app) struct Restart {
 pub(crate) enum RestartEvent {
     Phase { generation: u64, status: Status },
     /// The present engine hangs. It says whether it was ended.
+    /// The present engine has its session again, after a replacement that was not adopted.
+    TakenBack,
     Hangs { generation: u64, ended: oneshot::Sender<bool> },
     Finished { generation: u64, result: Result<Box<Replacement>, BootError> },
 }
@@ -343,12 +348,17 @@ impl App {
         }
         // A restart replaces the engine a running turn is streaming from, and
         // while one runs Esc cancels the restart rather than the turn.
-        if self.state.is_busy() || self.turn.is_some() {
+        let is_busy = self.state.is_busy() || self.turn.is_some();
+        let asked = self.interrupt_asked.filter(|_| is_busy);
+        // An engine that hangs never ends its turn.
+        if is_busy && asked.is_none_or(|asked| asked.elapsed() < INTERRUPT_WAIT) {
+            let what = kind.refused_during_a_turn();
             self.notice(
-                format!(
-                    "A turn is running. Wait for it to finish (or /interrupt it) before {}.",
-                    kind.refused_during_a_turn()
-                ),
+                if asked.is_some() {
+                    format!("The engine has not answered /interrupt yet. Try again in some seconds: then {what} ends it.")
+                } else {
+                    format!("A turn is running. Wait for it to finish (or /interrupt it) before {what}.")
+                },
                 NoticeLevel::Warning,
             );
             return false;
@@ -407,6 +417,8 @@ impl App {
                 }
                 self.dirty = true;
             }
+            // The loop goes on with what was held.
+            RestartEvent::TakenBack => self.is_taking_back = false,
             RestartEvent::Hangs { generation, ended } => {
                 let is_current = current == Some(generation);
                 let Some(engine) = self.owned_engine.take_if(|_| is_current) else {
@@ -420,6 +432,7 @@ impl App {
                 let instance = self.view.engine_instance_id().map(str::to_string);
                 self.pending.decline_live(instance.as_deref());
                 self.pending.clear();
+                self.forget_the_turn();
                 self.set_engine_connected(false);
                 self.retiring.push(tokio::spawn(async move {
                     let _ = engine.shutdown(Duration::ZERO).await;
@@ -483,6 +496,7 @@ impl App {
         // now the wrong one. `adopt_engine` re-reads the replacement's own
         // history over the top of the cleared transcript.
         self.close_browser();
+        self.forget_the_turn();
         self.apply(UiEvent::Cleared);
         self.adopt_engine(booted);
         // The session can be on a different provider or model than the one
@@ -545,12 +559,21 @@ impl App {
 
     /// A replacement that is not adopted. The present engine goes on with the session it may have handed over.
     fn retire_replacement(&mut self, engine: coda_client::Engine) {
-        let (old, grace) = (self.as_predecessor(), self.shutdown_grace);
+        let (old, grace, tx) = (self.as_predecessor(), self.shutdown_grace, self.restarts.tx.clone());
+        self.is_taking_back = true;
         self.retiring.push(tokio::spawn(async move {
             // Until it is gone, both could write.
             let _ = engine.shutdown(grace).await;
             old.takes_back().await;
+            let _ = tx.send(RestartEvent::TakenBack);
         }));
+    }
+
+    /// The engine that had it does not go on, so its end says nothing about the next one.
+    fn forget_the_turn(&mut self) {
+        self.turn = None;
+        self.interrupt_ack = None;
+        self.interrupt_asked = None;
     }
 
     fn report_stopped(&mut self, kind: RestartKind, reason: StopReason) {
@@ -575,6 +598,10 @@ impl App {
         let reason = error.to_string();
         let reason = untrusted_line(reason.trim_end_matches('.'));
         let text = match (kind, &error) {
+            (_, BootError::NotFound(id)) if !self.engine_connected && self.state.session_id.as_ref() == Some(id) => {
+                "Nothing of this conversation was saved, so there is nothing to load. Close Coda and start it again."
+                    .to_string()
+            }
             (RestartKind::Reload, BootError::NotFound(_) | BootError::NoSessions) => {
                 "This conversation has not been saved yet (it has no messages), so there is no \
                  session to restart the engine on. Nothing was changed; send a message first, \

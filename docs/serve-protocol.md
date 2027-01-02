@@ -282,6 +282,7 @@ in one line. No snapshot has it: show it also when the cursor of `session/getSta
 | `permissionRuleRefused` | a deny rule refused a call, also one of a subagent or a scheduled run |
 | `permissionRuleInvalid` | once, before the answer to `initialize`: a rule or a settings file cannot be used as it stands |
 | `sessionLost` | another program took the session while it was handed over (not on Windows), and this engine saves nothing any more |
+| `subagentsNotRestored` | before the answer to `initialize` with `restore`: the folder `<sessionId>.tasks` is a link, so nothing behind it was used |
 | `sessionNotLocked` | once: [a session cannot be locked here](#one-session-in-one-engine-rust--sessionlock-capability), so a second engine on it is not noticed |
 
 ### Host system context (Rust) — `session.systemContext` capability
@@ -397,14 +398,17 @@ again with the same session or another one:
   `session/prepareRestart`, and when the engine goes to another session (`initialize`, `session/fork`). The engine saves
   nothing in that session from then on. A refused `initialize` keeps the session that the engine had.
 - **The engine waits** up to three seconds for a session that is in use, because another one can be closing.
-- **Without locks** (some network file systems), or when the lock file cannot be opened, the session is opened as by
-  an older engine, and one `event/notice` of the kind `sessionNotLocked` says so.
+- **Without locks** the session is opened as by an older engine, and one `event/notice` of the kind `sessionNotLocked`
+  says so. This holds only when the system says that it has no locks, or when no new file in the folder can be locked.
+- **When it stays unclear,** the session is refused with the same code and `data.kind: "sessionLockUnclear"`, for
+  example because another program keeps the lock file for itself, or it belongs to another user. The message names the file.
 - **Deleting the file by hand** is harmless when no engine has the session. While one has it, Windows refuses the
   deletion. Other systems allow it, and then a second engine can open the session.
 - **A copy:** `initialize { sessionId, fork: true }` opens a copy under a new id. The original is only read, so it can be
   active elsewhere. The answer has the new `sessionId`, and `forkedFrom`. An engine that answers without `forkedFrom`
   opened the original: ask it for `session/fork`. `fork` does not go with `restore` (`-32602`).
 - **Writers beside the engine:** `session/import` takes a new id when the session of the bundle exists or is active.
+  An audit file with a second name (a hard link) is replaced there by a new one, and its turns stay under the other name.
   `session/setName`, `session/rewind` and `session/compact` only ever change the engine's own session.
 
 To replace an engine by another one on the same session, without a moment in which a third one can take it:

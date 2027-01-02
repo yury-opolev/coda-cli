@@ -545,9 +545,11 @@ that: without a process it blocks nothing, and with one the deletion is refused 
 (other systems).
 
 The number is missing when Coda is not sure that it is right. When the engine of a window hangs, `/resume <id>` in that
-window ends it after some seconds and starts a new one.
+window ends it after some seconds and starts a new one. If a turn is running, type `/interrupt` first and wait five
+seconds. When nothing of the conversation was saved yet, close Coda and start it again.
 
-Where the file system has no locks, Coda opens the session as before and tells you once. An older Coda and another
+Where the file system has no locks, Coda opens the session as before and tells you once. When Coda cannot find out
+whether a session is open, it refuses too and names the file that is in the way. An older Coda and another
 computer do not know the lock: do not use the same session there at the same time.
 
 ### Remote control: go on from your phone

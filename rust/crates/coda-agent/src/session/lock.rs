@@ -26,6 +26,8 @@ use super::ids;
 pub const LOCK_WAIT: Duration = Duration::from_secs(3);
 const LOCK_LOOK: Duration = Duration::from_millis(50);
 const REPLACE_TRIES: usize = 10;
+/// Who cannot wait as long as [`LOCK_WAIT`] still gives a passing error this time.
+const TRY_WAIT: Duration = Duration::from_secs(1);
 
 /// Who has the session. For the person only: nothing is decided by it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -70,7 +72,9 @@ impl Holder {
 pub enum NotLocked {
     /// Another engine has the session.
     InUse(Holder),
-    /// It cannot be found out here, for example because the file system has no locks.
+    /// It cannot be found out, so another engine can have it.
+    Unclear { path: PathBuf, error: std::io::Error },
+    /// There are no locks here: the system says so, or no file in this folder can be locked.
     Unavailable(std::io::Error),
 }
 
@@ -105,8 +109,8 @@ impl SessionLock {
         working_dir.join(".coda").join("sessions").join(format!("{session_id}.coda-lock"))
     }
 
-    /// Takes the lock, or says at once why not. `successor`: the key that the holder gave to the engine that
-    /// replaces it.
+    /// Takes the lock, or says why not, at once when another one has it. `successor`: the key that the holder gave
+    /// to the engine that replaces it.
     pub fn try_take(
         working_dir: &Path,
         session_id: &str,
@@ -116,18 +120,36 @@ impl SessionLock {
         if !ids::is_valid(session_id) {
             return Err(NotLocked::Unavailable(ErrorKind::InvalidInput.into()));
         }
+        let end = std::time::Instant::now() + TRY_WAIT;
+        loop {
+            match Self::attempt(working_dir, session_id, since, successor) {
+                Err(NotLocked::Unclear { .. }) if std::time::Instant::now() < end => std::thread::sleep(LOCK_LOOK),
+                result => return result.map_err(NotLocked::settled),
+            }
+        }
+    }
+
+    /// Each error is unclear at first. On Windows a file that another Coda replaces at this moment gives
+    /// "Access is denied", and to take that for "no locks here" would open the session twice.
+    fn attempt(
+        working_dir: &Path,
+        session_id: &str,
+        since: DateTime<Utc>,
+        successor: Option<&str>,
+    ) -> Result<Self, NotLocked> {
         let path = Self::path(working_dir, session_id);
+        let unclear = |error| NotLocked::of(&path, error);
         let folder = path.parent().unwrap_or(working_dir);
-        std::fs::create_dir_all(folder).map_err(NotLocked::Unavailable)?;
+        std::fs::create_dir_all(folder).map_err(unclear)?;
         let gate = os::gate(folder);
         for _ in 0..REPLACE_TRIES {
-            let Some(mut file) = open(&path).map_err(NotLocked::Unavailable)? else {
+            let Some(mut file) = open(&path).map_err(unclear)? else {
                 replace(&path, gate.is_some())?;
                 continue;
             };
             match os::try_exclusive(&file) {
                 Ok(()) => {
-                    if !is_own(&file).map_err(NotLocked::Unavailable)? {
+                    if !is_own(&file).map_err(unclear)? {
                         drop(file);
                         replace(&path, gate.is_some())?;
                         continue;
@@ -136,6 +158,7 @@ impl SessionLock {
                     if !os::is_at(&file, &path) {
                         continue;
                     }
+                    os::keep_private(&file);
                     let mut lock = Self { file, folder: folder.to_owned(), since };
                     lock.write_note();
                     return Ok(lock);
@@ -146,10 +169,10 @@ impl SessionLock {
                     let Some(key) = successor else { return Err(in_use) };
                     return Self::succeed(file, folder, since, key).ok_or(in_use);
                 }
-                Err(error) => return Err(NotLocked::Unavailable(error)),
+                Err(error) => return Err(unclear(error)),
             }
         }
-        Err(NotLocked::Unavailable(std::io::Error::other("the lock file does not stay")))
+        Err(unclear(std::io::Error::other("the lock file does not stay")))
     }
 
     /// Takes the lock beside the holder that gave the key. Looking at the key and making it void is one step:
@@ -177,12 +200,12 @@ impl SessionLock {
     ) -> Result<Self, NotLocked> {
         let end = tokio::time::Instant::now() + wait;
         loop {
-            match Self::try_take(working_dir, session_id, since, successor) {
-                Err(error) if error.may_pass() && tokio::time::Instant::now() < end => {
+            match Self::attempt(working_dir, session_id, since, successor) {
+                Err(NotLocked::InUse(_) | NotLocked::Unclear { .. }) if tokio::time::Instant::now() < end => {
                     tokio::time::sleep(LOCK_LOOK).await;
                 }
                 Err(NotLocked::InUse(holder)) => return Err(NotLocked::InUse(holder.checked())),
-                result => return result,
+                result => return result.map_err(NotLocked::settled),
             }
         }
     }
@@ -231,11 +254,28 @@ impl Drop for SessionLock {
 }
 
 impl NotLocked {
-    /// A holder can be closing, and a backup can have the file open for a moment without sharing it.
-    fn may_pass(&self) -> bool {
+    fn of(path: &Path, error: std::io::Error) -> Self {
+        if os::has_no_locks(&error) { Self::Unavailable(error) } else { Self::Unclear { path: path.to_owned(), error } }
+    }
+
+    /// What holds when it does not pass: where a new file cannot be locked either, there are no locks.
+    fn settled(self) -> Self {
         match self {
-            Self::InUse(_) => true,
-            Self::Unavailable(error) => os::is_open_elsewhere(error),
+            Self::Unclear { path, error } if !can_lock_beside(&path) => Self::Unavailable(error),
+            settled => settled,
+        }
+    }
+
+    /// What the person reads when the session cannot be opened.
+    pub fn refusal(&self, session_id: &str) -> String {
+        match self {
+            Self::InUse(holder) => holder.refusal(session_id),
+            Self::Unclear { path, error } => format!(
+                "Coda cannot find out whether this session is open in another window, because {} cannot be locked: \
+                 {error}. Close the program that uses this file. If no window has the session, delete the file.",
+                path.display()
+            ),
+            Self::Unavailable(error) => format!("This session cannot be locked: {error}."),
         }
     }
 }
@@ -257,6 +297,15 @@ impl Note {
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&serde_json::to_vec(self)?)
     }
+}
+
+fn can_lock_beside(path: &Path) -> bool {
+    let path = path.with_file_name(format!(".{}.probe", uuid::Uuid::new_v4().simple()));
+    let Ok(file) = os::open(&path, true) else { return false };
+    let is_locked = os::try_exclusive(&file).is_ok();
+    drop(file);
+    let _ = std::fs::remove_file(&path);
+    is_locked
 }
 
 /// The file of the lock. `None`: something else is there. A pipe or a device is not even opened.
@@ -286,7 +335,7 @@ pub(super) fn open_own(path: &Path) -> std::io::Result<File> {
         }
         replace(path, gate.is_some()).map_err(|error| match error {
             NotLocked::InUse(_) => std::io::Error::other("the file is in use"),
-            NotLocked::Unavailable(error) => error,
+            NotLocked::Unclear { error, .. } | NotLocked::Unavailable(error) => error,
         })?;
     }
     Err(std::io::Error::other("the file does not stay"))
@@ -309,24 +358,25 @@ fn is_own(file: &File) -> std::io::Result<bool> {
 /// more than a name is kept beside it.
 fn replace(path: &Path, is_alone: bool) -> Result<(), NotLocked> {
     // Another Coda could have replaced it already, and that file must not go.
+    let unclear = |error| NotLocked::of(path, error);
     if !is_alone {
-        return Err(NotLocked::InUse(Holder::default()));
+        return Err(unclear(std::io::Error::other("another program keeps the folder")));
     }
     let entry = match std::fs::symlink_metadata(path) {
         Ok(entry) => entry,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(NotLocked::Unavailable(error)),
+        Err(error) => return Err(unclear(error)),
     };
     if entry.is_file() {
         // It can be held all the same, for example when a backup gave it a second name.
-        let mut file = os::open(path, false).map_err(NotLocked::Unavailable)?;
+        let mut file = os::open(path, false).map_err(unclear)?;
         match os::try_exclusive(&file) {
             Ok(()) => {}
             Err(error) if os::is_held(&error) => {
                 let note = Note::read(&mut file).unwrap_or_default();
                 return Err(NotLocked::InUse(Holder { process_id: note.process_id, since: note.since }));
             }
-            Err(error) => return Err(NotLocked::Unavailable(error)),
+            Err(error) => return Err(unclear(error)),
         }
         if os::open(path, true).is_ok_and(|file| is_own(&file).unwrap_or(false)) {
             return Ok(());
@@ -338,7 +388,7 @@ fn replace(path: &Path, is_alone: bool) -> Result<(), NotLocked> {
     });
     match removed {
         Err(error) if std::fs::symlink_metadata(path).is_ok_and(|now| now.file_type() == entry.file_type()) => {
-            Err(NotLocked::Unavailable(error))
+            Err(unclear(error))
         }
         // Another Coda was faster.
         _ => Ok(()),
@@ -357,7 +407,7 @@ mod os {
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_FUNCTION, ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED};
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, LockFileEx, UnlockFileEx, BY_HANDLE_FILE_INFORMATION,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, LOCKFILE_EXCLUSIVE_LOCK,
@@ -439,8 +489,8 @@ mod os {
         error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32)
     }
 
-    pub fn is_open_elsewhere(error: &io::Error) -> bool {
-        error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+    pub fn has_no_locks(error: &io::Error) -> bool {
+        [ERROR_NOT_SUPPORTED, ERROR_INVALID_FUNCTION].iter().any(|code| error.raw_os_error() == Some(*code as i32))
     }
 
     /// A link is opened itself, and [`super::is_own`] finds out.
@@ -465,6 +515,9 @@ mod os {
         let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut about) };
         if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(about.nNumberOfLinks) }
     }
+
+    /// It has the rights of its folder.
+    pub fn keep_private(_: &File) {}
 
     /// It cannot be deleted while it is open.
     pub fn is_at(_: &File, _: &Path) -> bool {
@@ -506,7 +559,7 @@ mod os {
 
     use std::fs::{File, Metadata, OpenOptions};
     use std::io;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -557,8 +610,8 @@ mod os {
         error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
     }
 
-    pub fn is_open_elsewhere(_: &io::Error) -> bool {
-        false
+    pub fn has_no_locks(error: &io::Error) -> bool {
+        [libc::ENOLCK, libc::ENOSYS, libc::EOPNOTSUPP].iter().any(|code| error.raw_os_error() == Some(*code))
     }
 
     pub fn open(path: &Path, writes: bool) -> io::Result<File> {
@@ -578,6 +631,11 @@ mod os {
 
     pub fn names(file: &File) -> io::Result<u64> {
         Ok(file.metadata()?.nlink())
+    }
+
+    /// An older file, or one of a project, can be open to others.
+    pub fn keep_private(file: &File) {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
 
     pub fn is_at(file: &File, path: &Path) -> bool {
@@ -757,9 +815,38 @@ pub(crate) mod tests {
         SessionLock::try_take(dir.path(), ID, Utc::now(), Some(&key)).unwrap();
     }
 
-    /// Another program keeps the file for itself (Windows), or nobody may open it.
+    /// Nobody can make a file in the folder.
+    pub(crate) fn forbid_new_files(folder: &Path) {
+        #[cfg(windows)]
+        {
+            let deny = ["/deny", "*S-1-1-0:(WD,AD)"];
+            let done = std::process::Command::new("icacls").arg(folder).args(deny).output().unwrap();
+            assert!(done.status.success(), "{done:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn where_nothing_can_be_locked_it_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = place(dir.path()).parent().unwrap().to_owned();
+        forbid_new_files(&folder);
+        let taken = SessionLock::take(dir.path(), ID, Utc::now(), None, Duration::from_millis(200)).await;
+        assert!(matches!(taken, Err(NotLocked::Unavailable(_))), "{taken:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// Another program keeps the file for itself (Windows), or nobody may open it. Somebody can have the session.
+    #[tokio::test]
+    async fn what_stays_unclear_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         drop(take(dir.path()).unwrap());
         let path = SessionLock::path(dir.path(), ID);
@@ -773,9 +860,13 @@ pub(crate) mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
         }
-        let wait = Duration::from_millis(200);
-        let taken = SessionLock::take(dir.path(), ID, Utc::now(), None, wait).await;
-        assert!(matches!(taken, Err(NotLocked::Unavailable(_))), "{taken:?}");
+        let taken = SessionLock::take(dir.path(), ID, Utc::now(), None, Duration::from_millis(200)).await;
+        let refused = taken.unwrap_err();
+        assert!(matches!(refused, NotLocked::Unclear { .. }), "{refused:?}");
+        let text = refused.refusal(ID);
+        assert!(text.starts_with("Coda cannot find out whether this session is open in another window"), "{text}");
+        assert!(text.contains(&path.display().to_string()), "{text}");
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "the look leaves nothing behind");
     }
 
     /// A project can bring these: what is in the place of the lock file is not Coda's.
@@ -914,19 +1005,38 @@ pub(crate) mod tests {
         holder(take(dir.path()));
     }
 
+    /// On Windows each of them can see "Access is denied" for a moment.
     #[test]
     fn of_many_that_replace_a_wrong_entry_at_once_one_gets_the_session() {
-        for round in 0..40 {
+        let read_only = |path: &Path| {
+            std::fs::write(path, "").unwrap();
+            let mut permissions = std::fs::metadata(path).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(path, permissions).unwrap();
+        };
+        for round in 0..150 {
             let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-            link_folder(home.path(), &place(dir.path()));
+            let path = place(dir.path());
+            match round % 5 {
+                0 => link_folder(home.path(), &path),
+                1 => read_only(&path),
+                2 => {
+                    std::fs::write(home.path().join("mine"), "MINE").unwrap();
+                    std::fs::hard_link(home.path().join("mine"), &path).unwrap();
+                }
+                3 => std::fs::create_dir(&path).unwrap(),
+                _ => {}
+            }
             let start = std::sync::Barrier::new(6);
             let taken: Vec<_> = std::thread::scope(|scope| {
                 let all: Vec<_> = (0..6).map(|_| scope.spawn(|| { start.wait(); take(dir.path()) })).collect();
                 all.into_iter().map(|one| one.join().unwrap()).collect()
             });
             let (held, refused): (Vec<_>, Vec<_>) = taken.into_iter().partition(Result::is_ok);
-            assert_eq!(held.len(), 1, "round {round}: {refused:?}");
-            assert!(refused.iter().all(|one| matches!(one, Err(NotLocked::InUse(_)))), "round {round}: {refused:?}");
+            assert!(!refused.iter().any(|one| matches!(one, Err(NotLocked::Unavailable(_)))), "round {round}: {refused:?}");
+            assert!(held.len() <= 1, "round {round}: {held:?}");
+            drop(held);
+            take(dir.path()).unwrap_or_else(|error| panic!("round {round}: {error:?}"));
         }
     }
 
@@ -934,10 +1044,17 @@ pub(crate) mod tests {
     #[test]
     fn only_the_person_can_read_the_file() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let _lock = take(dir.path()).unwrap();
-        let mode = std::fs::metadata(SessionLock::path(dir.path(), ID)).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        for before in [None, Some(0o644), Some(0o666)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = place(dir.path());
+            if let Some(mode) = before {
+                std::fs::write(&path, "").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let _lock = take(dir.path()).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{before:?}");
+        }
     }
 
     /// The person may end the process that the text names.

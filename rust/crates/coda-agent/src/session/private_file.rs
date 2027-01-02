@@ -61,6 +61,8 @@ pub fn append_to_own(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// alone. The folders above may be links: a person can have moved the sessions.
 pub fn own_folder(path: &Path) -> std::io::Result<()> {
     if is_link(path) {
+        let target = std::fs::read_link(path).unwrap_or_default();
+        tracing::warn!(folder = %path.display(), target = %target.display(), "a folder of Coda was a link and is replaced");
         super::lock::remove_link(path)?;
     }
     std::fs::create_dir_all(path)

@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use super::restart::{Booter, RestartEvent, RestartKind};
-use super::serve::tests::{app_with, notices, notices_at, outputs, Harness};
+use super::serve::tests::{app_pump, app_with, notices, notices_at, outputs, Harness};
 use super::App;
 use crate::api::boot::{BootError, StopReason};
 use crate::lifecycle::Status;
@@ -584,6 +584,100 @@ async fn the_present_engine_takes_its_session_back_only_when_the_replacement_is_
     assert!(std::fs::File::open(&held).is_ok(), "the replacement still ran");
 }
 
+/// A take-back that comes late would end the hand-over of the next restart, and a prompt before it is refused.
+#[cfg(windows)]
+#[tokio::test]
+async fn what_comes_before_the_session_is_taken_back_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = dir.path().join("held.bin");
+    let mut harness = harness();
+    let calls = Arc::clone(&harness.calls);
+    let app = &mut harness.app;
+    let mut events = app.restarts.take_events();
+    app.shutdown_grace = Duration::from_millis(1500);
+    app.restart_boot = succeeding_booter(holding(&held), Arc::new(Mutex::new(None)));
+    assert!(app.start_restart(RestartKind::Reload, "s1".into()));
+    wait_until_held(&held).await;
+    app.cancel_restart();
+    drive_to_finish(app, &mut events, Duration::from_secs(30)).await;
+
+    app.restart_boot = stoppable_booter();
+    for text in ["hello", "/resume s1"] {
+        app.composer.set_text(text);
+        app.submit().await;
+        assert_eq!(app.composer.text(), "", "it is taken");
+    }
+    app.settle_step(std::time::Instant::now()).await;
+    assert!(app.restart.is_none() && app.turn.is_none(), "both wait");
+    let warned = notices_at(app, NoticeLevel::Warning);
+    assert!(warned.is_empty(), "{warned:?}");
+
+    app.on_restart_event(next_event(&mut events, Duration::from_secs(20)).await);
+    for _ in 0..50 {
+        app.settle_step(std::time::Instant::now()).await;
+        if let Some(op) = app.settle_op.as_mut() {
+            let reply = op.future.as_mut().await;
+            app.on_settle_reply(reply);
+        }
+        if app.turn.is_some() {
+            break;
+        }
+    }
+    for _ in 0..200 {
+        if calls.lock().unwrap().iter().any(|call| call == "session/prompt") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let calls = calls.lock().unwrap().clone();
+    let at = |method: &str| calls.iter().position(|call| call == method).unwrap_or_else(|| panic!("{method}: {calls:?}"));
+    assert!(at("session/takeBack") < at("session/prompt"));
+}
+
+/// An engine that hangs answers no interrupt either, and a turn that it began never ends.
+#[tokio::test]
+async fn a_turn_of_an_engine_that_hangs_does_not_hold_a_restart_back() {
+    // Before and after the engine told that the turn began.
+    for has_begun in [false, true] {
+        let mut harness = app_pump(AccessMode::TrustedLocal, |method, _| {
+            (method != "session/interrupt" && method != "session/prompt").then(|| Ok(json!({})))
+        });
+        let app = &mut harness.app;
+        app.restart_boot = stoppable_booter();
+        if !has_begun {
+            app.state.core_lifecycle = Some(coda_proto::state::EngineLifecycle::Ready);
+        }
+        app.composer.set_text("work");
+        app.submit().await;
+        assert!(app.turn.is_some() && app.state.is_busy());
+        app.interrupt();
+        assert!(!app.start_restart(RestartKind::Resume, "s1".into()));
+        let warned = notices_at(app, NoticeLevel::Warning).join("\n");
+        assert!(warned.contains("The engine has not answered /interrupt yet. Try again in some seconds"), "{warned}");
+
+        app.interrupt_asked = app.interrupt_asked.and_then(|asked| asked.checked_sub(Duration::from_secs(5)));
+        assert!(app.interrupt_asked.is_some());
+        assert!(app.start_restart(RestartKind::Resume, "s1".into()), "{has_begun}");
+        app.cancel_restart();
+    }
+}
+
+/// Nothing is there that a new engine could load.
+#[tokio::test]
+async fn a_hung_engine_of_a_session_that_was_never_saved() {
+    for kind in [RestartKind::Resume, RestartKind::Reload] {
+        let mut harness = harness();
+        let app = &mut harness.app;
+        let mut events = app.restarts.take_events();
+        app.restart_boot = Arc::new(|_, _, _, _, _| async { Err(BootError::NotFound("s1".into())) }.boxed());
+        app.set_engine_connected(false);
+        assert!(app.start_restart(kind, "s1".into()));
+        drive_to_finish(app, &mut events, Duration::from_secs(5)).await;
+        let said = notices_at(app, NoticeLevel::Error).join("\n");
+        assert_eq!(said, "Nothing of this conversation was saved, so there is nothing to load. Close Coda and start it again.");
+    }
+}
+
 /// A window never locks itself out: an engine of its own that hangs is ended, and the restart goes on.
 #[cfg(windows)]
 #[tokio::test]
@@ -887,4 +981,25 @@ async fn exiting_bounds_the_wait_for_a_restart_that_ignores_its_cancel() {
         .expect("the teardown does not wait out the whole grace for the restart");
     assert!(exit.outcome.is_ok(), "{:?}", exit.outcome);
     assert!(app.restart.is_none());
+}
+/// A project can bring links under the names of the next seconds.
+#[tokio::test]
+async fn an_export_without_a_path_writes_only_a_new_file() {
+    let (project, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mine = home.path().join("mine.txt");
+    std::fs::write(&mine, "MINE").unwrap();
+    for second in 0..15 {
+        let at = time::OffsetDateTime::now_utc() + time::Duration::seconds(second);
+        let (month, day) = (u8::from(at.month()), at.day());
+        let name = format!("{}{month:02}{day:02}-{:02}{:02}{:02}", at.year(), at.hour(), at.minute(), at.second());
+        let _ = std::fs::hard_link(&mine, project.path().join(format!("coda-conversation-{name}.md")));
+    }
+    let mut harness = harness();
+    let app = &mut harness.app;
+    app.paths.project_root = project.path().to_owned();
+    app.apply(UiEvent::Submitted { text: "hello".into() });
+    app.composer.set_text("/export");
+    app.submit().await;
+    assert!(notices(app).join("\n").contains("Export failed"), "{:?}", notices(app));
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "MINE");
 }

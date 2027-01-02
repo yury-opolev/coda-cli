@@ -218,14 +218,13 @@ impl SessionBundleService {
         })?;
 
         let transcript_store = SessionTranscriptStore::new(&self.working_dir);
-        // Mint a new id if the bundle's id already exists locally.
-        // And when an engine has it active without a readable transcript: the import would replace that work.
+        // Mint a new id if there is a file for the bundle's id, whatever is in it. And when an engine has it active without a readable transcript: the import would replace that work.
         // The lock is held until the import is written.
-        let own = if transcript_store.load(&bundle.id).await.is_some() {
+        let own = if transcript_store.has_session(&bundle.id) {
             None
         } else {
             match SessionLock::try_take(&self.working_dir, &bundle.id, Utc::now(), None) {
-                Err(NotLocked::InUse(_)) => None,
+                Err(NotLocked::InUse(_) | NotLocked::Unclear { .. }) => None,
                 taken => Some(taken.ok()),
             }
         };
@@ -619,6 +618,22 @@ mod tests {
 
         let new_id = svc.import_bundle(&bundle_path).await.unwrap();
         assert_ne!(new_id, id, "collision must mint a new id");
+    }
+
+    /// The folder of the sessions can be a link of a project to a folder of the person.
+    #[tokio::test]
+    async fn an_import_never_replaces_a_file_that_is_no_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = SessionBundleService::new(dir.path(), "0.1.0");
+        make_session(&dir, "settings", &[Message::user("hi")]).await;
+        let bundle = svc.export("settings", Utc::now()).await.unwrap();
+        let bundle_path = dir.path().join("exp.coda-session.json");
+        svc.write_bundle(&bundle, &bundle_path, false).await.unwrap();
+
+        let mine = SessionTranscriptStore::new(dir.path()).sessions_dir().join("settings.json");
+        std::fs::write(&mine, r#"{"theme":"dark"}"#).unwrap();
+        assert_ne!(svc.import_bundle(&bundle_path).await.unwrap(), "settings");
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), r#"{"theme":"dark"}"#);
     }
 
     #[tokio::test]

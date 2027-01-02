@@ -304,7 +304,7 @@ pub struct InitializeParams {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionInUseData {
-    /// `sessionInUse`.
+    /// `sessionInUse`, or `sessionLockUnclear` when it cannot be found out.
     pub kind: String,
     pub session_id: String,
     /// The process that has the session, when it is known. Information for a person only.

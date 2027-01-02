@@ -53,17 +53,21 @@ impl RpcError {
     pub fn session_not_found() -> Self {
         Self { code: -32002, message: "Session not found".into(), data: None }
     }
-    /// Another engine has the session active.
-    pub fn session_in_use(session_id: &str, holder: &coda_agent::session::Holder) -> Self {
+    /// Another engine has the session active, or it cannot be found out.
+    pub fn session_in_use(session_id: &str, refused: &coda_agent::session::NotLocked) -> Self {
+        let (kind, holder) = match refused {
+            coda_agent::session::NotLocked::InUse(holder) => ("sessionInUse", holder.clone()),
+            _ => ("sessionLockUnclear", Default::default()),
+        };
         let data = coda_proto::messages::SessionInUseData {
-            kind: "sessionInUse".into(),
+            kind: kind.into(),
             session_id: session_id.to_owned(),
             process_id: holder.process_id,
             since: holder.since.map(|since| since.to_rfc3339()),
         };
         Self {
             code: coda_proto::messages::error_code::SESSION_IN_USE,
-            message: holder.refusal(session_id),
+            message: refused.refusal(session_id),
             data: serde_json::to_value(data).ok(),
         }
     }

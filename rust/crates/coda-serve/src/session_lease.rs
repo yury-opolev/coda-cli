@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
 use coda_agent::session::lock::LOCK_WAIT;
-use coda_agent::session::{Holder, NotLocked, SessionLock};
+use coda_agent::session::{NotLocked, SessionLock};
 use coda_agent::events::{AgentEvent, AgentSink};
 
 use crate::sink::ServeSink;
@@ -62,7 +62,7 @@ impl SessionLease {
     }
 
     /// Takes a session that this engine is about to open. `key`: from the engine that it replaces.
-    pub async fn claim(&self, session: &str, key: Option<&str>) -> Result<Claim, Holder> {
+    pub async fn claim(&self, session: &str, key: Option<&str>) -> Result<Claim, NotLocked> {
         {
             let active = self.active();
             if active.session == session && matches!(active.hold, Hold::Held(_)) {
@@ -72,11 +72,11 @@ impl SessionLease {
         let since = Utc::now();
         let lock = match SessionLock::take(&self.working_dir, session, since, key, LOCK_WAIT).await {
             Ok(lock) => Some(lock),
-            Err(NotLocked::InUse(holder)) => return Err(holder),
             Err(NotLocked::Unavailable(error)) => {
                 tracing::warn!(%error, "cannot lock the session");
                 None
             }
+            Err(refused) => return Err(refused),
         };
         Ok(Claim(Some(Active { session: session.to_owned(), since, hold: Hold::Held(lock) })))
     }
@@ -102,11 +102,11 @@ impl SessionLease {
         }
         let lock = match SessionLock::try_take(&self.working_dir, session, active.since, None) {
             Ok(lock) => Some(lock),
-            Err(NotLocked::InUse(holder)) => return Err(std::io::Error::other(holder.checked().refusal(session))),
             Err(NotLocked::Unavailable(error)) => {
                 tracing::warn!(%error, "cannot lock the session");
                 None
             }
+            Err(refused) => return Err(std::io::Error::other(refused.refusal(session))),
         };
         let is_locked = lock.is_some();
         active.hold = Hold::Held(lock);

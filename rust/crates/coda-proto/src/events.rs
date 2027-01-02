@@ -204,7 +204,7 @@ pub enum Event {
     Error { message: String },
     LimitReached { kind: String, message: String },
     /// One line for the person. `kind` is `permissionRuleRefused`, `permissionRuleInvalid`,
-    /// `sessionNotLocked` or `sessionLost`.
+    /// `sessionNotLocked`, `sessionLost` or `subagentsNotRestored`.
     Notice { kind: String, message: String },
     StreamProgress {
         /// `"first-token"`, `"progress"` or `"complete"`.

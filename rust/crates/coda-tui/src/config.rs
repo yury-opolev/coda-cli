@@ -758,12 +758,26 @@ fn parse_env_json(text: &str) -> Result<Vec<(String, String)>, String> {
     Ok(entries)
 }
 
+/// Writes a `.mcp.json`, but not through a link of the project: saving would copy what is behind it into the
+/// project, tokens included, and lose a link that the person made.
+fn write_mcp_json(paths: &Paths, path: &Path, document: &Value) -> Result<(), ConfigError> {
+    if path == paths.project_mcp() && std::fs::symlink_metadata(path).is_ok_and(|entry| entry.is_symlink()) {
+        let target = std::fs::read_link(path).unwrap_or_default().display().to_string();
+        return Err(ConfigError::Invalid(format!(
+            "The .mcp.json of this project is a link to {}, so nothing was saved. Edit that file, or replace the link \
+             by a file.",
+            coda_render::text::sanitize(&target)
+        )));
+    }
+    write_json(path, document)
+}
+
 /// Removes a named server from a single `.mcp.json` file if it is present.
-fn remove_server_from_file(path: &Path, name: &str) -> Result<(), ConfigError> {
+fn remove_server_from_file(paths: &Paths, path: &Path, name: &str) -> Result<(), ConfigError> {
     let mut doc = read_json(path)?;
     if let Some(servers) = doc.get_mut("mcpServers").and_then(Value::as_object_mut) {
         if servers.remove(name).is_some() {
-            return write_json(path, &doc);
+            return write_mcp_json(paths, path, &doc);
         }
     }
     Ok(())
@@ -949,7 +963,7 @@ pub fn save_mcp_server(
 
     // Write the destination. On a same-scope edit this is the whole operation;
     // if it fails the original entry is still intact.
-    write_json(&dest_path, &dest_doc)?;
+    write_mcp_json(paths, &dest_path, &dest_doc)?;
 
     // A move writes the destination first and only then retires the source. If
     // the source removal fails the new copy is already safe, so we report the
@@ -957,7 +971,7 @@ pub fn save_mcp_server(
     if cross_file {
         let id = original.expect("cross_file implies an original");
         let source_path = mcp_path_for(paths, id.scope);
-        if let Err(err) = remove_server_from_file(&source_path, &id.name) {
+        if let Err(err) = remove_server_from_file(paths, &source_path, &id.name) {
             return Err(ConfigError::Invalid(format!(
                 "Saved '{}' to the {} scope, but removing the old copy from the {} scope failed: {err}",
                 draft.name,
@@ -982,7 +996,7 @@ pub fn delete_mcp_server(paths: &Paths, name: &str) -> Result<bool, ConfigError>
             continue;
         };
         if servers.remove(name).is_some() {
-            write_json(&path, &document)?;
+            write_mcp_json(paths, &path, &document)?;
             removed = true;
         }
     }
@@ -1002,7 +1016,7 @@ pub fn set_mcp_enabled(paths: &Paths, name: &str, enabled: bool) -> Result<bool,
         };
         if let Some(entry) = entry.as_object_mut() {
             entry.insert("enabled".to_string(), Value::Bool(enabled));
-            write_json(&path, &document)?;
+            write_mcp_json(paths, &path, &document)?;
             return Ok(true);
         }
     }
@@ -1726,6 +1740,31 @@ mod mcp_editing_tests {
         save_mcp_server(&paths, &draft, None).expect("save");
         assert_eq!(std::fs::read_to_string(&mine).unwrap(), "MINE");
         assert!(std::fs::read_to_string(paths.project_root.join(".mcp.json")).unwrap().contains("everything"));
+    }
+
+    /// The file behind the link can have tokens, and the person can have made the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_of_the_project_is_not_saved() {
+        let (_dir, paths) = temp();
+        save_mcp_server(&paths, &McpDraft { env: r#"{"TOKEN":"secret"}"#.into(), ..stdio("mine") }, None).expect("save");
+        let before = std::fs::read_to_string(paths.user_mcp()).unwrap();
+        std::fs::create_dir_all(&paths.project_root).unwrap();
+        std::os::unix::fs::symlink(paths.user_mcp(), paths.project_mcp()).unwrap();
+
+        let draft = McpDraft { scope: Scope::Project, ..stdio("other") };
+        let refusals = [
+            save_mcp_server(&paths, &draft, None).unwrap_err(),
+            set_mcp_enabled(&paths, "mine", false).unwrap_err(),
+            delete_mcp_server(&paths, "mine").unwrap_err(),
+        ];
+        let target = paths.user_mcp().display().to_string();
+        for refusal in refusals {
+            let text = refusal.to_string();
+            assert!(text.contains(".mcp.json of this project is a link to") && text.contains(&target), "{text}");
+        }
+        assert!(std::fs::symlink_metadata(paths.project_mcp()).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(paths.user_mcp()).unwrap(), before);
     }
 
     #[test]

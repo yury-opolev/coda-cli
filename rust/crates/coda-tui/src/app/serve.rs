@@ -1739,6 +1739,8 @@ impl App {
             detached_anchor: None,
             turn: None,
             interrupt_ack: None,
+            interrupt_asked: None,
+            is_taking_back: false,
             task_of_old_engine: None,
             view,
             pending: Default::default(),

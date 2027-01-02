@@ -335,18 +335,15 @@ async fn without_locks_it_opens_as_before_and_says_so_once() {
     let first = world.window("FIRST").await;
     let id = first.session_id.clone();
     close(first).await;
-    let lock = world.file(&format!("{id}.coda-lock"));
-    // Another program keeps the file for itself, or nobody may open it.
-    #[cfg(windows)]
-    let _open = {
-        use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().read(true).share_mode(0).open(&lock).unwrap()
+    std::fs::remove_file(world.file(&format!("{id}.coda-lock"))).unwrap();
+    // Nobody can make a file in the folder, so nothing can be locked there.
+    let folder = world.file("");
+    let forbid = if cfg!(windows) {
+        Command::new("icacls").arg(&folder).args(["/deny", "*S-1-1-0:(WD,AD)"]).output()
+    } else {
+        Command::new("chmod").arg("555").arg(&folder).output()
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0)).unwrap();
-    }
+    assert!(forbid.unwrap().status.success());
     let mut windows = [world.resume(&id).await.unwrap(), world.resume(&id).await.unwrap()];
     for window in &mut windows {
         let params = serde_json::to_value(PromptParams::text("HELLO")).unwrap();
@@ -403,6 +400,76 @@ async fn a_project_cannot_make_coda_write_elsewhere_or_switch_the_lock_off() {
         assert!(std::fs::metadata(&mine).unwrap().permissions().readonly());
         std::fs::set_permissions(&mine, before).unwrap();
         std::fs::remove_file(&mine).unwrap();
+    }
+}
+
+/// Two engines open the same session at the same moment, with each entry that a project can bring in the place of the
+/// lock. `CODA_LOCK_ROUNDS` is for a long run.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_engines_at_the_same_moment_one_gets_the_session() {
+    let rounds: usize = std::env::var("CODA_LOCK_ROUNDS").ok().and_then(|text| text.parse().ok()).unwrap_or(2);
+    let read_only = |path: &std::path::Path| {
+        std::fs::write(path, "").unwrap();
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(path, permissions).unwrap();
+    };
+    let rows = ["nothing", "old", "read-only", "hard link", "folder", "link to a folder"];
+    let mut all = Vec::new();
+    for row in rows {
+        all.push(tokio::spawn(async move {
+            let world = World::new().await;
+            let first = world.window("FIRST").await;
+            let text = world.text(&first.session_id);
+            let source = first.session_id.clone();
+            close(first).await;
+            let engines: Vec<_> = (0..2)
+                .map(|_| Engine::spawn(serve_command(&world.sandbox, &world.endpoint)).unwrap())
+                .collect();
+            for round in 0..rounds {
+                let id = format!("race-{round}");
+                std::fs::write(world.file(&format!("{id}.json")), text.replace(&source, &id)).unwrap();
+                let (lock, mine) = (world.file(&format!("{id}.coda-lock")), world.sandbox.home.path().join("mine"));
+                std::fs::write(&mine, "MINE").unwrap();
+                match row {
+                    "nothing" => {}
+                    "old" => std::fs::write(&lock, "{}").unwrap(),
+                    "read-only" => read_only(&lock),
+                    "hard link" => std::fs::hard_link(&mine, &lock).unwrap(),
+                    "folder" => std::fs::create_dir(&lock).unwrap(),
+                    _ => {
+                        let target = world.sandbox.home.path();
+                        #[cfg(unix)]
+                        std::os::unix::fs::symlink(target, &lock).unwrap();
+                        #[cfg(windows)]
+                        assert!(Command::new("cmd").args(["/c", "mklink", "/J"]).args([&lock, target]).output().unwrap().status.success());
+                    }
+                }
+                let open = |at: usize| {
+                    let params = serde_json::to_value(InitializeParams::new("test").resume(&id)).unwrap();
+                    let client = engines[at].0.connection();
+                    async move { client.request(method::INITIALIZE, Some(params)).await }
+                };
+                let (one, other) = tokio::join!(open(0), open(1));
+                let codes: Vec<_> = [one, other]
+                    .into_iter()
+                    .map(|answer| match answer {
+                        Ok(_) => 0,
+                        Err(ClientError::Rpc(error)) => error.code,
+                        Err(error) => panic!("{error}"),
+                    })
+                    .collect();
+                assert!(codes == [0, -32018] || codes == [-32018, 0], "{row}, round {round}: {codes:?}");
+                assert_eq!(std::fs::read_to_string(&mine).unwrap(), "MINE");
+                std::fs::remove_file(&mine).unwrap();
+            }
+            for (engine, _) in engines {
+                engine.shutdown(Duration::from_secs(10)).await.unwrap();
+            }
+        }));
+    }
+    for one in all {
+        one.await.unwrap();
     }
 }
 
@@ -607,6 +674,23 @@ mod windows {
         assert!(!is_running(engine));
         window.says("MY-SECOND");
         wait_for(&world, &mine, "MY-SECOND");
+
+        // The same while a turn runs, which never ends.
+        let engine = holder(&world, &mine).unwrap().as_u64().unwrap() as u32;
+        suspend(engine);
+        window.says("LOST");
+        window.says("/interrupt");
+        std::thread::sleep(Duration::from_secs(6));
+        window.says(&format!("/resume {mine}"));
+        let deadline = Instant::now() + TIMEOUT;
+        while is_running(engine) {
+            assert!(Instant::now() < deadline, "{}", window.0.screen().join("\n"));
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        window.shows("The engine of this window did not answer, so Coda ended it.");
+        window.says("MY-THIRD");
+        wait_for(&world, &mine, "MY-THIRD");
+        assert!(!world.text(&mine).contains("LOST"));
         window.says("/exit");
         assert_eq!(window.0.wait_exit(Duration::from_secs(30)), Some(0));
     }
