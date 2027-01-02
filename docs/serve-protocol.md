@@ -176,7 +176,7 @@ the historical goal/startup details are not a promise of identical defaults.
 
 | Method | Params | Result |
 |---|---|---|
-| `initialize` | `{ protocolVersion: string, clientInfo?: string, apiKey?: string, sessionId?: string, restore?: true\|false\|"suspended" }` | `{ protocolVersion: string, sessionId: string, serverInfo: string, telemetryLogPath?: string, restored?: RestoredSummary }` |
+| `initialize` | `{ protocolVersion: string, clientInfo?: string, apiKey?: string, sessionId?: string, restore?: true\|false\|"suspended", fork?: boolean, handOverKey?: string }` | `{ protocolVersion: string, sessionId: string, serverInfo: string, telemetryLogPath?: string, restored?: RestoredSummary, forkedFrom?: string }` |
 | `session/prompt` | `{ text?, images?: [{ mediaType, base64 }], sender?: { handle, title?, isSession, approvalsOff? } }` | `{ ok, stopReason?, interrupted, goalStatus? }` |
 | `session/interrupt` | `{ turnId? }` | `{ ok }` |
 | `session/steer` | `{ text, images?: [{ mediaType, base64 }], sender?: { handle, title?, isSession, approvalsOff? } }` | `{ ok, messageId?, rejectedReason?, rejectedDetail? }` |
@@ -281,6 +281,7 @@ in one line. No snapshot has it: show it also when the cursor of `session/getSta
 |---|---|
 | `permissionRuleRefused` | a deny rule refused a call, also one of a subagent or a scheduled run |
 | `permissionRuleInvalid` | once, before the answer to `initialize`: a rule or a settings file cannot be used as it stands |
+| `sessionNotLocked` | once: [a session cannot be locked here](#one-session-in-one-engine-rust--sessionlock-capability), so a second engine on it is not noticed |
 
 ### Host system context (Rust) — `session.systemContext` capability
 
@@ -365,11 +366,57 @@ A person can give the session a name.
 - **Where to read it:** `sessionName` in the answer of `initialize`, when the resumed session has a name, and `name`
   in `session/listSessions`. Without a name the field is missing.
 
-### One session in two engines (Rust)
+### One session in one engine (Rust) — `session.lock` capability
 
-Nothing stops two engines from opening the same session. Each one keeps the whole conversation and writes all of it
-with its next save, so the last one replaces what the other one added. Before a client goes on with a session after
-a pause, it can ask:
+Each engine keeps the whole conversation and writes all of it with its next save. So only one engine on a computer
+can have a session active. Several clients of that engine are no problem. `initialize` with the `sessionId` of a
+session that is active in another engine is refused. Nothing was read or written, and the engine can be initialized
+again with the same session or another one:
+
+```jsonc
+{ "code": -32018,
+  "message": "This session is already open in another window (process 4711, since 08:12). To work on a separate copy, run coda --fork <id>.",
+  "data": { "kind": "sessionInUse", "sessionId": "<id>", "processId": 4711, "since": "2027-01-02T07:12:00+00:00" } }
+```
+
+- **Capability:** `initialize` → `capabilities["session.lock"]` is `{ "supported": true }`. An older engine omits it,
+  and does not notice that a session is active elsewhere.
+- **The lock** is one of the operating system, on `<cwd>/.coda/sessions/<sessionId>.lock`, so it ends with the process,
+  however that ends. It belongs to the folder and the id together. The text of the file is information only: it names
+  the process for the person, and `processId` and `since` are missing when it cannot be read. A file without a holder
+  blocks nothing, and it is not deleted.
+- **When it is taken:** before the session is read, and for a new session with its first save.
+- **When it ends:** with the process, when the client closes stdin, with `shutdown`, after a successful
+  `session/prepareRestart`, and when the engine goes to another session (`initialize`, `session/fork`). The engine saves
+  nothing in that session from then on. A refused `initialize` keeps the session that the engine had.
+- **The engine waits** up to three seconds for a session that is in use, because another one can be closing.
+- **Without locks** (some network file systems), or when the lock file cannot be opened, the session is opened as by
+  an older engine, and one `event/notice` of the kind `sessionNotLocked` says so.
+- **Deleting the file by hand** is harmless when no engine has the session. While one has it, Windows refuses the
+  deletion. Other systems allow it, and then a second engine can open the session.
+- **A copy:** `initialize { sessionId, fork: true }` opens a copy under a new id. The original is only read, so it can be
+  active elsewhere. The answer has the new `sessionId`, and `forkedFrom`. An engine that answers without `forkedFrom`
+  opened the original: ask it for `session/fork`. `fork` does not go with `restore` (`-32602`).
+- **Writers beside the engine:** `session/import` takes a new id when the session of the bundle exists or is active.
+  `session/setName`, `session/rewind` and `session/compact` only ever change the engine's own session.
+
+To replace an engine by another one on the same session, without a moment in which a third one can take it:
+
+```jsonc
+// 1. to the old engine, when the new one answers requests (it needs `initialize`)
+{ "method": "session/handOver" }              // result { "ok": true, "key": "…" }
+// 2. to the new engine
+{ "method": "initialize", "params": { "protocolVersion": "1", "sessionId": "<id>", "handOverKey": "…" } }
+// 3. stop the old engine. Or, when the new one did not come:
+{ "method": "session/takeBack" }              // result { "ok": true }
+```
+
+From `session/handOver` until `session/takeBack` the old engine saves nothing and begins no turn. `session/handOver`
+waits up to ten seconds for a turn that is running, and is then refused (`-32603`). The key works once. It is missing when
+the new engine needs none: the session was never saved, or there are no locks.
+
+An older Coda, or an engine on another computer, does not know the lock. Before a client goes on with a session after
+a pause, it can ask whether that happened:
 
 ```jsonc
 // request (requires `initialize`)
@@ -857,7 +904,8 @@ decision the stand-in made on their behalf.
 loads the transcript and persisted metadata before session initialization. If a transcript
 exists at `<cwd>/.coda/sessions/<sessionId>.json`, its history is loaded and the session adopts
 that id (subsequent turns persist back to the same file). If no transcript exists for that id,
-`initialize` fails with `-32002` "session not found" rather than silently starting fresh — omit
+`initialize` fails with `-32002` "session not found" rather than silently starting fresh, and with `-32018` when
+[another engine has the session active](#one-session-in-one-engine-rust--sessionlock-capability) — omit
 `sessionId` to start a new session (the returned `sessionId` is then newly generated). Transcripts
 are written automatically after every turn. Resumed metadata is applied before session
 initialization. Although clients should send `initialize` first, the first `session/prompt` can
@@ -1675,6 +1723,8 @@ something was interrupted or declined.
 |---|---|---|
 | `-32016` | `restart pending` | The engine is draining for a planned restart and refuses new work; also a second `session/prepareRestart` while one is in progress. |
 | `-32017` | `restart file format N is newer than this Coda supports (1)` | `initialize { restore }` found a newer restart file; nothing was changed, retry without `restore`. |
+
+A successful `session/prepareRestart` also gives the session free, so the next engine can start before this one ends.
 
 ## Coda → Orchestrator (server-initiated requests — you MUST answer; the agent blocks)
 | Method | Params | Reply |

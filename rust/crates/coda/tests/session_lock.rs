@@ -3,6 +3,9 @@
 
 coda_test_home::guard!();
 
+#[cfg(windows)]
+#[path = "support/conpty.rs"]
+mod conpty;
 mod support;
 
 use std::path::PathBuf;
@@ -12,7 +15,7 @@ use std::time::{Duration, Instant};
 use coda_boot::SessionIntent;
 use coda_client::{ClientError, Connection, Engine, Inbound};
 use coda_proto::messages::{method, InitializeParams, PromptParams};
-use coda_tui::api::boot::{boot, BootError, Booted};
+use coda_tui::api::boot::{boot, boot_replacing, BootError, Booted, Predecessor, StopReason};
 use serde_json::{json, Value};
 use support::{scripted_provider, serve_command, sse_event, text_turn, Sandbox};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -244,16 +247,21 @@ fn kill(process: u32) {
     assert!(done.status.success(), "{done:?}");
 }
 
-/// Starts a program that goes on for a minute without Coda, and writes its process ID in `child.txt`.
-fn dev_server() -> String {
-    let command = if cfg!(windows) {
-        "powershell -NoProfile -Command \"(Start-Process ping -ArgumentList '-n','60','127.0.0.1' \
-         -WindowStyle Hidden -PassThru).Id | Set-Content child.txt\""
-    } else {
-        "nohup setsid sleep 60 >/dev/null 2>&1 & echo $! > child.txt"
+/// Starts a program that goes on for a minute, and writes its process ID in `child.txt`. `is_own`: the engine's
+/// own child, which gets each handle that can be inherited. Coda ends it when it closes, so for a close the
+/// program comes loose first.
+fn dev_server(is_own: bool) -> String {
+    let command = match (cfg!(windows), is_own) {
+        (true, true) => "Set-Content child.txt $PID; Start-Sleep 60",
+        (true, false) => {
+            "(Start-Process ping -ArgumentList '-n','60','127.0.0.1' -WindowStyle Hidden -PassThru).Id | \
+             Set-Content child.txt"
+        }
+        (false, true) => "echo $$ > child.txt; exec sleep 60",
+        (false, false) => "setsid sleep 60 >/dev/null 2>&1 & echo $! > child.txt",
     };
     let tool = json!({ "type": "tool_use", "id": "toolu_1", "name": "run_command", "input": {} });
-    let input = json!({ "command": command }).to_string();
+    let input = json!({ "command": command, "waitSeconds": if is_own { 0 } else { 20 } }).to_string();
     support::message_start()
         + &sse_event("content_block_start", json!({ "type": "content_block_start", "index": 0, "content_block": tool }))
         + &sse_event(
@@ -280,7 +288,7 @@ fn is_running(process: u32) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_program_that_outlives_coda_does_not_keep_the_session() {
     for is_killed in [true, false] {
-        let world = World::scripted(vec![text_turn("HELLO"), dev_server(), text_turn("STARTED")]).await;
+        let world = World::scripted(vec![text_turn("HELLO"), dev_server(is_killed), text_turn("STARTED")]).await;
         let first = world.window("FIRST").await;
         let id = first.session_id.clone();
         close(first).await;
@@ -290,7 +298,15 @@ async fn a_program_that_outlives_coda_does_not_keep_the_session() {
         window.connection.request(method::SET_PERMISSION_MODE, Some(mode)).await.unwrap();
         prompt(&mut window, "START").await;
         let file = world.sandbox.cwd.path().join("child.txt");
-        let child: u32 = std::fs::read_to_string(&file).unwrap().trim().parse().unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        let child: u32 = loop {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            if let Ok(child) = text.trim().parse() {
+                break child;
+            }
+            assert!(Instant::now() < deadline, "the program did not start");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
         if is_killed {
             kill(process_id(&window));
             drop(window);
@@ -298,11 +314,18 @@ async fn a_program_that_outlives_coda_does_not_keep_the_session() {
             close(window).await;
         }
         assert!(is_running(child), "the test needs a program that goes on");
-        let again = world.resume(&id).await;
+        let again = world.resume(&id).await.map(|again| again.engine);
+        let refusal = again.as_ref().err().map(ToString::to_string);
+        if let Ok(engine) = again {
+            engine.shutdown(Duration::from_secs(10)).await.unwrap();
+        }
+        // On Windows a program that had the handle could not keep the lock, but the file.
+        let deleted = std::fs::remove_file(world.file(&format!("{id}.lock")));
         let was_running = is_running(child);
         kill(child);
         assert!(was_running, "the test needs a program that goes on");
-        close(again.unwrap()).await;
+        assert_eq!(refusal, None);
+        deleted.unwrap();
     }
 }
 
@@ -339,5 +362,199 @@ async fn without_locks_it_opens_as_before_and_says_so_once() {
     }
     for window in windows {
         close(window).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_engine_hands_its_session_over_and_nobody_gets_in_between() {
+    let world = World::new().await;
+    let mut old = world.window("FIRST").await;
+    let id = old.session_id.clone();
+    let intent = SessionIntent::Resume(id.clone());
+    let replaces = |old: &Booted| Predecessor { connection: old.connection.clone(), session_id: Some(old.session_id.clone()) };
+
+    // The replacement fails after the old engine handed over.
+    let before = replaces(&old);
+    let handed = before.connection.request(method::HAND_OVER, None).await.unwrap();
+    assert!(handed["key"].is_string());
+    refused(world.resume(&id).await);
+    before.takes_back().await;
+    prompt(&mut old, "GOES-ON").await;
+    assert!(world.text(&id).contains("GOES-ON"));
+    // The same when it is cancelled at once.
+    let command = serve_command(&world.sandbox, &world.endpoint);
+    let stop = std::future::ready(StopReason::Cancelled);
+    let stopped = boot_replacing(command, &intent, "coda-test", &mut |_| {}, stop, Some(&before)).await;
+    assert!(matches!(stopped, Err(BootError::Stopped(_))));
+    before.takes_back().await;
+    prompt(&mut old, "STILL-GOES-ON").await;
+
+    // Twice: an engine that got the session in this way hands it over again.
+    for text in ["SECOND", "THIRD"] {
+        let (command, before) = (serve_command(&world.sandbox, &world.endpoint), replaces(&old));
+        let start = Instant::now();
+        let mut new =
+            boot_replacing(command, &intent, "coda-test", &mut |_| {}, std::future::pending(), Some(&before)).await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10), "it does not wait for the lock: {:?}", start.elapsed());
+        assert_refusal(&refused(world.resume(&id).await), process_id(&new), &id);
+        close(old).await;
+        assert_refusal(&refused(world.resume(&id).await), process_id(&new), &id);
+        prompt(&mut new, text).await;
+        old = new;
+    }
+    let text = world.text(&id);
+    assert!(["GOES-ON", "STILL-GOES-ON", "SECOND", "THIRD"].iter().all(|part| text.contains(part)), "{text}");
+    kill(process_id(&old));
+    close(world.resume(&id).await.unwrap()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_planned_restart_the_next_engine_can_start_before_the_old_one_ends() {
+    let world = World::new().await;
+    let old = world.window("FIRST").await;
+    let id = old.session_id.clone();
+    old.connection.request(method::PREPARE_RESTART, Some(json!({ "drainTimeoutMs": 0 }))).await.unwrap();
+    let (engine, _inbound) = Engine::spawn(serve_command(&world.sandbox, &world.endpoint)).unwrap();
+    let params = InitializeParams::new("test").resume(&id).with_restore(coda_proto::messages::RestoreMode::Resume);
+    let answer = engine.connection().request(method::INITIALIZE, Some(serde_json::to_value(params).unwrap())).await.unwrap();
+    assert_eq!(answer["restored"]["applied"], true, "{answer}");
+    let saved = world.text(&id);
+    close(old).await;
+    assert_eq!(world.text(&id), saved);
+    refused(world.resume(&id).await);
+    engine.shutdown(Duration::from_secs(10)).await.unwrap();
+}
+
+/// Not a test of its own: the console helper the screen reader runs.
+#[cfg(windows)]
+#[test]
+fn console_helper() {
+    if let Ok(mode) = std::env::var(conpty::HELPER_ENV) {
+        conpty::helper_main(&mode);
+    }
+}
+
+/// The windows of a person, under a real console host.
+#[cfg(windows)]
+mod windows {
+    use super::*;
+
+    use super::conpty::{Pty, HELPER_ENV, SERIAL};
+
+    struct Window(Pty);
+
+    impl Window {
+        fn open(world: &World, args: &str) -> Self {
+            let line = format!(
+                "\"{}\" {args} --engine-arg=--api-key --engine-arg=sk-fixture-not-a-real-key --engine-arg=--no-mcp \
+                 --engine-arg=--endpoint --engine-arg={}",
+                support::coda_exe().display(),
+                world.endpoint
+            );
+            let home = world.sandbox.home.path().display().to_string();
+            let scrubbed = support::scrubbed_env_vars();
+            let env: Vec<_> = [("CODA_HOME", home.clone()), ("CODA_USER_MCP_DIR", home)]
+                .into_iter()
+                .chain(scrubbed.iter().map(|name| (name.as_str(), String::new())))
+                .collect();
+            Self(Pty::spawn(&line, &env, Some(world.sandbox.cwd.path()), 200, 40))
+        }
+
+        fn shows(&self, text: &str) -> String {
+            let whole = |screen: &[String]| screen.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+            match self.0.wait_for_screen(Duration::from_secs(60), |screen| whole(screen).contains(text)) {
+                Ok(screen) => whole(&screen),
+                Err(screen) => panic!("not shown: {text}\n{}", screen.join("\n")),
+            }
+        }
+
+        fn says(&self, text: &str) {
+            self.0.send(format!("\x1b[200~{text}\x1b[201~").as_bytes());
+            std::thread::sleep(Duration::from_millis(300));
+            self.0.send(b"\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_");
+        }
+    }
+
+    #[test]
+    fn a_window_keeps_its_session_and_never_locks_itself_out() {
+        if std::env::var(HELPER_ENV).is_ok() {
+            return;
+        }
+        let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let world = runtime.block_on(World::new());
+        let other = runtime.block_on(world.window("IN-ANOTHER-WINDOW"));
+        let other_id = other.session_id.clone();
+
+        let window = Window::open(&world, "--name Mine");
+        window.shows("ready");
+        window.says("MY-FIRST");
+        window.shows("FIXTURE-REPLY");
+        let mine = world.files().into_iter().filter_map(|name| name.strip_suffix(".json").map(str::to_owned));
+        let mine = mine.into_iter().find(|id| *id != other_id).unwrap();
+
+        // `/resume` of the session of somebody else: this window goes on with its own.
+        window.says(&format!("/resume {other_id}"));
+        let text = window.shows("Nothing was changed; the current engine keeps running.");
+        assert!(text.contains("Could not resume the session: This session is already open in another window (process"), "{text}");
+        assert!(text.contains(&format!("run coda --fork {other_id}. Nothing was changed")), "{text}");
+        window.says("MY-SECOND");
+        wait_for(&world, &mine, "MY-SECOND");
+
+        // Its own session again, and a reload: a new engine each time.
+        for (command, done, text) in [
+            (format!("/resume {mine}"), format!("Resumed session {mine}."), "MY-THIRD"),
+            ("/plugin reload".to_owned(), "MY-THIRD".to_owned(), "MY-FOURTH"),
+            (format!("/resume {mine}"), format!("Resumed session {mine}."), "MY-FIFTH"),
+        ] {
+            let before = holder(&world, &mine);
+            window.says(&command);
+            let deadline = Instant::now() + TIMEOUT;
+            while holder(&world, &mine) == before && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_ne!(holder(&world, &mine), before, "{command}: a new engine has the session");
+            window.shows(&done);
+            std::thread::sleep(Duration::from_secs(1));
+            window.says(text);
+            wait_for(&world, &mine, text);
+        }
+
+        // A second window of it, before and after the first one is killed.
+        let second = Window::open(&world, &format!("--resume {mine}"));
+        let code = second.0.wait_exit(Duration::from_secs(30));
+        assert!(code.is_some_and(|code| code != 0), "{code:?}");
+        let refusal = "Error: This session is already open in another window (process";
+        // The terminal is a moment behind.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !second.0.output().contains(refusal) {
+            assert!(Instant::now() < deadline, "{}", second.0.output());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(window);
+        let again = Window::open(&world, "--continue");
+        again.shows("MY-FIFTH");
+        // From one session to another and back: the engine of the first one is still closing.
+        runtime.block_on(close(other));
+        again.says(&format!("/resume {other_id}"));
+        again.shows(&format!("Resumed session {other_id}."));
+        again.says(&format!("/resume {mine}"));
+        again.shows(&format!("Resumed session {mine}."));
+        again.says("/exit");
+        assert_eq!(again.0.wait_exit(Duration::from_secs(30)), Some(0));
+    }
+
+    fn wait_for(world: &World, id: &str, text: &str) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !world.text(id).contains(text) {
+            assert!(Instant::now() < deadline, "{text} was not saved");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+
+    fn holder(world: &World, id: &str) -> Option<Value> {
+        let text = std::fs::read_to_string(world.file(&format!("{id}.lock"))).ok()?;
+        serde_json::from_str::<Value>(&text).ok()?.get("processId").cloned()
     }
 }

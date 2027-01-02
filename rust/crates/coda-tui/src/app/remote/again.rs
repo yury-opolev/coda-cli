@@ -15,7 +15,7 @@ use crate::remote::{kept, RemoteSettings};
 
 const NOT_AGAIN: &str = "This session did not connect to push-messenger again.";
 const AWAY: &str = "push-messenger cannot be reached now, so this session is not connected again yet. Coda goes on trying.";
-const HELD: &str = "push-messenger still has this session in use: it is open in another terminal, or its last run is not \
+const HELD: &str = "push-messenger still has this session in use: it is open elsewhere, or its last run is not \
                     released yet. Coda goes on trying for about two minutes.";
 const GONE: &str = "This session was disconnected from push-messenger meanwhile, or the server was changed, so it does not \
                     connect again. Run /remote-control to connect it.";
@@ -30,7 +30,7 @@ const PLACE_SOON_WAIT: Duration = Duration::from_secs(4);
 /// surely later.
 const PLACE_HELD: Duration = Duration::from_secs(100);
 const PLACE_WAIT: Duration = Duration::from_secs(10);
-const UNKNOWN: &str = "Coda could not find out whether this session went on in another terminal. Run /remote-control to try again.";
+const UNKNOWN: &str = "Coda could not find out whether this session went on elsewhere. Run /remote-control to try again.";
 /// The engine can be busy, or is being replaced. Nobody may be there to connect again, so one look that fails
 /// ends nothing.
 const CHECK_TRIES: u8 = 6;
@@ -72,7 +72,7 @@ pub(super) struct Looked {
 
 struct Found {
     ready: Ready,
-    /// The mode, and whether another window went on with the session.
+    /// The mode, and whether the session went on elsewhere.
     engine: Result<(String, bool), String>,
 }
 
@@ -236,7 +236,7 @@ impl App {
     }
 
     /// Before a prompt of the chat begins a turn. `false`: not now, or never here. The turn would replace what
-    /// another window added since the last look.
+    /// an older Coda, or one on another computer, added since the last look.
     pub(super) async fn remote_may_begin(&mut self) -> bool {
         let result = has_gone_on(&self.connection, PROMPT_CHECK).await;
         match (result, &mut self.remote.active) {
@@ -254,7 +254,7 @@ impl App {
     }
 
     /// The server let the session in. Until it is clear that it may have the chat, nothing from there is
-    /// taken: during the last try another window can have ended it or gone on with it.
+    /// taken: during the last try it can have been ended, or gone on, elsewhere.
     pub(super) fn remote_checks(&mut self) {
         let Some(active) = &mut self.remote.active else { return };
         active.is_unsure = true;
@@ -308,7 +308,7 @@ impl App {
         let id = coda_render::text::sanitize(self.state.session_id.as_deref().unwrap_or_default());
         let next = if is_asked { ", then run /remote-control." } else { ". Then it connects again." };
         let text = format!(
-            "This session went on in another terminal, and this window does not have that part. So it is not connected \
+            "This session went on elsewhere, and this window does not have that part. So it is not connected \
              here. Load it with /resume {id}{next}"
         );
         self.notice(text, NoticeLevel::Warning);
@@ -544,14 +544,15 @@ async fn find_out(engine: &Connection) -> Result<(String, bool), String> {
     Ok((mode_of(engine).await?, has_gone_on))
 }
 
-/// Whether another window went on with the session since the engine read it. Then the next prompt here would
+/// Whether the session went on elsewhere since the engine read it: an older Coda does not know the lock of a
+/// session, and no lock holds for another computer. Then the next prompt here would
 /// replace that part. An engine of before does not know, and the session connects as it did.
 async fn has_gone_on(engine: &Connection, wait: Duration) -> Result<bool, String> {
     let asked = engine.request(method::CHECK_SAVED, None);
     match tokio::time::timeout(wait, asked).await {
         Ok(Ok(answer)) => Ok(answer["changedElsewhere"] == true),
         Ok(Err(ClientError::Rpc(error))) if error.code == error_codes::METHOD_NOT_FOUND => Ok(false),
-        _ => Err("The engine did not say whether the session went on in another terminal.".to_owned()),
+        _ => Err("The engine did not say whether the session went on elsewhere.".to_owned()),
     }
 }
 

@@ -32,7 +32,7 @@ might infer from its name. Unsupported operations are listed separately.
 
 | Method | Class | Contract / limitation |
 |---|---|---|
-| `initialize` | Reusable | Negotiate the connection, optionally resume a validated saved session; returns session/engine identity, capabilities and baseline event cursor. With `restore` (`true` / `"suspended"`, or the `coda serve --restore` default) it also applies the restart file a previous engine wrote with `session/prepareRestart` and reports it in `restored`; a newer file format is `-32017` with no side effects. Clients initialize before running work. |
+| `initialize` | Reusable | Negotiate the connection, optionally resume a validated saved session; returns session/engine identity, capabilities and baseline event cursor. With `restore` (`true` / `"suspended"`, or the `coda serve --restore` default) it also applies the restart file a previous engine wrote with `session/prepareRestart` and reports it in `restored`; a newer file format is `-32017` with no side effects. A session that another engine has active is `-32018` (`data`: `schemas/SessionInUseData.json`). With `fork` it opens a copy, and the original is only read. Clients initialize before running work. |
 | `shutdown` | Reusable | Stop this engine; not a user/browser detach operation. |
 | `session/prompt` | Reusable | Run one foreground turn; response arrives when execution ends. A concurrent prompt is refused, not queued. Optional `sender` (`{ handle, title?, isSession, approvalsOff? }`) says that another agent wrote the text. |
 | `session/interrupt` | Reusable | Request cancellation of the active turn. Observe terminal state; a request acknowledgement alone is not completion. |
@@ -62,7 +62,9 @@ might infer from its name. Unsupported operations are listed separately.
 | `session/setSystemPrompt` | Reusable | Set/clear the session prompt override for subsequent turns. |
 | `session/setSystemContext` | Reusable | Set (`text` string) or remove (`text` null/absent) one keyed host-provided block appended after the system prompt, for the main agent, its steers and its subagents. Params `{ sessionId, key, text, transient }`; result `{ ok, keys }`. A `transient` block is not saved and not forked. Requires initialize; advertised as capability `session.systemContext`; saved with the session. See [serve-protocol](../serve-protocol.md#host-system-context-rust--sessionsystemcontext-capability). |
 | `session/setName` | Reusable | Name the session for the person: 1 to 60 characters, without control, direction and invisible characters. Params `{ sessionId, name }`; result `{ ok, name }`. Requires initialize; advertised as capability `session.name`; kept in the session file, and not copied by a fork. See [serve-protocol](../serve-protocol.md#the-name-of-a-session-rust--sessionname-capability). |
-| `session/checkSaved` | Reusable | Whether another engine went on with this session: the conversation in the session file is not the one that this engine read or saved last. No params; result `{ changedElsewhere }`. Requires initialize. See [serve-protocol](../serve-protocol.md#one-session-in-two-engines-rust). |
+| `session/checkSaved` | Reusable | Whether another engine went on with this session: the conversation in the session file is not the one that this engine read or saved last. No params; result `{ changedElsewhere }`. Requires initialize. See [serve-protocol](../serve-protocol.md#one-session-in-one-engine-rust--sessionlock-capability). |
+| `session/handOver` | Reusable | Let the engine that replaces this one have the session. No params; result `{ ok, key? }`, and the key goes into `initialize.handOverKey`. Until `session/takeBack` this engine saves nothing and begins no turn. Requires initialize; advertised as capability `session.lock`. See [serve-protocol](../serve-protocol.md#one-session-in-one-engine-rust--sessionlock-capability). |
+| `session/takeBack` | Reusable | The other engine did not come: this one goes on with the session, and the key is void. No params; result `{ ok }`. Requires initialize. See [serve-protocol](../serve-protocol.md#one-session-in-one-engine-rust--sessionlock-capability). |
 | `session/setGoal` | Reusable | Configure the session goal and budgets; not fleet scheduling. |
 | `config/describe` | Reusable | Describe ownership, mutability, applicability and safe effective values. Available before initialize. |
 | `config/set` | Reusable | Delegate supported session settings to their validated setters. Refuse startup-only, file-owned and client-local settings. |
@@ -108,8 +110,9 @@ Engine-specific JSON-RPC error codes: `-32002` (session not found),
 `-32011` (not initialized), `-32012` (stale history epoch), `-32013` (history
 length moved), `-32014` (unknown or already resolved request), `-32015`
 (outcome does not match the request kind), `-32016` (`restart pending`: the
-engine is draining for a planned restart) and `-32017` (the restart file's
-format is newer than this engine supports; `initialize` changed nothing).
+engine is draining for a planned restart), `-32017` (the restart file's
+format is newer than this engine supports; `initialize` changed nothing) and
+`-32018` (another engine has the session active; `initialize` changed nothing).
 
 Initialization shares the foreground exclusion slot with prompts and history
 mutations. A concurrent initialize or an initialize during an active operation
@@ -155,7 +158,7 @@ the same structured projection regardless of that hint.
 | `event/turnComplete`, `event/stop` | Legacy turn termination notifications. Turn completion is distinct from the engine becoming ready for another prompt. |
 | `event/usage`, `event/streamProgress` | Reported response usage (uncached `inputTokens` plus additive cache categories and `totalInputTokens`) and streaming progress; do not silently interpret last-response usage as cumulative. |
 | `event/error`, `event/limitReached` | Execution errors and enforced limits. |
-| `event/notice` | One line for the person that is no error: a deny rule refused a call, or a permission rule has a mistake. See [Permission rules](../serve-protocol.md#permission-rules-rust). |
+| `event/notice` | One line for the person that is no error: a deny rule refused a call, a permission rule has a mistake, or a session cannot be locked. See [Permission rules](../serve-protocol.md#permission-rules-rust). |
 | `event/steeringDelivered` | Inbox entries injected at a safe boundary, not proof of provider receipt or execution. |
 | `event/taskStarted`, `event/taskOutput`, `event/taskCompleted` | Task lifecycle: one start and one completion per task (kind, title — absent only for legacy restored tasks, owning agent, mode) and throttled, bounded, secret-redacted output (≤ 4 frames/s per task, ≤ 2 000 chars, withheld while the client is not reading). A subagent re-created by a planned-restart restore starts again with `resumed: true`. `session/listTasks` stays authoritative. |
 | `event/taskSuspended`, `event/taskResumed` | A subagent paused at a safe point (`reason`: `requested`, `parent` or `restart`; status `suspended`, not finished) and continued. |

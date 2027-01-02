@@ -79,6 +79,8 @@ pub const PHASE_OPENING: &str = "opening session";
 
 /// Longer than the engine itself waits for the end of a turn.
 const HAND_OVER_WAIT: Duration = Duration::from_secs(12);
+/// The person waits for the end of the restart meanwhile.
+const TAKE_BACK_WAIT: Duration = Duration::from_secs(2);
 
 /// How many still-starting MCP servers a status names before summarising.
 const NAMED_SERVERS: usize = 3;
@@ -195,7 +197,7 @@ impl Predecessor {
     /// The new engine did not come: the old one goes on with its session.
     pub async fn takes_back(&self) {
         let asked = self.connection.request(method::TAKE_BACK, None);
-        let _ = tokio::time::timeout(HAND_OVER_WAIT, asked).await;
+        let _ = tokio::time::timeout(TAKE_BACK_WAIT, asked).await;
     }
 }
 

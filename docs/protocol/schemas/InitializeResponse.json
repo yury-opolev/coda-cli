@@ -49,6 +49,13 @@
         "null"
       ],
       "description": "The name of the resumed session, when it has one."
+    },
+    "forkedFrom": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The session that `initialize.fork` copied."
     }
   },
   "required": [

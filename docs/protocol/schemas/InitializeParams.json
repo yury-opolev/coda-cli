@@ -54,6 +54,20 @@
         "$ref": "#/$defs/SystemContextEntry"
       },
       "description": "Host-provided system context applied before the first turn; replaces\nany context saved with a resumed session. Needs the\n[`SYSTEM_CONTEXT_CAPABILITY`] capability (older engines ignore it)."
+    },
+    "fork": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "Opens a copy of `sessionId` under a new id. The original is only read, so it can be active in another\nengine. Needs the [`SESSION_LOCK_CAPABILITY`] capability: an older engine opens the original."
+    },
+    "handOverKey": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The key from `session/handOver` of the engine that this one replaces."
     }
   },
   "required": [

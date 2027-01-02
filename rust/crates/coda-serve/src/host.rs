@@ -5017,12 +5017,16 @@ impl ServeBackend for ServeHost {
 
     async fn session_hand_over(&self) -> Result<Value, RpcError> {
         let end = tokio::time::Instant::now() + HAND_OVER_WAIT;
+        let taken_back = self.lease.taken_back();
         loop {
             self.presentation.persist_now().await;
             {
                 // No save and no turn is under way, and none begins meanwhile.
                 let _writer = self.presentation.lock_writer().await;
                 let busy = self.turn_active.lock().expect("turn_active poisoned");
+                if self.lease.taken_back() != taken_back {
+                    return Err(RpcError::cancelled());
+                }
                 if !*busy {
                     let key = self
                         .lease
@@ -5040,7 +5044,11 @@ impl ServeBackend for ServeHost {
     }
 
     async fn session_take_back(&self) -> Result<Value, RpcError> {
-        self.lease.take_back();
+        {
+            // Not between the look of a hand-over and its offer.
+            let _turn = self.turn_active.lock().expect("turn_active poisoned");
+            self.lease.take_back();
+        }
         // What had to wait meanwhile.
         self.presentation.notify();
         self.main_wake.notify_one();
@@ -21488,6 +21496,21 @@ mod tests {
             };
             let (answer, ()) = tokio::join!(call(&host, "session/handOver", json!({})), ends);
             assert!(answer.unwrap()["key"].is_string());
+        }
+
+        #[tokio::test]
+        async fn a_hand_over_that_still_waits_is_over_when_the_session_is_taken_back() {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _) = started(dir.path()).await;
+            let turn = host.try_claim_turn("t", "", TurnKind::Maintenance).unwrap();
+            let cancels = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                call(&host, "session/takeBack", json!({})).await.unwrap();
+                drop(turn);
+            };
+            let (answer, ()) = tokio::join!(call(&host, "session/handOver", json!({})), cancels);
+            answer.unwrap_err();
+            prompt(&host, "GOES-ON").await.unwrap();
         }
 
         #[tokio::test]

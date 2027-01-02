@@ -23,7 +23,7 @@ struct Chat {
     inbound: mpsc::UnboundedReceiver<Inbound>,
     /// What the engine was asked, and the mode that it is in.
     engine: Arc<Mutex<Vec<(String, Value)>>>,
-    /// Whether another window went on with the session; `None`: the engine cannot say.
+    /// Whether the session went on elsewhere; `None`: the engine cannot say.
     changed: Arc<Mutex<Option<bool>>>,
     /// The user's folder: a test never writes into the real one.
     _home: tempfile::TempDir,

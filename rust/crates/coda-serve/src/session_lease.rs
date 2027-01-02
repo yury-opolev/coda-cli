@@ -5,7 +5,7 @@
 //! session asks [`SessionLease::may_write`] first, so an engine that gave the session away writes nothing.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
@@ -43,12 +43,19 @@ pub struct SessionLease {
     active: Mutex<Active>,
     sink: Arc<ServeSink>,
     is_told: AtomicBool,
+    taken_back: AtomicU64,
 }
 
 impl SessionLease {
     pub fn new(working_dir: impl Into<PathBuf>, session: impl Into<String>, sink: Arc<ServeSink>) -> Self {
         let active = Active { session: session.into(), since: Utc::now(), hold: Hold::NotYet };
-        Self { working_dir: working_dir.into(), active: Mutex::new(active), sink, is_told: AtomicBool::new(false) }
+        Self {
+            working_dir: working_dir.into(),
+            active: Mutex::new(active),
+            sink,
+            is_told: AtomicBool::new(false),
+            taken_back: AtomicU64::new(0),
+        }
     }
 
     /// Takes a session that this engine is about to open. `key`: from the engine that it replaces.
@@ -124,6 +131,7 @@ impl SessionLease {
 
     /// The other engine did not come.
     pub fn take_back(&self) {
+        self.taken_back.fetch_add(1, Ordering::SeqCst);
         let mut active = self.active();
         if let Hold::Offered(lock) = &mut active.hold {
             let mut lock = lock.take();
@@ -132,6 +140,11 @@ impl SessionLease {
             }
             active.hold = Hold::Held(lock);
         }
+    }
+
+    /// How often: an offer that waited meanwhile is void.
+    pub fn taken_back(&self) -> u64 {
+        self.taken_back.load(Ordering::SeqCst)
     }
 
     /// The engine is done with the session, also when its process goes on.

@@ -1,0 +1,35 @@
+{
+  "type": "object",
+  "properties": {
+    "kind": {
+      "type": "string",
+      "description": "`sessionInUse`."
+    },
+    "sessionId": {
+      "type": "string"
+    },
+    "processId": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0,
+      "description": "The process that has the session, when it is known. Information for a person only."
+    },
+    "since": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "RFC 3339."
+    }
+  },
+  "required": [
+    "kind",
+    "sessionId"
+  ],
+  "description": "`error.data` of [`error_code::SESSION_IN_USE`].",
+  "title": "SessionInUseData",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

@@ -194,6 +194,24 @@
       "availability": "reusable"
     },
     {
+      "method": "session/handOver",
+      "paramsSchema": null,
+      "resultSchema": "schemas/HandOverResult.json",
+      "paramsContract": null,
+      "resultContract": "sharedServerDto",
+      "requiresInitialize": true,
+      "availability": "reusable"
+    },
+    {
+      "method": "session/takeBack",
+      "paramsSchema": null,
+      "resultSchema": "schemas/OkResult.json",
+      "paramsContract": null,
+      "resultContract": "clientReader",
+      "requiresInitialize": true,
+      "availability": "reusable"
+    },
+    {
       "method": "session/scheduleList",
       "paramsSchema": null,
       "resultSchema": "schemas/ScheduleListResult.json",

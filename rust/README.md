@@ -459,6 +459,8 @@ Explicit tool restrictions remain in force.
 All startup overrides are session-only and never written to `settings.json`.
 `--name` names the session. The name is kept in the session file, so a later
 `--resume` has it too. See [The name of a session](../README.md#the-name-of-a-session).
+A session that is open in another window is refused by `--resume` and `--continue`; `--fork <ID>` works all the
+same. See [A session is open in one window only](../README.md#a-session-is-open-in-one-window-only).
 
 ```
 coda [--name <NAME>] [--model <ID>] [--provider <ID>] [--effort <LEVEL>]

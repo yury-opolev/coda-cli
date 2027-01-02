@@ -170,7 +170,9 @@ pub fn explain(code: &str) -> String {
             "This computer isn't connected. Run /remote-setup."
         }
         "owner_sign_in_needed" => "Sign in to push-messenger in your browser once, then try again.",
-        "session_in_use" => "This session is already open in another terminal.",
+        "session_in_use" => {
+            "This session is still in use on push-messenger: it is open elsewhere, or its last run is not released yet."
+        }
         "session_limit" => "You have too many open sessions. Close or delete one in push-messenger.",
         "session_deleted" => {
             "This session's chat was deleted in push-messenger. Run /remote-control for a new one."
@@ -243,7 +245,7 @@ mod tests {
     #[test]
     fn each_code_reads_as_a_sentence() {
         assert_eq!(explain("computer_expired"), "This computer isn't connected. Run /remote-setup.");
-        assert_eq!(explain("session_in_use"), "This session is already open in another terminal.");
+        assert!(explain("session_in_use").starts_with("This session is still in use on push-messenger"));
         assert!(explain("something_new").contains("something_new"));
     }
 

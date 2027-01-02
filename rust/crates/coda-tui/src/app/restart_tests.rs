@@ -537,6 +537,29 @@ async fn a_failed_resume_says_what_failed_and_that_nothing_changed() {
     assert!(keeps(app, "keep me"));
 }
 
+#[tokio::test]
+async fn the_present_engine_goes_on_with_its_session_when_no_new_one_came() {
+    let refusal = "This session is already open in another window (process 7). To work on a separate copy, run \
+                   coda --fork s1.";
+    for (session, expected) in [("s1", 1), ("s2", 0)] {
+        let mut harness = harness();
+        let calls = Arc::clone(&harness.calls);
+        let app = &mut harness.app;
+        let mut events = app.restarts.take_events();
+        app.state.session_id = Some("s1".into());
+        app.restart_boot = Arc::new(move |_, _, _, _, old| {
+            assert_eq!(old.session_id.as_deref(), Some("s1"));
+            async move { Err(BootError::InUse(refusal.into())) }.boxed()
+        });
+        assert!(app.start_restart(RestartKind::Resume, session.into()));
+        drive_to_finish(app, &mut events, Duration::from_secs(5)).await;
+        let taken = calls.lock().unwrap().iter().filter(|call| *call == "session/takeBack").count();
+        assert_eq!(taken, expected, "{session}");
+        let text = format!("Could not resume the session: {refusal} Nothing was changed; the current engine keeps running.");
+        assert_eq!(notices_at(app, NoticeLevel::Error), [text]);
+    }
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn a_sign_in_started_during_the_boot_discards_the_replacement() {
