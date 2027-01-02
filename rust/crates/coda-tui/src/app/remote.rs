@@ -285,8 +285,8 @@ pub(in crate::app) struct Remote {
     has_held_enter: bool,
     /// The question that the person closed, with what they ticked, wrote and attached, by its key.
     kept: Option<(RequestKey, PromptView)>,
-    /// How far the person read the request of another session whose question closed, by its key.
-    kept_request: Option<(String, Progress)>,
+    /// How far the person read each request of another session whose question closed, by its key.
+    kept_requests: HashMap<String, Progress>,
     /// The request on the screen: that of `state.prompt`. An answer goes to this one or to none.
     pub(in crate::app) shown: Option<RequestKey>,
     /// The person closed the dialog of the engine without an answer.
@@ -369,7 +369,7 @@ impl Default for Remote {
             holds_enter: false,
             has_held_enter: false,
             kept: None,
-            kept_request: None,
+            kept_requests: HashMap::new(),
             shown: None,
             is_prompt_aside: false,
             is_called: false,

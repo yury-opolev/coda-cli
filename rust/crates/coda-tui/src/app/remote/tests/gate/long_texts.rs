@@ -155,3 +155,41 @@ async fn the_place_in_a_long_text_stays_when_the_dialog_closes() {
         assert_eq!(chat.dialog().expect("it comes back"), there, "{of_another}");
     }
 }
+
+#[tokio::test]
+async fn the_place_in_each_request_of_another_session_stays() {
+    let mut chat = live(YOLO).await;
+    let _first = chat.gets("p1", &task(200), shop(false)).await;
+    let _second = chat.gets("p2", &task(150), session("mail", "Mail", false)).await;
+    chat.keyboard_rests().await;
+    async fn reads(chat: &mut Chat) -> String {
+        for key in [KeyCode::Char('v'), KeyCode::PageDown] {
+            chat.question().expect("a question");
+            chat.surface().unwrap().was_long_ago();
+            chat.presses(key).await;
+        }
+        chat.question().unwrap()
+    }
+    async fn closes(chat: &mut Chat) {
+        chat.question();
+        chat.surface().unwrap().was_long_ago();
+        chat.presses(KeyCode::Esc).await;
+        chat.keyboard_rests().await;
+    }
+    let first = reads(&mut chat).await;
+    assert!(first.contains("Shop"));
+    // The next one opens, and is read and closed too.
+    closes(&mut chat).await;
+    let second = reads(&mut chat).await;
+    assert!(second.contains("Mail"));
+    closes(&mut chat).await;
+    assert!(chat.question().is_none());
+    chat.harness.app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)).await;
+    chat.steps().await;
+    assert_eq!(chat.question().unwrap(), first);
+    chat.chooses('3').await;
+    assert_eq!(chat.question().unwrap(), second);
+    // Nothing stays of a request that is gone.
+    chat.chooses('3').await;
+    assert!(chat.harness.app.remote.kept_requests.is_empty());
+}

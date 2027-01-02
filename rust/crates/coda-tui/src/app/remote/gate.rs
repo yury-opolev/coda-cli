@@ -308,15 +308,15 @@ impl App {
         let is_over = top.is_some_and(|open| !waits(open.key()));
         self.cover_questions(top.is_none());
         if is_over {
-            self.surfaces.pop();
+            self.close_question();
             self.dirty = true;
         }
         let next = self.next_question().map(|prompt| (key_of(prompt), shown(prompt)));
         if let (Some((key, shown)), true) = (next, self.surfaces.is_empty() && !is_asked) {
             if is_called || self.keyboard_rests() {
-                let kept = self.remote.kept_request.take().filter(|(kept, _)| *kept == key);
+                let kept = self.remote.kept_requests.remove(&key);
                 let mut question = SessionRequestSurface::new(key, shown);
-                kept.into_iter().for_each(|(_, progress)| question.goes_on(progress));
+                kept.into_iter().for_each(|progress| question.goes_on(progress));
                 self.surfaces.push(Box::new(question));
                 self.remote.is_typing = false;
                 self.dirty = true;
@@ -324,6 +324,18 @@ impl App {
         }
         let line = self.line_about_prompt().or_else(|| self.line_about_requests());
         self.dirty |= self.state.hints.set_standing(line);
+    }
+
+    /// Closes the question about a request of another session. While the request waits, it keeps how far the
+    /// person read.
+    fn close_question(&mut self) {
+        let Some(closed) = self.surfaces.pop() else { return };
+        if let Some(open) = closed.as_any().downcast_ref::<SessionRequestSurface>() {
+            self.remote.kept_requests.insert(open.key().to_owned(), open.progress());
+        }
+        let requests = self.remote.active.as_ref().map(|active| &active.requests);
+        let waits = |key: &String| requests.is_some_and(|all| all.iter().any(|one| key_of(one) == *key));
+        self.remote.kept_requests.retain(|key, _| waits(key));
     }
 
     /// The dialog for the decision that the engine waits for. It opens when nobody types. `false`: there is
@@ -501,15 +513,14 @@ impl App {
     /// Then `then` does its work in the message box.
     pub(in crate::app) async fn remote_was_typed_over(&mut self, key: &str, text: &str, then: Option<KeyEvent>) {
         let top = self.surfaces.top().and_then(|top| top.as_any().downcast_ref::<SessionRequestSurface>());
-        if let Some(open) = top.filter(|open| open.key() == key) {
-            self.remote.kept_request = Some((open.key().to_owned(), open.progress()));
-            self.surfaces.pop();
+        if top.is_some_and(|open| open.key() == key) {
+            self.close_question();
         } else if key == PROMPT_KEY {
             self.close_prompt();
         }
         // A question of another session never gets what was typed for another window. It comes back later.
         while self.surfaces.top().is_some_and(|top| top.as_any().is::<SessionRequestSurface>()) {
-            self.surfaces.pop();
+            self.close_question();
         }
         self.remote.is_typing = true;
         if self.surfaces.is_empty() {

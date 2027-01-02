@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use coda_proto::messages::{PromptSender, WireImage};
 use coda_render::text::is_hidden;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::render::{glyphs, untrusted_line};
 
@@ -221,24 +222,28 @@ impl Shown {
     pub fn card(&self, takes_long: bool) -> Card {
         let (_, missing) = self.cut();
         if missing > 0 && takes_long {
-            // Each line of the text has a bar, and nothing else has one.
-            let lines = self.text.split('\n').map(|line| format!("\n{} {line}", glyphs::RULE_VERTICAL));
-            let notes = self.notes().into_iter().map(|note| format!("\n{note}"));
-            let text = format!("Session {} asks:{}{}", self.label, lines.collect::<String>(), notes.collect::<String>());
+            // Each line of the text has a bar, and nothing else has one. The chat can begin a new message in the
+            // middle of a long line, so that one comes in pieces.
+            let (lines, pieces) = (self.text.split('\n').count(), self.text.split('\n').flat_map(pieces).collect::<Vec<_>>());
+            let wrapped = (pieces.len() > lines).then(|| "Long lines are wrapped.".to_owned());
+            let theirs: String = pieces.iter().map(|piece| format!("\n{} {piece}", glyphs::RULE_VERTICAL)).collect();
+            let notes: String = self.notes().into_iter().chain(wrapped).map(|note| format!("\n{note}")).collect();
+            let text = format!("Session {} asks:{theirs}{notes}", self.label);
             return Card { text, can_allow: true };
         }
-        let text = self.question();
+        let text = self.question(true);
         let can_allow = missing == 0 && (takes_long || text.chars().count() <= QUESTION_CHARS);
-        Card { text, can_allow }
+        Card { text: if can_allow { text } else { self.question(false) }, can_allow }
     }
 
     /// The text is on one line, so what stands on the next ones is not from the other session.
-    fn question(&self) -> String {
+    fn question(&self, can_allow: bool) -> String {
         let (text, missing) = self.cut();
         let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut question = format!("Session {} asks: {line}", self.label);
-        if missing > 0 {
-            question.push_str(&format!("\n({missing} more characters. You can refuse it here, or allow it at the computer.)"));
+        if !can_allow {
+            let more = if missing > 0 { format!("{missing} more characters. ") } else { String::new() };
+            question.push_str(&format!("\n({more}You can refuse it here, or allow it at the computer.)"));
         }
         for note in self.notes() {
             question.push_str(&format!("\n{note}"));
@@ -251,6 +256,37 @@ pub struct Card {
     pub text: String,
     /// The phone shows all of it, so it can be allowed there.
     pub can_allow: bool,
+}
+
+/// So long is a piece of a line in the chat.
+const LINE_CHARS: usize = 200;
+
+/// `line` in pieces that are short enough, broken behind a space where there is one. Together they are all of it.
+fn pieces(line: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut rest = line;
+    while rest.chars().count() > LINE_CHARS {
+        let (mut end, mut space, mut chars) = (0, None, 0);
+        for (at, grapheme) in rest.grapheme_indices(true) {
+            chars += grapheme.chars().count();
+            if chars > LINE_CHARS {
+                break;
+            }
+            end = at + grapheme.len();
+            if grapheme == " " {
+                space = Some(end);
+            }
+        }
+        // A letter with more marks than a piece is long stands for itself.
+        let first = rest.graphemes(true).next().map_or(rest.len(), str::len);
+        let (piece, more) = rest.split_at(space.unwrap_or(end.max(first)));
+        pieces.push(piece);
+        rest = more;
+    }
+    if !rest.is_empty() || pieces.is_empty() {
+        pieces.push(rest);
+    }
+    pieces
 }
 
 /// So much of a question a bridge of before shows.
@@ -306,6 +342,47 @@ mod tests {
         ] {
             assert_eq!(unframed(&text, "s-7f_3.k"), text);
         }
+    }
+
+    fn asked(text: &str, images: usize) -> Shown {
+        let sender = PromptSender { handle: "shop".into(), title: "Shop".into(), is_session: true, approvals_off: false };
+        let image = WireImage { media_type: "image/png".into(), base64: "AAAA".into() };
+        Shown::of(&sender, text, &vec![image; images], false)
+    }
+
+    /// The chat can begin a new message in the middle of a line, and what has no bar looks like Coda's own.
+    #[test]
+    fn no_piece_of_a_long_line_is_without_its_bar() {
+        let words = (0..3_000).map(|word| format!("word{word}")).collect::<Vec<_>>().join("  ");
+        let family = ['\u{1f468}', '\u{200d}', '\u{1f469}'].iter().collect::<String>();
+        let text = format!("{words}\n  short\n\n{}\n{}", "x".repeat(5_000), family.repeat(500));
+        let card = asked(&text, 1).card(true);
+        assert!(card.can_allow);
+        let lines: Vec<&str> = card.text.lines().collect();
+        assert_eq!(lines[0], "Session \"Shop\" (@shop) asks:");
+        let bar = format!("{} ", glyphs::RULE_VERTICAL);
+        let theirs: Vec<&str> = lines[1..].iter().map_while(|line| line.strip_prefix(&bar)).collect();
+        // All of it, in its order, and only broken where that is possible.
+        assert_eq!(theirs.concat(), text.replace('\n', ""));
+        assert!(theirs.iter().all(|piece| piece.chars().count() <= LINE_CHARS), "{theirs:?}");
+        assert!(theirs.iter().filter(|piece| piece.contains("word")).rev().skip(1).all(|piece| piece.ends_with(' ')));
+        assert!(theirs.iter().all(|piece| !piece.starts_with('\u{200d}') && !piece.ends_with('\u{200d}')));
+        // What follows is from Coda.
+        assert_eq!(lines[1 + theirs.len()..], ["With 1 image that Coda did not check: image/png 1 KB.", "Long lines are wrapped."]);
+        assert!(!asked(&"line\n".repeat(50), 0).card(true).text.contains("wrapped"));
+    }
+
+    #[test]
+    fn a_card_that_allows_nothing_says_where_to_allow_it() {
+        for (text, images) in [("fix it".to_owned(), 60), ("line\n".repeat(50), 0), ("line\n".repeat(50), 60)] {
+            let card = asked(&text, images).card(false);
+            assert!(!card.can_allow);
+            // A bridge of before cuts after 1,000 characters.
+            let shown: String = card.text.chars().take(950).collect();
+            assert!(shown.contains("You can refuse it here, or allow it at the computer."), "{shown}");
+        }
+        let card = asked("fix it", 1).card(false);
+        assert!(card.can_allow && !card.text.contains("at the computer"));
     }
 
     #[test]
