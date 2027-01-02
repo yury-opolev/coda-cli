@@ -1590,6 +1590,7 @@ impl App {
             }
             SurfaceAction::AnswerSession { key, choice } => self.answer_session(&key, choice),
             SurfaceAction::HoldsLetter => self.prompt_holds_a_letter(),
+            SurfaceAction::NotShownYet => self.dirty = true,
             SurfaceAction::PutPromptAside => self.put_prompt_aside(),
             SurfaceAction::TypedOverSession { key, text, then } => {
                 self.remote_was_typed_over(&key, &text, then).await;

@@ -334,6 +334,7 @@ impl App {
         if wants_to && self.surfaces.takes_one_more() {
             let view = self.remote.kept.take().filter(|(kept, _)| Some(kept) == key.as_ref()).map(|(_, view)| view);
             let dialog = PromptSurface::for_turn_of(self.asks_for(), prompt, view).of_request(key);
+            let dialog = dialog.has_only_the_start(self.pending.current().and_then(|request| request.only_start()));
             self.cover_questions(true);
             self.surfaces.push(Box::new(dialog));
             self.remote.is_typing = false;
@@ -430,7 +431,7 @@ impl App {
             return None;
         }
         let what = match prompt {
-            PendingPrompt::Permission { tool, .. } => format!("asks for permission to use {}", untrusted_line(tool)),
+            PendingPrompt::Permission { tool, .. } => format!("asks for permission to use {}", visible_line(tool)),
             PendingPrompt::Question { .. } => "has a question".to_owned(),
             PendingPrompt::PlanApproval { .. } => "has a plan for you to approve".to_owned(),
         };

@@ -67,6 +67,8 @@ fn escape_cannot_dismiss_a_prompt_through_the_stack() {
 fn answering_a_prompt_reaches_the_application() {
     let mut stack = SurfaceStack::default();
     stack.push(permission());
+    // Nobody can allow what was never on the screen.
+    stack.render(ratatui::layout::Rect::new(0, 0, 80, 24), &coda_render::theme::Theme::default());
     match stack.handle_key(key(KeyCode::Char('y'))) {
         StackOutcome::Action(SurfaceAction::AnswerPrompt { allowed: true, .. }) => {}
         _ => panic!("the answer never reached the application"),

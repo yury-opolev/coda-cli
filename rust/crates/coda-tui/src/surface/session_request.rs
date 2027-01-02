@@ -16,12 +16,13 @@ use ratatui::text::{Line, Span};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
+use super::reading::{rows_of, Page, Reading, Row};
 use super::{Placement, Surface, SurfaceAction, SurfaceOutcome};
 use crate::remote::requests::{Choice, Shown, CHOICES};
 use crate::render::glyphs;
 
-const PAGE: usize = 10;
-const WHEEL_ROWS: usize = 3;
+pub(super) const PAGE: usize = 10;
+pub(super) const WHEEL_ROWS: usize = 3;
 /// A key that comes sooner was meant for what was on the screen before. A letter that comes sooner after
 /// another key is part of a word.
 pub(super) const TOO_EARLY: Duration = Duration::from_millis(700);
@@ -36,6 +37,8 @@ pub struct SessionRequestSurface {
     head: String,
     choices: &'static [(Choice, &'static str)],
     shown: Shown,
+    /// Only the start of it is here, so it cannot be allowed.
+    only_start: Option<String>,
     is_whole: bool,
     highlighted: Cell<Option<usize>>,
     /// "All" was chosen and waits for its confirmation.
@@ -52,10 +55,7 @@ pub struct SessionRequestSurface {
     is_read: Cell<bool>,
     /// The window has room for the question.
     has_room: Cell<bool>,
-    /// The rows of the text that are shown: a page is never more.
-    room: Cell<usize>,
-    /// The first row of the text that is shown. A frame puts it back when there are no more rows.
-    scroll: Cell<usize>,
+    reading: Reading,
 }
 
 impl SessionRequestSurface {
@@ -71,6 +71,7 @@ impl SessionRequestSurface {
             head,
             choices,
             shown,
+            only_start: None,
             is_whole: false,
             highlighted: Cell::new(None),
             is_all: Cell::new(false),
@@ -81,9 +82,12 @@ impl SessionRequestSurface {
             last_v: Cell::new(None),
             is_read: Cell::new(false),
             has_room: Cell::new(false),
-            room: Cell::new(1),
-            scroll: Cell::new(0),
+            reading: Reading::default(),
         }
+    }
+
+    pub(super) fn has_only_the_start(&mut self, note: Option<String>) {
+        self.only_start = note;
     }
 
     pub fn key(&self) -> &str {
@@ -112,7 +116,7 @@ impl SessionRequestSurface {
         self.typed.push(letter);
         if letter == 'v' && is_meant_for_v {
             self.is_whole = !self.is_whole;
-            self.scroll.set(0);
+            self.reading.to_the_start();
             self.last_v.set(Some(Instant::now()));
             return SurfaceOutcome::Handled;
         }
@@ -149,7 +153,7 @@ impl SessionRequestSurface {
 
     fn confirm(&self) -> SurfaceOutcome {
         match self.highlighted.get().map(|at| self.choices[at].0) {
-            Some(Choice::Once | Choice::All) if !self.is_read.get() || !self.has_room.get() => {}
+            Some(Choice::Once | Choice::All) if !self.is_read.get() || !self.has_room.get() || self.only_start.is_some() => {}
             Some(Choice::All) => self.is_all.set(true),
             Some(choice) => return self.answer(choice),
             None => {}
@@ -162,8 +166,7 @@ impl SessionRequestSurface {
     }
 
     fn scroll_by(&self, rows: usize, down: bool) {
-        let (from, rows) = (self.scroll.get(), rows.min(self.room.get()));
-        self.scroll.set(if down { from.saturating_add(rows) } else { from.saturating_sub(rows) });
+        self.reading.scroll_by(rows, down);
     }
 
     fn parts(&self, width: usize, theme: &Theme) -> Parts {
@@ -171,16 +174,15 @@ impl SessionRequestSurface {
         let head = text::wrap(&self.head, width).into_iter().map(|line| row(line, Role::PromptAccent)).collect();
 
         let (cut, missing) = if self.is_whole { (self.shown.text.as_str(), 0) } else { self.shown.cut() };
-        let mut theirs = Vec::new();
-        for line in cut.split('\n') {
-            let mut rows = text::wrap(&text::expand_tabs(line), width.saturating_sub(2).max(1));
-            if rows.is_empty() {
-                rows.push(String::new());
-            }
-            theirs.extend(rows.into_iter().map(|line| row(format!("{} {line}", glyphs::RULE_VERTICAL), Role::PromptText)));
+        let bar = |(line, end)| Row { line: row(format!("{} {line}", glyphs::RULE_VERTICAL), Role::PromptText), end };
+        let mut theirs: Vec<_> = rows_of(cut, width.saturating_sub(2)).into_iter().map(bar).collect();
+        if let Some(last) = theirs.last_mut().filter(|_| missing > 0) {
+            // The line goes on there.
+            last.end -= 1;
         }
 
         let mut notes = self.shown.notes();
+        notes.extend(self.only_start.clone());
         if missing > 0 {
             notes.push(format!("{missing} more characters: press v to see all of it. {AFTER_THE_END}"));
         }
@@ -210,7 +212,7 @@ impl SessionRequestSurface {
 /// The question, the text of the other session, what to know about it, and the choices.
 struct Parts {
     head: Vec<Line<'static>>,
-    theirs: Vec<Line<'static>>,
+    theirs: Vec<Row>,
     notes: Vec<Line<'static>>,
     foot: Vec<Line<'static>>,
     is_cut: bool,
@@ -309,16 +311,23 @@ impl Surface for SessionRequestSurface {
         let note = |text: &str| Line::from(Span::styled(text.to_owned(), theme.style(Role::Notification)));
         let is_wide = width >= MIN_WIDTH;
         self.has_room.set(true);
+        let end = theirs.last().map_or(0, |row| row.end);
         if is_wide && head.len() + theirs.len() + notes.len() + 1 + foot.len() <= height {
-            self.scroll.set(0);
+            self.reading.to_the_start();
+            self.reading.saw(end);
             self.is_read.set(self.is_read.get() || !is_cut);
+            let theirs = theirs.into_iter().map(|row| row.line).collect();
             return [head, theirs, notes, vec![Line::default()], foot].concat();
         }
         // One row for the text, and one that says what is hidden.
-        if head.len() + notes.len() + foot.len() + 2 > height {
-            head.append(&mut theirs);
-            head.append(&mut notes);
-            theirs = std::mem::take(&mut head);
+        let scrolls_all = head.len() + notes.len() + foot.len() + 2 > height;
+        if scrolls_all {
+            let around = |lines: &mut Vec<Line<'static>>, end| {
+                lines.drain(..).map(|line| Row { line, end }).collect::<Vec<_>>()
+            };
+            let before = around(&mut head, 0);
+            let after = around(&mut notes, end);
+            theirs = before.into_iter().chain(theirs).chain(after).collect();
         }
         let Some(room) = height.checked_sub(head.len() + notes.len() + foot.len() + 1).filter(|room| *room > 0 && is_wide)
         else {
@@ -326,16 +335,14 @@ impl Surface for SessionRequestSurface {
             let text = "Make this window larger to read and answer the request.";
             return text::wrap(text, width).iter().map(|line| note(line)).take(height).collect();
         };
-        self.room.set(room);
-        let above = self.scroll.get().min(theirs.len().saturating_sub(room));
-        self.scroll.set(above);
-        let below = theirs.len().saturating_sub(above + room);
-        self.is_read.set(self.is_read.get() || (below == 0 && !is_cut));
+        let Page { lines: shown, above, below } = self.reading.page(theirs, room);
+        // The notes belong to what must be seen.
+        let is_end = self.reading.has_seen(end) && (below == 0 || !scrolls_all);
+        self.is_read.set(self.is_read.get() || (is_end && !is_cut));
         let mut hidden = format!("{above} rows above, {below} rows below.");
         if !self.is_read.get() && !is_cut {
             hidden = format!("{hidden} {AFTER_THE_END}");
         }
-        let shown = theirs.into_iter().skip(above).take(room).collect();
         [head, shown, notes, vec![note(&text::truncate_with_ellipsis(&hidden, width))], foot].concat()
     }
 }
@@ -413,6 +420,31 @@ mod tests {
         }
         press(&mut asked, KeyCode::Enter);
         assert_eq!(press(&mut asked, KeyCode::Char('y')), Some(Choice::All));
+    }
+
+    /// Each word was on the screen before a yes counts, also over changes of the window and keys that come
+    /// faster than the screen.
+    #[test]
+    fn what_was_shown_counts_over_changes_of_the_window() {
+        let text = (0..400).map(|word| format!("word{word:03}")).collect::<Vec<_>>().join(" ");
+        let mut asked = surface(&text);
+        asked.is_whole = true;
+        let mut seen = rows(&asked, 60, 20).join(" ");
+        asked.was_long_ago();
+        asked.handle_key(KeyEvent::new(KeyCode::Down, PLAIN));
+        for step in 0..200 {
+            let (width, height) = if step % 2 == 0 { (90, 20) } else { (40, 16) };
+            seen += &rows(&asked, width, height).join(" ");
+            if asked.is_read.get() {
+                break;
+            }
+            for _ in 0..3 {
+                asked.handle_key(KeyEvent::new(KeyCode::PageDown, PLAIN));
+            }
+        }
+        assert!(asked.is_read.get());
+        let missing: Vec<_> = (0..400).filter(|word| !seen.contains(&format!("word{word:03}"))).collect();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     #[test]

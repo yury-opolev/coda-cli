@@ -99,6 +99,86 @@ async fn a_question_goes_with_its_engine_and_the_next_one_is_shown_and_answered(
     }
 }
 
+/// The announcement of a request with a text that is too long for it.
+fn announces(chat: &mut Chat, kind: &str, key: &str) {
+    let request = json!({
+        "requestId": "r1", "kind": kind, "issuedAt": "2027-01-01T00:00:00Z", "failClosedDefault": "deny",
+        "display": { "toolName": "run_command", key: { "text": "ls", "omittedReason": "tooLarge", "fullLength": 20480 } },
+    });
+    let params = json!({ "request": request, "requests": [request], "seq": 1, "engineInstanceId": "e1" });
+    chat.harness.app.on_inbound(Inbound::Notification { method: "event/requestPending".into(), params: Some(params) });
+}
+
+#[tokio::test]
+async fn a_request_of_which_only_the_start_is_here_is_never_allowed() {
+    for (who, kind, key) in [(false, "permission", "inputPreview"), (false, "planApproval", "plan"), (true, "permission", "inputPreview")] {
+        let mut chat = live("default").await;
+        if who {
+            let _request = chat.gets("p1", "one", shop(false)).await;
+        }
+        chat.last_key_was(2_000);
+        chat.hears().await;
+        announces(&mut chat, kind, key);
+        chat.steps().await;
+        let shown = chat.dialog().unwrap_or_else(|| panic!("no dialog: {who} {kind}")).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(shown.contains("It can be denied, but not allowed."), "{kind} {shown}");
+        // No card, because a phone could allow it, but a line.
+        assert!(chat.hears().await.cards.is_empty());
+        for key in if who { [KeyCode::Down, KeyCode::Enter] } else { [KeyCode::Char('y'), KeyCode::Enter] } {
+            chat.decides(key).await;
+        }
+        assert!(chat.harness.app.state.prompt.is_some(), "{kind}");
+        chat.harness.app.answer_prompt(true, None, Vec::new()).await;
+        chat.harness.settle_wire().await;
+        assert!(chat.engine_was_asked("session/resolveRequest").is_empty(), "{kind}");
+        // The whole text comes: it can be read, and the chat gets it.
+        if kind == "permission" && !who {
+            let mut wire = asks_for_command(&mut chat);
+            chat.keyboard_rests().await;
+            assert!(chat.dialog().expect("a dialog").contains(COMMAND));
+            assert_eq!(chat.hears().await.cards.len(), 1);
+            chat.decides(KeyCode::Char('y')).await;
+            assert!(answer(&mut wire).unwrap().contains("true"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_request_of_which_only_the_start_is_here_can_be_denied() {
+    let mut chat = live("default").await;
+    chat.last_key_was(2_000);
+    announces(&mut chat, "permission", "inputPreview");
+    chat.steps().await;
+    chat.decides(KeyCode::Char('n')).await;
+    assert!(chat.harness.app.state.prompt.is_none());
+    assert_eq!(chat.engine_was_asked("session/resolveRequest")[0]["outcome"]["allow"], false);
+}
+
+#[tokio::test]
+async fn the_chat_is_told_once_when_a_request_cannot_be_allowed_there() {
+    let mut chat = live("default").await;
+    announces(&mut chat, "permission", "inputPreview");
+    chat.steps().await;
+    chat.silent().await;
+    chat.harness.app.remote.short_since = Some((chat.harness.app.pending.current().unwrap().id(), Instant::now(), false));
+    chat.harness.app.remote_step().await;
+    let note = chat.expect("attach/note").await["text"].as_str().unwrap().to_owned();
+    assert!(note.contains("run_command") && note.contains("at the computer"), "{note}");
+    chat.harness.app.remote_step().await;
+    chat.silent().await;
+}
+
+#[tokio::test]
+async fn the_chat_gets_the_whole_text_with_marks_for_hidden_characters() {
+    let mut chat = live("default").await;
+    let long = turned("ls^") + &"x".repeat(10_000);
+    let _wire = asks(&mut chat, PERMISSION, json!({ "toolName": turned("run^"), "inputPreview": long, "requestId": "r1" }));
+    chat.steps().await;
+    let (card, _) = chat.hears().await.cards.pop().expect("a card");
+    assert_eq!(card["inputPreview"], format!("ls<U+202E>{}", "x".repeat(10_000)));
+    assert_eq!(card["toolName"], "run<U+202E>");
+}
+
 /// An engine gives its tasks the same numbers as the one before.
 #[cfg(windows)]
 #[tokio::test]
@@ -197,7 +277,7 @@ async fn the_dialog_shows_the_whole_text_of_the_request_that_it_answers() {
     chat.steps().await;
     assert!(chat.dialog().expect("a dialog").contains(COMMAND));
     let news = chat.hears().await;
-    assert_eq!((news.closed, news.cards.len()), (1, 1), "the chat gets the whole text too");
+    assert_eq!((news.closed, news.cards.len()), (0, 1), "the chat gets one card, with the whole text");
     chat.decides(KeyCode::Char('y')).await;
     assert!(answer(&mut wire).unwrap().contains("true"));
 }

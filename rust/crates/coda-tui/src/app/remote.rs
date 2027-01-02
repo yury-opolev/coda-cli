@@ -41,7 +41,7 @@ use crate::remote::link::{Link, LinkEvent, Origin, RemotePrompt, State};
 use coda_client::Connection;
 use coda_proto::mcp::{McpAttachResult, McpAttachedServer};
 use crate::api::mcp_attach;
-use crate::remote::requests::{label_of, Pass, Verdict};
+use crate::remote::requests::{label_of, visible_line, Pass, Verdict};
 use crate::render::{untrusted, untrusted_line};
 use crate::remote::bridge::{self, Computer, Refusal};
 use crate::state::{PendingPrompt, UiEvent};
@@ -57,6 +57,8 @@ const PLANS: &str = "plan";
 const BYPASS: &str = "bypassPermissions";
 const NO_PROVIDER: &str = "No provider is connected in this session, so nothing can run. Your text waits until somebody \
                            connects one at the computer, with /login. To take it back, send /stop.";
+/// The whole text of a request follows its start within this.
+const WHOLE_TEXT_WAIT: Duration = Duration::from_secs(3);
 /// A steer that came too early or too late is tried again after this.
 const STEER_AGAIN: Duration = Duration::from_millis(500);
 /// The engine reads the report of a task at once. Without a turn after this, there is none.
@@ -248,6 +250,8 @@ pub(in crate::app) struct Remote {
     /// The outcome of a turn is on its way to the reducer.
     pub(in crate::app) outcome_is_due: bool,
     pub(in crate::app) turns: Turns,
+    /// The request of which only the start is here, when the chat hears of it, and whether it did.
+    short_since: Option<(u64, Instant, bool)>,
     /// The chat was told that nothing can run now.
     is_signed_out_told: bool,
     /// A turn ran at the last look, also one that the engine started by itself.
@@ -342,6 +346,7 @@ impl Default for Remote {
             goal_is_ending: false,
             outcome_is_due: false,
             turns: Turns::default(),
+            short_since: None,
             is_signed_out_told: false,
             was_busy: false,
             model: None,
@@ -464,19 +469,22 @@ fn wire_mode(chosen: &str) -> &'static str {
     }
 }
 
+/// A request for the chat: all of its text, with a mark for each hidden character. The options stay as they
+/// are, because the answer is one of them.
 fn request_of(prompt: &PendingPrompt) -> (&'static str, Value) {
+    let visible = |text: &str| coda_render::text::visible(text).0;
     match prompt {
         PendingPrompt::Permission { tool, preview } => {
-            (server_method::PERMISSION, json!({ "toolName": tool, "inputPreview": preview }))
+            (server_method::PERMISSION, json!({ "toolName": visible(tool), "inputPreview": visible(preview) }))
         }
         PendingPrompt::Question { question, options, multi_select, allow_free_text, .. } => (
             server_method::QUESTION,
             json!({
-                "question": question, "options": options, "multiSelect": multi_select,
+                "question": visible(question), "options": options, "multiSelect": multi_select,
                 "allowFreeText": allow_free_text,
             }),
         ),
-        PendingPrompt::PlanApproval { plan } => (server_method::PLAN_APPROVAL, json!({ "plan": plan })),
+        PendingPrompt::PlanApproval { plan } => (server_method::PLAN_APPROVAL, json!({ "plan": visible(plan) })),
     }
 }
 
@@ -1097,6 +1105,7 @@ impl App {
         }
         self.remote_tells_that_nothing_runs();
         self.remote_compares();
+        self.remote_tells_of_a_start();
         self.remote_shows_question();
         self.remote_tells_name();
         self.remote_tells_of_an_old_bridge();
@@ -1166,7 +1175,8 @@ impl App {
         if !matches!(active.phase, Phase::Live { .. }) {
             return;
         }
-        let current = self.pending.current();
+        // One of which only the start is here gets no card: a phone could allow it.
+        let current = self.pending.current().filter(|request| request.only_start().is_none());
         let key = current.map(|request| request.card());
         if active.asked != key {
             if let Some(gone) = &active.asked {
@@ -1183,6 +1193,33 @@ impl App {
             active.told = (mode, has_goal);
         }
         self.remote_compares_question();
+    }
+
+    /// The whole text of a request comes right after its start. When it does not, the chat hears of it.
+    fn remote_tells_of_a_start(&mut self) {
+        let current = self.pending.current().filter(|request| request.only_start().is_some());
+        let Some((id, prompt)) = current.map(|request| (request.id(), request.prompt.clone())) else {
+            self.remote.short_since = None;
+            return;
+        };
+        let (due, is_told) = match self.remote.short_since {
+            Some((known, due, is_told)) if known == id => (due, is_told),
+            _ => {
+                self.remote.look_after(WHOLE_TEXT_WAIT);
+                (Instant::now() + WHOLE_TEXT_WAIT, false)
+            }
+        };
+        let tells = !is_told && Instant::now() >= due;
+        self.remote.short_since = Some((id, due, is_told || tells));
+        if tells {
+            let what = match &prompt {
+                PendingPrompt::Permission { tool, .. } => format!("permission to use {}", visible_line(tool)),
+                _ => "approval of a plan".to_owned(),
+            };
+            self.remote_note(&format!(
+                "Coda asks for {what}. Only the start of the request is here, so nobody can allow it. Deny it at the computer."
+            ));
+        }
     }
 
     async fn take_remote_answer(&mut self, key: &str, answer: &Value) {

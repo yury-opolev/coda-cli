@@ -17,6 +17,7 @@ use crossterm::event::{KeyEvent, MouseEvent};
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 
+mod approval;
 pub mod aside;
 pub mod auth;
 pub mod browser;
@@ -26,6 +27,7 @@ pub mod form;
 pub mod mcp_editor;
 pub mod prompt;
 pub mod question;
+mod reading;
 pub mod session_request;
 pub mod settings;
 pub mod stack;
@@ -135,6 +137,8 @@ pub enum SurfaceAction {
     /// Answer the question about a request of another session.
     /// The dialog has a letter that waits for the next one.
     HoldsLetter,
+    /// It was not allowed, because its end was not shown yet: the next frame says so.
+    NotShownYet,
     /// The dialog of the engine closes without an answer.
     PutPromptAside,
     /// The person was typing and did not see the question: `text` belongs to the message box, and `then` is

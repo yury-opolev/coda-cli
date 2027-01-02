@@ -157,6 +157,11 @@ fn frame_header(handle: &str) -> String {
     )
 }
 
+/// On one line, with a mark for each hidden character and each line break.
+pub fn visible_line(text: &str) -> String {
+    coda_render::text::visible(text).0.replace('\n', "<U+000A>").replace('\t', " ")
+}
+
 const CUT_CHARS: usize = 600;
 const CUT_LINES: usize = 12;
 
