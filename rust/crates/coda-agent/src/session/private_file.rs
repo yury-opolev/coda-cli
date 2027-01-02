@@ -1,12 +1,16 @@
 //! Atomic, owner-only file writes for state that must not be readable by
-//! other local users (planned-restart files).
+//! other local users (planned-restart files), and the only ways to write beside a session.
+//!
+//! A project can bring links under every name that can be guessed. So a file is written under a random name and
+//! then renamed, which replaces a link and does not follow it ([`write_private_atomic`]), or it is looked at when
+//! it is open ([`append_to_own`]). A folder that only Coda uses is no link ([`own_folder`]).
 //!
 //! The bytes go to a fresh temp file in the target's directory whose
 //! permissions are restricted *before* anything is written (Unix mode 0600;
 //! Windows a protected DACL with a single full-control ACE for the current
 //! user), then the temp file is synced and renamed over the target.
 
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// Atomically write `bytes` to `path`, readable and writable only by the
@@ -41,6 +45,30 @@ pub fn write_private_atomic_blocking(path: &Path, bytes: &[u8]) -> std::io::Resu
         let _ = std::fs::remove_file(&temp);
     }
     result
+}
+
+/// Appends to a file of Coda. A link in its place is replaced, and what it points to is left alone.
+pub fn append_to_own(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = super::lock::open_own(path)?;
+    file.seek(SeekFrom::End(0))?;
+    file.write_all(bytes)
+}
+
+/// Makes a folder that only Coda uses. A link in its place is replaced, and the folder that it points to is left
+/// alone. The folders above may be links: a person can have moved the sessions.
+pub fn own_folder(path: &Path) -> std::io::Result<()> {
+    if is_link(path) {
+        super::lock::remove_link(path)?;
+    }
+    std::fs::create_dir_all(path)
+}
+
+/// Whether the entry itself is a link, also a junction.
+pub fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|entry| entry.is_symlink())
 }
 
 fn write_temp(temp: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -188,6 +216,20 @@ mod tests {
 
         assert_eq!(std::fs::read(&path).unwrap(), b"b");
         assert!(leftover_temps(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_folder_of_coda_is_no_link() {
+        let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(home.path().join("task-00000001.json"), "MINE").unwrap();
+        let folder = dir.path().join("abc.tasks");
+        crate::session::lock::tests::link_folder(home.path(), &folder);
+        own_folder(&folder).unwrap();
+        assert!(!is_link(&folder) && folder.is_dir());
+        write_private_atomic_blocking(&folder.join("task-00000001.json"), b"{}").unwrap();
+        own_folder(&folder).unwrap();
+        assert!(folder.join("task-00000001.json").exists(), "a real one stays as it is");
+        assert_eq!(std::fs::read(home.path().join("task-00000001.json")).unwrap(), b"MINE");
     }
 
     #[test]

@@ -2019,15 +2019,8 @@ impl ServeHost {
             "model": model,
             "tier": requested.map(|t| t.as_str()),
         });
-        let write = || -> std::io::Result<()> {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let temp = path.with_extension("context-tier.tmp");
-            std::fs::write(&temp, body.to_string())?;
-            std::fs::rename(&temp, &path)
-        };
-        if let Err(error) = write() {
+        let body = body.to_string();
+        if let Err(error) = coda_agent::session::private_file::write_private_atomic_blocking(&path, body.as_bytes()) {
             tracing::warn!(%error, "cannot record the session's context tier");
         }
     }
@@ -3261,12 +3254,16 @@ impl ServeHost {
 
         let store = SessionTranscriptStore::new(&self.working_dir);
         let tasks_dir = store.tasks_dir(&file.session_id);
+        // The files are deleted when they are restored, so nothing behind a link of the project is used.
+        let is_linked = coda_agent::session::private_file::is_link(&tasks_dir);
         let mut checkpoints = Vec::new();
         for id in &file.tasks {
             let canonical = id
                 .strip_prefix("task-")
                 .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
-            let checkpoint = if canonical {
+            let checkpoint = if is_linked {
+                Err("its folder is a link".into())
+            } else if canonical {
                 SubagentCheckpoint::read(&tasks_dir.join(format!("{id}.json")))
                     .and_then(|cp| if cp.task_id == *id { Ok(cp) } else { Err("id mismatch".into()) })
             } else {
@@ -15678,6 +15675,30 @@ mod tests {
         assert!(listed.is_empty(), "{:?}", listed.iter().map(|s| &s.id).collect::<Vec<_>>());
     }
 
+    /// A project can bring links under names that can be guessed.
+    #[tokio::test]
+    async fn the_tier_record_follows_no_link_of_a_project() {
+        let links: &[fn(&std::path::Path, &std::path::Path)] = &[
+            |target, place| std::fs::hard_link(target, place).unwrap(),
+            #[cfg(unix)]
+            |target, place| std::os::unix::fs::symlink(target, place).unwrap(),
+        ];
+        for link in links {
+            for ending in ["context-tier.tmp", "context-tier"] {
+                let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+                let mine = home.path().join("mine.txt");
+                std::fs::write(&mine, "MINE").unwrap();
+                let (host, _client) = counting_host(&dir.path().to_string_lossy());
+                let record = host.context_sidecar_path(&host.active_session_id());
+                std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+                link(&mine, &record.with_extension(ending));
+                host.record_session_context_tier("capturing", "tiered-m", Some(coda_llm::ContextTier::Default));
+                assert_eq!(std::fs::read_to_string(&mine).unwrap(), "MINE", "{ending}");
+                assert!(std::fs::read_to_string(&record).unwrap().contains("tiered-m"));
+            }
+        }
+    }
+
     /// The provider contract has no tier field or header, so a tier must not
     /// change the request on the wire: only Coda's own budgeting moves. Each
     /// turn uses the tier in force when it started.
@@ -20967,6 +20988,32 @@ mod tests {
                 !SessionTranscriptStore::new(dir.path()).tasks_dir(&session_id).exists(),
                 "the subagent files are removed once restored"
             );
+        }
+
+        /// What is restored is deleted, so a folder of the person is not used.
+        #[tokio::test]
+        async fn a_linked_folder_of_subagents_is_left_alone() {
+            let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (session_id, outer, inner) = prepare_team(dir.path()).await;
+            let tasks_dir = SessionTranscriptStore::new(dir.path()).tasks_dir(&session_id);
+            let moved = home.path().join("mine");
+            std::fs::rename(&tasks_dir, &moved).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&moved, &tasks_dir).unwrap();
+            #[cfg(windows)]
+            {
+                let mut link = std::process::Command::new("cmd");
+                let made = link.args(["/c", "mklink", "/J"]).args([&tasks_dir, &moved]).output().unwrap();
+                assert!(made.status.success(), "{made:?}");
+            }
+            let client = RecordingClient::new(team(LONG, false)) as Arc<dyn LlmClient>;
+            let (b, _rx) = new_host(client, dir.path(), StartupOptions::default());
+            let r = initialize(&b, json!({ "sessionId": session_id, "restore": true })).await.unwrap();
+            assert_eq!(r["restored"]["tasks"], json!([]), "{r}");
+            assert_eq!(r["restored"]["applied"], true);
+            for id in [&outer, &inner] {
+                assert!(moved.join(format!("{id}.json")).exists(), "{id}");
+            }
         }
 
         #[tokio::test]

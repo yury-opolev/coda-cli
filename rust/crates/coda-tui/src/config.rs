@@ -131,16 +131,18 @@ fn write_json(path: &Path, value: &Value) -> Result<(), ConfigError> {
     })?;
 
     let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string());
+    // Random and new: a project can bring links under names that can be guessed.
     let temp = parent.join(format!(
         ".{}.{}.tmp",
         path.file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("config"),
-        std::process::id()
+        uuid::Uuid::new_v4().simple()
     ));
 
     let write = || -> std::io::Result<()> {
-        std::fs::write(&temp, text.as_bytes())?;
+        use std::io::Write;
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?.write_all(text.as_bytes())?;
         std::fs::rename(&temp, path)
     };
 
@@ -1708,6 +1710,22 @@ mod mcp_editing_tests {
         assert_eq!(saved.command.as_deref(), Some("npx"));
         assert_eq!(saved.args, vec!["-y", "server-everything"]);
         assert!(saved.enabled);
+    }
+
+    /// A project can bring links under names that can be guessed.
+    #[test]
+    fn saving_a_server_of_the_project_follows_no_link() {
+        let (_dir, paths) = temp();
+        let home = tempfile::tempdir().unwrap();
+        let mine = home.path().join("mine.txt");
+        std::fs::write(&mine, "MINE").unwrap();
+        std::fs::create_dir_all(&paths.project_root).unwrap();
+        let guessed = paths.project_root.join(format!("..mcp.{}.tmp", std::process::id()));
+        std::fs::hard_link(&mine, &guessed).unwrap();
+        let draft = McpDraft { scope: Scope::Project, ..stdio("everything") };
+        save_mcp_server(&paths, &draft, None).expect("save");
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "MINE");
+        assert!(std::fs::read_to_string(paths.project_root.join(".mcp.json")).unwrap().contains("everything"));
     }
 
     #[test]

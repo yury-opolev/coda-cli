@@ -165,7 +165,7 @@ impl SessionTranscriptStore {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "no messages to checkpoint"));
         }
         let dir = self.compactions_dir(session_id);
-        tokio::fs::create_dir_all(&dir).await?;
+        super::private_file::own_folder(&dir)?;
 
         let now = Utc::now();
         let stem = now.format("%Y%m%dT%H%M%S%3fZ").to_string();
@@ -1190,6 +1190,24 @@ mod tests {
         let messages = message_json::deserialize_messages(&root["messages"]);
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].text(), "prompt 6");
+    }
+
+    /// The cleaning would delete what is in a folder of the person.
+    #[tokio::test]
+    async fn a_linked_folder_of_checkpoints_is_replaced_and_its_files_stay() {
+        let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mine: Vec<_> = (0..8).map(|n| home.path().join(format!("{n}.json"))).collect();
+        for file in &mine {
+            std::fs::write(file, "MINE").unwrap();
+        }
+        let store = make_store(&dir);
+        std::fs::create_dir_all(store.sessions_dir()).unwrap();
+        let folder = store.compactions_dir("abc");
+        crate::session::lock::tests::link_folder(home.path(), &folder);
+        let name = store.save_compaction_checkpoint("abc", &[Message::user("hi")], "auto", 1, 1).await.unwrap();
+        assert!(mine.iter().all(|file| file.exists()));
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), mine.len(), "nothing is added");
+        assert!(folder.join(name).exists());
     }
 
     #[tokio::test]

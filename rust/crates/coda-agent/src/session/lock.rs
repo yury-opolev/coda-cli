@@ -273,6 +273,31 @@ fn open(path: &Path) -> std::io::Result<Option<File>> {
     }
 }
 
+/// Opens another file of Coda beside a session to write in it, by the same rules: see the top of this module. One
+/// that is read-only is an error, because what it holds is worth something.
+pub(super) fn open_own(path: &Path) -> std::io::Result<File> {
+    let gate = os::gate(path.parent().unwrap_or(Path::new(".")));
+    for _ in 0..REPLACE_TRIES {
+        if let Some(file) = open(path)? {
+            let about = file.metadata()?;
+            if about.is_file() && os::names(&file)? == 1 {
+                return if about.permissions().readonly() { Err(ErrorKind::PermissionDenied.into()) } else { Ok(file) };
+            }
+        }
+        replace(path, gate.is_some()).map_err(|error| match error {
+            NotLocked::InUse(_) => std::io::Error::other("the file is in use"),
+            NotLocked::Unavailable(error) => error,
+        })?;
+    }
+    Err(std::io::Error::other("the file does not stay"))
+}
+
+/// Removes a link, and nothing of what it points to.
+pub(super) fn remove_link(path: &Path) -> std::io::Result<()> {
+    let entry = std::fs::symlink_metadata(path)?;
+    if entry.is_symlink() { os::remove(path, &entry) } else { Ok(()) }
+}
+
 /// Whether Coda may write in it: it can be written, it is a regular file, and it has no second name, under which
 /// it would be a file of the person.
 fn is_own(file: &File) -> std::io::Result<bool> {
@@ -580,7 +605,7 @@ mod os {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const ID: &str = "abc123456789";
@@ -818,7 +843,7 @@ mod tests {
         targets_stay(true, |target, place| std::os::windows::fs::symlink_file(target, place).unwrap());
     }
 
-    fn link_folder(target: &Path, place: &Path) {
+    pub(crate) fn link_folder(target: &Path, place: &Path) {
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, place).unwrap();
         #[cfg(windows)]
