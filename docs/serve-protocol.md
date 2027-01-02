@@ -75,7 +75,10 @@ orchestrator ──spawn/connect──► coda serve
 3. Send `session/prompt` to run a turn. While it runs you receive `event/*` notifications and may
    receive server-initiated `request/*` you must answer. The `session/prompt` response resolves
    when the turn completes (or is interrupted).
-4. Repeat. `session/interrupt` cancels the in-flight turn. `shutdown` (or closing stdin) stops the server.
+4. Repeat. `session/interrupt` cancels the in-flight turn. With the `turnId` of
+   `event/activity` it stops that turn only, and does nothing when it is over; without one it stops the turn that
+   runs. When none runs, it stops a prompt that was sent before it and has no turn yet. Without such a prompt it stops
+   the next turn, but only for a client that did not ask for `stateEvents`. `shutdown` (or closing stdin) stops the server.
 5. To replace the engine without losing its in-memory state (an upgrade), call
    `session/prepareRestart`, then `shutdown`, then start the new engine and send
    `initialize { sessionId, restore: true }` — see [Planned restart](#planned-restart-rust).
@@ -175,7 +178,7 @@ the historical goal/startup details are not a promise of identical defaults.
 |---|---|---|
 | `initialize` | `{ protocolVersion: string, clientInfo?: string, apiKey?: string, sessionId?: string, restore?: true\|false\|"suspended" }` | `{ protocolVersion: string, sessionId: string, serverInfo: string, telemetryLogPath?: string, restored?: RestoredSummary }` |
 | `session/prompt` | `{ text?, images?: [{ mediaType, base64 }], sender?: { handle, title?, isSession, approvalsOff? } }` | `{ ok, stopReason?, interrupted, goalStatus? }` |
-| `session/interrupt` | `{}` | `{ ok }` |
+| `session/interrupt` | `{ turnId? }` | `{ ok }` |
 | `session/steer` | `{ text, images?: [{ mediaType, base64 }], sender?: { handle, title?, isSession, approvalsOff? } }` | `{ ok, messageId?, rejectedReason?, rejectedDetail? }` |
 | `session/recallSteering` | `{ ofOthers?: bool }` | `{ messages: [{ id, text, enqueuedAt?, images? }] }` |
 | `session/history` | `{}` | `{ messages: [{ role, content }] }` |

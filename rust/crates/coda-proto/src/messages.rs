@@ -635,6 +635,18 @@ pub struct SteerResult {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct InterruptParams {
+    /// The turn to stop, as `event/activity` names it. When it is over, nothing is stopped. Without it, the
+    /// turn that runs is stopped. When none runs, a prompt that came before this stop and has no turn yet is stopped.
+    /// Without such a prompt the next turn is stopped for a client without `stateEvents`, and nothing for one
+    /// with them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RecallSteeringParams {
     /// `true` withdraws the texts of other agents, those with a `sender`. Without it only the
     /// person's own are withdrawn, and the others stay queued.

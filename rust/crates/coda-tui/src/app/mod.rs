@@ -277,6 +277,8 @@ pub struct App {
     settle_op: Option<settle::SettleOp>,
     /// Engine-bound actions taken while that read was in flight, in order.
     deferred: std::collections::VecDeque<settle::Deferred>,
+    /// The draft names this task, and the engine that had it is gone.
+    task_of_old_engine: Option<String>,
     /// The engine's own configuration catalogue, when it has been read.
     pub(crate) config_catalog: Option<coda_proto::config::ConfigDescribeResult>,
     /// How long a deliberate stop waits for the engine to go away before it
@@ -681,10 +683,12 @@ impl App {
                     error: result.error,
                 });
             }
-            Err(error) => self.apply(UiEvent::TurnFinished {
-                interrupted: false,
-                error: Some(error.to_string()),
-            }),
+            Err(error) => {
+                if matches!(error, ClientError::ConnectionClosed) {
+                    self.remote_loses_engine();
+                }
+                self.apply(UiEvent::TurnFinished { interrupted: false, error: Some(error.to_string()) });
+            }
         }
     }
 
@@ -720,7 +724,7 @@ impl App {
         // surface never disables Ctrl+C. An engine prompt is a surface too,
         // and its Exclusive modality is what keeps it on top rather than the
         // ordering of the branches here.
-        if !self.surfaces.is_empty() {
+        if !self.surfaces.is_empty() && !self.quits_over_a_question(key) {
             use crate::surface::stack::StackOutcome;
             match self.surfaces.handle_key(key) {
                 StackOutcome::Handled => {
@@ -915,25 +919,6 @@ impl App {
         }
     }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    /// Answers an open prompt.
-
     // -- Actions ------------------------------------------------------------
 
     fn interrupt(&mut self) {
@@ -1065,7 +1050,9 @@ impl App {
         }
         self.sync_timeline();
         self.remote_saw(&event);
+        let outlives = self.prompt_that_outlives(&event);
         self.state.apply(event);
+        self.state.prompt_outlives_turn(outlives);
         self.sync_timeline();
         self.reanchor_pending = true;
 
@@ -1074,7 +1061,7 @@ impl App {
         // interrupted does exactly that — and an Exclusive surface left behind
         // would be undismissable, wedging the interface permanently.
         if self.state.prompt.is_none() {
-            self.retire_prompt_surface();
+            self.prompt_is_gone();
         }
     }
 

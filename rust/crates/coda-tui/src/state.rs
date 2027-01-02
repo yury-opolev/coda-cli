@@ -801,12 +801,18 @@ impl UiState {
         }
     }
 
-    /// Whether a turn is in flight.
+    /// Whether a turn is in flight. A question of a task in the background is none: the engine says that it
+    /// is ready, and the person can go on.
     pub fn is_busy(&self) -> bool {
-        matches!(
-            self.activity,
-            Activity::Working | Activity::Thinking | Activity::Waiting
-        )
+        match self.activity {
+            Activity::Working | Activity::Thinking => true,
+            Activity::Waiting => !self.engine_rests(),
+            _ => false,
+        }
+    }
+
+    fn engine_rests(&self) -> bool {
+        self.core_lifecycle == Some(coda_proto::state::EngineLifecycle::Ready) && !self.optimistic_submit
     }
 
     /// Whether the transcript currently shows any of the *conversation* —
@@ -1249,6 +1255,8 @@ impl UiState {
             // field, so they cannot describe different sessions.
             UiEvent::EngineDisconnected => {
                 self.activity = Activity::Disconnected;
+                // Its questions went with the engine: the next one asks its own.
+                self.prompt = None;
                 // Nothing is running any more, so nothing may claim to be.
                 self.interrupting = false;
                 self.optimistic_submit = false;
@@ -1261,6 +1269,7 @@ impl UiState {
             UiEvent::EngineAdopted => {
                 // A different process, with no turn of its own yet.
                 self.activity = Activity::Ready;
+                self.prompt = None;
                 self.interrupting = false;
                 self.optimistic_submit = false;
                 self.turn_progress = None;
@@ -2245,11 +2254,19 @@ impl UiState {
         }
     }
 
+    /// The engine waits for the decision of a task in the background, whose question came up during the turn
+    /// that just ended. It stays on the screen: only its answer or the engine ends it.
+    pub fn prompt_outlives_turn(&mut self, prompt: Option<PendingPrompt>) {
+        if prompt.is_some() {
+            self.prompt = prompt;
+            self.activity = Activity::Waiting;
+        }
+    }
+
     /// A background task can ask while no turn runs. The engine then says nothing after the answer,
     /// so the session would look busy.
     fn activity_after_prompt(&self) -> Activity {
-        let is_idle = self.core_lifecycle == Some(coda_proto::state::EngineLifecycle::Ready);
-        if is_idle && !self.optimistic_submit {
+        if self.engine_rests() {
             Activity::Ready
         } else {
             Activity::Working

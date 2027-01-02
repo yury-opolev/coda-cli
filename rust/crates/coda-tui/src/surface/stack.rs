@@ -113,6 +113,15 @@ impl SurfaceStack {
         }
     }
 
+    /// Closes each surface that `predicate` names, wherever it is.
+    pub fn close(&mut self, predicate: impl Fn(&dyn Surface) -> bool) {
+        let before = self.surfaces.len();
+        self.surfaces.retain(|surface| !predicate(surface.as_ref()));
+        if self.surfaces.len() != before {
+            self.generation += 1;
+        }
+    }
+
     pub fn clear(&mut self) {
         self.generation += 1;
         self.surfaces.clear();

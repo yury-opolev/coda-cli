@@ -55,7 +55,7 @@ pub(super) fn document() -> Value {
         rpc(m::INITIALIZE, Some("InitializeParams"), Some("InitializeResponse"), C, S),
         rpc(m::SHUTDOWN, None, Some("OkResult"), C, C),
         rpc(m::PROMPT, Some("PromptParams"), Some("PromptResult"), C, C),
-        rpc(m::INTERRUPT, None, Some("OkResult"), C, C),
+        rpc(m::INTERRUPT, Some("InterruptParams"), Some("OkResult"), C, C),
         rpc(m::STEER, Some("SteerParams"), Some("SteerResult"), C, C),
         rpc(m::RECALL_STEERING, Some("RecallSteeringParams"), Some("RecallSteeringResult"), C, C),
         rpc(m::HISTORY, None, Some("HistoryResult"), C, C),

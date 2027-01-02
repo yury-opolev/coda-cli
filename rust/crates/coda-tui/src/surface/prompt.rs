@@ -18,6 +18,7 @@
 use super::question::{QuestionOutcome, QuestionView};
 use super::session_request::{SessionRequestSurface, TOO_EARLY, TOO_FAST};
 use super::{Modality, Surface, SurfaceAction, SurfaceOutcome};
+use crate::api::requests::RequestKey;
 use crate::remote::requests::{Choice, Shown};
 use crate::render::{glyphs, untrusted_line};
 use crate::state::PendingPrompt;
@@ -58,6 +59,8 @@ struct Guard {
 }
 
 pub struct PromptSurface {
+    /// The request that it shows.
+    request: Option<RequestKey>,
     guard: Option<Guard>,
     /// Permission and plan in a turn of another session.
     asked: Option<SessionRequestSurface>,
@@ -84,7 +87,7 @@ impl PromptSurface {
             )),
             _ => None,
         };
-        Self { guard: None, asked: None, prompt, question }
+        Self { request: None, guard: None, asked: None, prompt, question }
     }
 
     /// The dialog in a turn for the text of `who`; `None`: in the person's own turn. `kept` is the question as
@@ -108,6 +111,15 @@ impl PromptSurface {
         surface.asked = asked;
         surface.guard = Some(Guard { who: who.map(str::to_owned), ..Guard::default() });
         surface
+    }
+
+    pub fn of_request(mut self, request: Option<RequestKey>) -> Self {
+        self.request = request;
+        self
+    }
+
+    pub fn request(&self) -> Option<&RequestKey> {
+        self.request.as_ref()
     }
 
     fn is_for_another(&self) -> bool {

@@ -15,7 +15,7 @@ pub use coda_proto::requests::{
     PrepareRestartParams,
 };
 pub use coda_proto::mcp::{McpAttachParams, McpAuthParams};
-pub use coda_proto::messages::RecallSteeringParams;
+pub use coda_proto::messages::{InterruptParams, RecallSteeringParams};
 pub use coda_proto::plugins::{
     MarketplaceAddParams, MarketplaceIdParams, PluginApproveParams, PluginInstallParams,
     PluginNameParams, PluginUpdateParams,
@@ -465,7 +465,7 @@ pub trait ServeBackend: Send + Sync {
     async fn session_prompt_of_another(&self, p: PromptParams) -> Result<Value, RpcError> {
         self.session_prompt(p).await
     }
-    async fn session_interrupt(&self) -> Result<Value, RpcError>;
+    async fn session_interrupt(&self, p: InterruptParams) -> Result<Value, RpcError>;
     async fn session_steer(&self, p: SteerParams) -> Result<Value, RpcError>;
     async fn session_recall_steering(&self, p: RecallSteeringParams) -> Result<Value, RpcError>;
     async fn session_history(&self) -> Result<Value, RpcError>;
@@ -746,7 +746,7 @@ pub async fn dispatch(
                 backend.session_prompt(params).await
             }
         }
-        "session/interrupt" => backend.session_interrupt().await,
+        "session/interrupt" => backend.session_interrupt(optional_strict(params)?).await,
         "session/steer" => backend.session_steer(required(params)?).await,
         "session/recallSteering" => backend.session_recall_steering(optional_strict(params)?).await,
         "session/history" => backend.session_history().await,
@@ -876,7 +876,7 @@ mod tests {
         async fn session_prompt(&self, _p: PromptParams) -> Result<Value, RpcError> {
             Ok(json!({ "ok": true, "interrupted": false }))
         }
-        async fn session_interrupt(&self) -> Result<Value, RpcError> {
+        async fn session_interrupt(&self, _p: InterruptParams) -> Result<Value, RpcError> {
             Ok(json!({ "ok": true }))
         }
         async fn session_steer(&self, p: SteerParams) -> Result<Value, RpcError> {
@@ -1132,8 +1132,8 @@ mod tests {
         async fn session_prompt(&self, p: PromptParams) -> Result<Value, RpcError> {
             self.0.session_prompt(p).await
         }
-        async fn session_interrupt(&self) -> Result<Value, RpcError> {
-            self.0.session_interrupt().await
+        async fn session_interrupt(&self, p: InterruptParams) -> Result<Value, RpcError> {
+            self.0.session_interrupt(p).await
         }
         async fn session_steer(&self, p: SteerParams) -> Result<Value, RpcError> {
             self.0.session_steer(p).await
@@ -1970,7 +1970,7 @@ mod tests {
         async fn session_prompt(&self, _p: PromptParams) -> Result<Value, RpcError> {
             Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
-        async fn session_interrupt(&self) -> Result<Value, RpcError> {
+        async fn session_interrupt(&self, _p: InterruptParams) -> Result<Value, RpcError> {
             Err(RpcError { code: self.0, message: self.1.into(), data: None })
         }
         async fn session_steer(&self, _p: SteerParams) -> Result<Value, RpcError> {

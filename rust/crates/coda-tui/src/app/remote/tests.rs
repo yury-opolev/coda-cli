@@ -11,6 +11,7 @@ use crate::remote::link::Hello;
 mod again;
 mod gate;
 mod names;
+mod turns;
 
 const SERVER: &str = "https://chat.example.com";
 

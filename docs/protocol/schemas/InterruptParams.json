@@ -1,0 +1,14 @@
+{
+  "type": "object",
+  "properties": {
+    "turnId": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The turn to stop, as `event/activity` names it. When it is over, nothing is stopped. Without it, the\nturn that runs is stopped. When none runs, a prompt that came before this stop and has no turn yet is stopped.\nWithout such a prompt the next turn is stopped for a client without `stateEvents`, and nothing for one\nwith them."
+    }
+  },
+  "title": "InterruptParams",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

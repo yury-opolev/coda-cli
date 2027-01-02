@@ -327,8 +327,15 @@ fn dispatch_frame(
             let backend = Arc::clone(backend);
             let outgoing = outgoing.clone();
 
+            // Here, in the order of the frames: the tasks below run in any order.
+            let accepted = (method == coda_proto::messages::method::PROMPT).then(|| backend.accept_prompt());
+
             tokio::spawn(async move {
-                let result = guard_panics(&method, dispatch(&method, params, backend.as_ref())).await;
+                let handler = guard_panics(&method, dispatch(&method, params, backend.as_ref()));
+                let result = match accepted {
+                    Some(prompt) => crate::host::ACCEPTED_PROMPT.scope(prompt, handler).await,
+                    None => handler.await,
+                };
                 let response = rpc_result_to_response(id, result);
                 match serde_json::to_vec(&response) {
                     Ok(bytes) => {
@@ -1255,6 +1262,54 @@ mod tests {
             "session/prompt must report interrupted:true after cancel"
         );
         assert_eq!(prompt_result["result"]["ok"], true);
+    }
+
+    /// The client sends both at once, so the stop comes before the prompt has its turn.
+    #[tokio::test]
+    async fn a_stop_right_behind_a_prompt_stops_that_prompt_and_no_other() {
+        for (stops_first, is_refused) in [(false, false), (true, false), (false, true)] {
+            let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            let channel = Arc::new(PromptChannel::new(tx.clone()));
+            let sink = Arc::new(crate::sink::ServeSink::new(tx.clone()));
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().to_string_lossy().into_owned();
+            let host = ServeHost::new_with_client(Arc::new(BlockingLlmClient), sink, Arc::clone(&channel), folder);
+            let greeting = serde_json::from_value(json!({ "clientCapabilities": { "stateEvents": true } })).unwrap();
+            crate::dispatch::ServeBackend::initialize(host.as_ref(), greeting).await.unwrap();
+            let stop = || crate::dispatch::ServeBackend::session_interrupt(host.as_ref(), Default::default());
+            let prompt = |id: i64, params: Value| {
+                let frame = json!({ "jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": params });
+                dispatch_frame(&serde_json::to_vec(&frame).unwrap(), &tx, &channel, &host);
+            };
+            let mut answer = async |id: i64| loop {
+                let bytes = rx.recv().await.unwrap();
+                let text = String::from_utf8(bytes).unwrap();
+                let body: Value = serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
+                if body["id"] == id {
+                    return body;
+                }
+            };
+            let wait = std::time::Duration::from_secs(5);
+            if stops_first {
+                stop().await.unwrap();
+            }
+            let image = json!([{ "mediaType": "text/plain", "base64": "AAAA" }]);
+            prompt(1, if is_refused { json!({ "text": "one", "images": image }) } else { json!({ "text": "one" }) });
+            if !stops_first {
+                stop().await.unwrap();
+                let first = tokio::time::timeout(wait, answer(1)).await.expect("the stop was lost");
+                if is_refused {
+                    assert!(first["error"].is_object(), "{first}");
+                } else {
+                    assert_eq!(first["result"]["interrupted"], true, "{first}");
+                }
+                prompt(2, json!({ "text": "two" }));
+            }
+            // Nobody stopped this one.
+            let running = if stops_first { 1 } else { 2 };
+            let late = tokio::time::timeout(std::time::Duration::from_millis(300), answer(running)).await;
+            assert!(late.is_err(), "{late:?}");
+        }
     }
 
     // ── Test 3: Failing model returns ok:false with error ─────────────────────

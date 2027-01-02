@@ -11,6 +11,7 @@ mod commands;
 mod gate;
 mod names;
 mod news;
+mod turns;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -30,6 +31,9 @@ use again::Otherwise;
 pub(in crate::app) use names::named_by;
 use names::Untold;
 use news::News;
+pub(in crate::app) use turns::Stop;
+use turns::{send_turn, turn_at, Turns};
+use crate::api::requests::RequestKey;
 use crate::api::view::{parse_state_frame, Frame};
 use crate::remote::history::{missed, newest, text_key, FromChat, Missed};
 use crate::remote::kept::Change;
@@ -51,6 +55,8 @@ const ASKS: &str = "default";
 /// The mode in which nothing is changed at all.
 const PLANS: &str = "plan";
 const BYPASS: &str = "bypassPermissions";
+const NO_PROVIDER: &str = "No provider is connected in this session, so nothing can run. Your text waits until somebody \
+                           connects one at the computer, with /login. To take it back, send /stop.";
 /// A steer that came too early or too late is tried again after this.
 const STEER_AGAIN: Duration = Duration::from_millis(500);
 /// The engine reads the report of a task at once. Without a turn after this, there is none.
@@ -88,6 +94,8 @@ enum Held {
     Event(Frame),
     Prompt(Origin, String),
     Note(String),
+    /// The first activity of a turn that ran when the reading began.
+    Turn(Value),
 }
 
 /// How far the chat is.
@@ -138,6 +146,8 @@ struct Active {
     /// The engine whose events the chat gets, and the number of the last one.
     engine: Option<String>,
     last_seen: i64,
+    /// The turn that the chat knows to run.
+    told_turn: Option<String>,
     /// Messages of the chat that the model did not get, and the chat knows it.
     unsent: HashSet<String>,
     /// Prompts of the chat whose turn runs.
@@ -237,6 +247,9 @@ pub(in crate::app) struct Remote {
     goal_is_ending: bool,
     /// The outcome of a turn is on its way to the reducer.
     pub(in crate::app) outcome_is_due: bool,
+    pub(in crate::app) turns: Turns,
+    /// The chat was told that nothing can run now.
+    is_signed_out_told: bool,
     /// A turn ran at the last look, also one that the engine started by itself.
     was_busy: bool,
     model: Option<String>,
@@ -264,7 +277,9 @@ pub(in crate::app) struct Remote {
     /// That Enter came.
     has_held_enter: bool,
     /// The question that the person closed, with what they ticked, wrote and attached, by its key.
-    kept: Option<(String, QuestionView)>,
+    kept: Option<(RequestKey, QuestionView)>,
+    /// The request on the screen: that of `state.prompt`. An answer goes to this one or to none.
+    pub(in crate::app) shown: Option<RequestKey>,
     /// The person closed the dialog of the engine without an answer.
     is_prompt_aside: bool,
     /// The person wants to see the requests that wait now.
@@ -326,6 +341,8 @@ impl Default for Remote {
             has_goal: false,
             goal_is_ending: false,
             outcome_is_due: false,
+            turns: Turns::default(),
+            is_signed_out_told: false,
             was_busy: false,
             model: None,
             writer: None,
@@ -342,6 +359,7 @@ impl Default for Remote {
             holds_enter: false,
             has_held_enter: false,
             kept: None,
+            shown: None,
             is_prompt_aside: false,
             is_called: false,
             looks_at: None,
@@ -409,13 +427,16 @@ impl Remote {
         match &mut active.phase {
             Phase::Before => {}
             Phase::Reading(held) => held.push(message),
-            Phase::Live { cursor } => send(&active.link, *cursor, message),
+            Phase::Live { cursor } => send(&active.link, &mut active.told_turn, *cursor, message),
         }
     }
 }
 
-fn send(link: &Link, cursor: i64, message: Held) {
+fn send(link: &Link, told_turn: &mut Option<String>, cursor: i64, message: Held) {
     match message {
+        Held::Event(frame) if [event_method::ACTIVITY, event_method::TURN_ENDED].contains(&frame.method.as_str()) => {
+            send_turn(link, told_turn, cursor, frame);
+        }
         // An engine without numbers gives -1.
         Held::Event(frame) if frame.seq < 0 || frame.seq > cursor => {
             link.event(&frame.method, Some(frame.params));
@@ -423,6 +444,7 @@ fn send(link: &Link, cursor: i64, message: Held) {
         Held::Event(_) => {}
         Held::Prompt(origin, text) => link.prompt(origin, &text),
         Held::Note(text) => link.note(&text),
+        Held::Turn(first) => send_turn(link, told_turn, cursor, Frame::new(event_method::ACTIVITY, Some(first))),
     }
 }
 
@@ -511,6 +533,7 @@ impl App {
             not_before: None,
             engine: self.view.engine_instance_id().map(str::to_owned),
             last_seen: -1,
+            told_turn: None,
             unsent: HashSet::new(),
             waiting: Vec::new(),
             takes_tools,
@@ -551,6 +574,9 @@ impl App {
             let ids = params.and_then(|params| params["messageIds"].as_array()).cloned().unwrap_or_default();
             self.model_read(|id| ids.iter().any(|read| read == id));
         }
+        if method == event_method::TURN_COMPLETE {
+            self.remote.turns.has_completed();
+        }
         if method == event_method::TURN_ENDED {
             // The engine can begin one of its own before anybody here sees that it rests.
             self.remote.works_for.earns = false;
@@ -562,8 +588,14 @@ impl App {
                 self.remote.works_for.join(&owner.cloned().unwrap_or_default());
             }
         }
-        let Some(active) = &mut self.remote.active else { return };
         let frame = Frame::new(method, params.cloned());
+        let is_of_turn = method == event_method::ACTIVITY || method == event_method::TURN_ENDED;
+        let Some(active) = &mut self.remote.active else {
+            if is_of_turn {
+                self.remote_passes_turn(frame);
+            }
+            return;
+        };
         let engine = frame.params.get("engineInstanceId").and_then(Value::as_str);
         if engine.is_some() && engine != active.engine.as_deref() {
             active.engine = engine.map(str::to_owned);
@@ -579,6 +611,9 @@ impl App {
                 self.model_read(|_| true);
                 self.remote_note("Something got lost here. The terminal shows all of it.");
             }
+        }
+        if is_of_turn {
+            return self.remote_passes_turn(frame);
         }
         self.remote_sees_messages(method, params);
         let is_for_the_chat =
@@ -653,10 +688,16 @@ impl App {
                 if matches!(event, UiEvent::Submitted { .. }) && origin != Origin::Agent {
                     self.remote.works_for = WorksFor::begun_by_a_known_one();
                 }
+                if matches!(event, UiEvent::Submitted { .. }) {
+                    self.remote.turns.prompt_begins();
+                }
                 self.remote.tell(Held::Prompt(origin, text.clone()));
             }
             UiEvent::TurnFinished { interrupted, error } => {
                 self.remote.outcome_is_due = false;
+                if self.remote.turns.prompt_ends() {
+                    self.remote_tells_an_empty_turn();
+                }
                 let Some(active) = &mut self.remote.active else { return };
                 for responder in active.waiting.drain(..) {
                     responder.respond(json!({ "ok": error.is_none(), "interrupted": interrupted, "error": error }));
@@ -666,6 +707,7 @@ impl App {
             UiEvent::Snapshot(snapshot) => {
                 self.remote.mode = Some(snapshot.config.next.permission_mode.clone());
                 self.remote_model(snapshot.config.next.model.clone());
+                self.remote_passes_snapshot(snapshot);
             }
             UiEvent::EngineAdopted => {
                 if let Some(active) = &mut self.remote.active {
@@ -674,6 +716,7 @@ impl App {
                 self.remote_has_another_engine();
                 self.remote_gives_tools();
             }
+            UiEvent::EngineDisconnected => self.remote_loses_engine(),
             _ => {}
         }
     }
@@ -690,16 +733,18 @@ impl App {
         self.remote.news.is_forgotten();
         self.remote.tasks.clear();
         self.remote.owners.clear();
+        if let Some(Active { phase: Phase::Reading(held), .. }) = &mut self.remote.active {
+            // The end that Coda made for a turn of the old engine is told by nobody else.
+            held.retain(Held::is_made_end);
+        }
+        self.remote_turns_of_another_engine();
         let Some(active) = &mut self.remote.active else { return };
         active.last_seen = -1;
         match &mut active.phase {
             Phase::Before => {}
             Phase::Live { cursor } => *cursor = -1,
-            Phase::Reading(held) => {
-                // What the old engine answers is refused, and the bridge asks once more.
-                held.clear();
-                active.read += 1;
-            }
+            // What the old engine answers is refused, and the bridge asks once more.
+            Phase::Reading(_) => active.read += 1,
         }
         for responder in active.waiting.drain(..) {
             responder.fail(error_codes::INTERNAL_ERROR, "the engine was replaced");
@@ -827,17 +872,23 @@ impl App {
             }
             LinkEvent::Answer { key, answer } => active.answers.push_back((key, answer)),
             LinkEvent::Interrupt(responder) => {
+                // Without a turn the engine would stop the next one. One that tells of no turns is only busy.
+                let runs = match self.state.core_lifecycle {
+                    Some(_) => self.remote.turns.runs(),
+                    None => self.state.is_busy(),
+                };
                 // It also stops what was written before it and has not begun.
-                self.remote_drops_requests();
+                let mut is_dropped = self.remote_drops_requests();
                 let Some(active) = &mut self.remote.active else { return };
                 for prompt in active.prompts.drain(..) {
+                    is_dropped = true;
                     prompt.responder.respond(json!({ "ok": true, "interrupted": true }));
                 }
-                responder.respond(json!({ "ok": true }));
-                // Without a turn the engine would stop the next one.
-                if self.state.is_busy() {
+                responder.respond(json!({ "ok": true, "stopped": runs || is_dropped }));
+                if runs {
                     self.notice("Stopped in push-messenger.", NoticeLevel::Info);
-                    self.request_interrupt();
+                    // At once: behind a text that the person typed it would stop the turn of that text.
+                    self.interrupt();
                 }
             }
             LinkEvent::GetState(responder) => responder.respond(json!({ "model": self.state.model })),
@@ -845,7 +896,7 @@ impl App {
                 active.history = Some((after, limit, responder));
                 // What happens now comes after the history, or is in it.
                 if !matches!(active.phase, Phase::Reading(_)) {
-                    active.phase = Phase::Reading(Vec::new());
+                    active.phase = Phase::Reading(self.remote.turns.first().into_iter().collect());
                 }
             }
             LinkEvent::History { after, limit, responder } => self.remote_reads(after, limit, responder),
@@ -896,7 +947,7 @@ impl App {
         // Of a new chat the bridge names no entry.
         active.is_known.get_or_insert(after.is_some());
         if !matches!(active.phase, Phase::Reading(_)) {
-            active.phase = Phase::Reading(Vec::new());
+            active.phase = Phase::Reading(self.remote.turns.first().into_iter().collect());
         }
         active.read += 1;
         let (run, read, tx) = (active.run, active.read, self.remote.tx.clone());
@@ -923,10 +974,26 @@ impl App {
         } else {
             responder.respond(answer.clone());
         }
+        let mut turn = None;
         for message in held {
-            if !matches!(&message, Held::Prompt(_, text) if holds_prompt(&mut recent, text)) {
-                send(&active.link, cursor, message);
+            turn_at(&mut turn, cursor, &message);
+            let is_in_history = match &message {
+                Held::Prompt(_, text) => holds_prompt(&mut recent, text),
+                Held::Event(frame) => frame.seq >= 0 && frame.seq <= cursor,
+                Held::Turn(_) => continue,
+                Held::Note(_) => false,
+            };
+            if !is_in_history {
+                // The turn that runs at the end of the history comes before all that is new.
+                let first = turn.take().map(Held::Turn);
+                first.into_iter().for_each(|first| send(&active.link, &mut active.told_turn, cursor, first));
             }
+            if !(is_in_history && matches!(message, Held::Prompt(..))) {
+                send(&active.link, &mut active.told_turn, cursor, message);
+            }
+        }
+        if let Some(first) = turn {
+            send(&active.link, &mut active.told_turn, cursor, Held::Turn(first));
         }
         active.phase = Phase::Live { cursor };
         // A bridge that lost its connection lost its cards.
@@ -1028,10 +1095,34 @@ impl App {
             active.not_before = None;
             self.run_remote_prompt(prompt).await;
         }
+        self.remote_tells_that_nothing_runs();
         self.remote_compares();
         self.remote_shows_question();
         self.remote_tells_name();
         self.remote_tells_of_an_old_bridge();
+    }
+
+    /// Nobody is signed in here, so a text of the chat waits. Without this line its author would hear nothing
+    /// at all.
+    fn remote_tells_that_nothing_runs(&mut self) {
+        if self.engine_connected {
+            self.remote.is_signed_out_told = false;
+            return;
+        }
+        let Some(active) = &self.remote.active else { return };
+        if active.prompts.is_empty() || !matches!(active.phase, Phase::Live { .. }) {
+            return;
+        }
+        let sessions = active.prompts.iter().filter(|prompt| prompt.session().is_some() && !prompt.standing.is_told);
+        for id in sessions.map(|prompt| prompt.id.clone()).collect::<Vec<_>>() {
+            self.tell_request(&id, "waiting");
+        }
+        let Some(active) = &mut self.remote.active else { return };
+        active.prompts.iter_mut().for_each(|prompt| prompt.standing.is_told = true);
+        let is_persons = active.prompts.iter().any(|prompt| prompt.origin == Origin::Remote);
+        if is_persons && !std::mem::replace(&mut self.remote.is_signed_out_told, true) {
+            self.remote_note(NO_PROVIDER);
+        }
     }
 
     /// No turn runs: closes what belonged to the last one, also when the engine had started it.
@@ -1076,7 +1167,7 @@ impl App {
             return;
         }
         let current = self.pending.current();
-        let key = current.map(|request| request.key());
+        let key = current.map(|request| request.card());
         if active.asked != key {
             if let Some(gone) = &active.asked {
                 active.link.resolved(gone);
@@ -1098,8 +1189,11 @@ impl App {
         if self.take_session_answer(key, answer) {
             return;
         }
-        let Some(request) = self.pending.current().filter(|request| request.key() == key) else { return };
+        let Some(request) = self.pending.current().filter(|request| request.card() == key) else { return };
         let Some((allowed, answer)) = decision(&request.prompt, answer) else { return };
+        // The answer has the form of this request, whatever the screen shows.
+        self.state.prompt = Some(request.prompt.clone());
+        self.remote.shown = self.current_request();
         // The card is closed already: nothing is left to tell about it.
         if let Some(active) = &mut self.remote.active {
             active.asked = None;
@@ -1184,12 +1278,6 @@ impl App {
             return prompt.responder.fail(error_codes::INTERNAL_ERROR, "the engine did not confirm it");
         };
         if !result.ok && matches!(result.rejected_reason.as_deref(), Some("noActiveTurn" | "turnEnding")) {
-            use coda_proto::state::EngineLifecycle::Ready;
-            let has_no_turn = self.turn.is_none() && !self.remote.outcome_is_due;
-            if has_no_turn && self.state.core_lifecycle == Some(Ready) {
-                // Only the request of a background task made it look busy.
-                return self.start_remote_prompt(prompt);
-            }
             // The turn begins or ends right now: it goes into this one a little later, or it is the
             // first of the next one.
             if let Some(active) = &mut self.remote.active {
