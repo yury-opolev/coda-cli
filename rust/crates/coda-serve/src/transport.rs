@@ -30,6 +30,9 @@ use crate::sink::ServeSink;
 // Public entry points
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// How long a save that is under way may take when the client is gone.
+const LAST_SAVE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Runs the engine on process stdin/stdout until the connection is closed.
 pub async fn serve_stdio() -> anyhow::Result<()> {
     let working_dir = std::env::current_dir()
@@ -227,7 +230,9 @@ where
 
     let writer_task = tokio::spawn(write_loop(writer, outgoing_rx, backend.outbound_health()));
 
-    read_loop(reader, outgoing_tx, prompt_channel, backend).await;
+    read_loop(reader, outgoing_tx, prompt_channel, Arc::clone(&backend)).await;
+    // The process can need a moment to end, and the session must not wait for that.
+    let _ = tokio::time::timeout(LAST_SAVE, backend.let_go_of_session()).await;
 
     writer_task.abort();
     Ok(())

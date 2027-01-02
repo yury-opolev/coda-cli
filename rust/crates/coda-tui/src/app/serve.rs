@@ -1891,6 +1891,7 @@ pub(in crate::app) mod tests {
             capabilities: None,
             restored: None,
             session_name: None,
+            forked_from: None,
         }
     }
 

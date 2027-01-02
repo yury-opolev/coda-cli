@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::slash::plugins_view;
 use super::App;
-use crate::api::boot::{self, BootError, Booted, StopReason};
+use crate::api::boot::{self, BootError, Booted, Predecessor, StopReason};
 use crate::lifecycle::{Progress, Status, FRAME};
 use crate::render::untrusted_line;
 use crate::state::UiEvent;
@@ -118,13 +118,15 @@ pub(crate) struct Replacement {
 
 /// Starts an engine for a session: the boot itself, injectable so tests can
 /// control its timing and outcome. Reports phases to the observer and stops
-/// (killing and reaping the child) when the stop future resolves first.
+/// (killing and reaping the child) when the stop future resolves first. The
+/// predecessor is the engine it replaces.
 pub(crate) type Booter = Arc<
     dyn Fn(
             EngineCommand,
             SessionIntent,
             Box<dyn FnMut(Status) + Send>,
             BoxFuture<'static, StopReason>,
+            Predecessor,
         ) -> BoxFuture<'static, Result<Booted, BootError>>
         + Send
         + Sync,
@@ -132,9 +134,11 @@ pub(crate) type Booter = Arc<
 
 /// The production boot: a real `coda serve` child.
 pub(crate) fn default_booter() -> Booter {
-    Arc::new(|command, intent, mut observer, stop| {
-        async move { boot::boot_observed(command, &intent, "coda-tui", &mut *observer, stop).await }
-            .boxed()
+    Arc::new(|command, intent, mut observer, stop, old| {
+        async move {
+            boot::boot_replacing(command, &intent, "coda-tui", &mut *observer, stop, Some(&old)).await
+        }
+        .boxed()
     })
 }
 
@@ -191,6 +195,8 @@ async fn read<T: serde::de::DeserializeOwned>(
 /// What the restart task needs, gathered so the task owns all of it.
 struct Job {
     boot: Booter,
+    /// The engine that runs now. Without a new one it goes on with its session.
+    old: Predecessor,
     command: EngineCommand,
     kind: RestartKind,
     session_id: String,
@@ -216,18 +222,19 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// panics on a closed channel, and never leaves an engine nobody owns
 /// running.
 async fn run(job: Job) {
-    let Job { boot, command, kind, session_id, timeout, read_bound, cancel, tx, generation, reported } =
+    let Job { boot, old, command, kind, session_id, timeout, read_bound, cancel, tx, generation, reported } =
         job;
     let stop = stop_signal(cancel, timeout);
     let phases = tx.clone();
     let observer = Box::new(move |status| {
         let _ = phases.send(RestartEvent::Phase { generation, status });
     });
+    let keeps = (old.session_id.as_ref() == Some(&session_id)).then(|| old.clone());
     let intent = SessionIntent::Resume(session_id);
     let work = {
         let tx = tx.clone();
         async move {
-            match boot(command, intent, observer, stop.clone().boxed()).await {
+            match boot(command, intent, observer, stop.clone().boxed(), old).await {
                 Ok(booted) => read_replacement(kind, booted, read_bound, stop, &tx, generation).await,
                 Err(error) => Err(error),
             }
@@ -239,6 +246,9 @@ async fn run(job: Job) {
         Ok(result) => result,
         Err(payload) => Err(BootError::Internal(panic_message(&*payload))),
     };
+    if let (Err(_), Some(old)) = (&result, &keeps) {
+        old.takes_back().await;
+    }
     reported.store(true, Ordering::SeqCst);
     if let Err(mpsc::error::SendError(RestartEvent::Finished { result: Ok(replacement), .. })) =
         tx.send(RestartEvent::Finished { generation, result })
@@ -351,6 +361,7 @@ impl App {
         let reported = Arc::new(AtomicBool::new(false));
         let handle = tokio::spawn(run(Job {
             boot: Arc::clone(&self.restart_boot),
+            old: self.as_predecessor(),
             command: self.engine_command.clone(),
             kind,
             session_id: session_id.clone(),
@@ -404,7 +415,7 @@ impl App {
                 let cancelled = restart.cancel.is_none();
                 match result {
                     Ok(replacement) if cancelled => {
-                        self.retire_engine(replacement.booted.engine, self.shutdown_grace);
+                        self.retire_replacement(replacement.booted.engine);
                         self.report_stopped(restart.kind, StopReason::Cancelled);
                     }
                     Ok(replacement) => {
@@ -426,7 +437,7 @@ impl App {
         // sign-in or sign-out began would be a live engine on a credential
         // that is being changed.
         if self.auth.is_active() {
-            self.retire_engine(booted.engine, self.shutdown_grace);
+            self.retire_replacement(booted.engine);
             let doing = match kind {
                 RestartKind::Reload => "plugins were being reloaded",
                 RestartKind::Resume => "the session was being resumed",
@@ -479,6 +490,17 @@ impl App {
                 self.notice(format!("Resumed session {escaped}."), NoticeLevel::Info);
             }
         }
+    }
+
+    fn as_predecessor(&self) -> Predecessor {
+        Predecessor { connection: self.connection.clone(), session_id: self.state.session_id.clone() }
+    }
+
+    /// A replacement that is not adopted. The present engine goes on with the session it may have handed over.
+    fn retire_replacement(&mut self, engine: coda_client::Engine) {
+        self.retire_engine(engine, self.shutdown_grace);
+        let old = self.as_predecessor();
+        tokio::spawn(async move { old.takes_back().await });
     }
 
     fn report_stopped(&mut self, kind: RestartKind, reason: StopReason) {

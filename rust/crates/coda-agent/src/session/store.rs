@@ -135,6 +135,10 @@ impl SessionTranscriptStore {
         self.sessions_dir().join(format!("{session_id}.compactions"))
     }
 
+    pub fn has_session(&self, session_id: &str) -> bool {
+        ids::is_valid(session_id) && self.file_path(session_id).exists()
+    }
+
     fn file_path(&self, session_id: &str) -> PathBuf {
         self.sessions_dir().join(format!("{session_id}.json"))
     }

@@ -1445,6 +1445,7 @@ mod lifecycle {
                 capabilities: None,
                 restored: None,
                 session_name: None,
+                forked_from: None,
             },
             session_id: "resumed-session".into(),
             forked_from: None,

@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 
 use super::audit::{AuditToolCall, AuditTurn, SessionAuditStore};
 use super::ids;
+use super::lock::{NotLocked, SessionLock};
 use super::message_json::{
     deserialize_blocks, deserialize_origin, deserialize_tool_defs, serialize_blocks,
     serialize_origin, serialize_tool_defs,
@@ -218,10 +219,19 @@ impl SessionBundleService {
 
         let transcript_store = SessionTranscriptStore::new(&self.working_dir);
         // Mint a new id if the bundle's id already exists locally.
-        let target_id = if transcript_store.load(&bundle.id).await.is_some() {
-            ids::new_id()
+        // And when an engine has it active without a readable transcript: the import would replace that work.
+        // The lock is held until the import is written.
+        let own = if transcript_store.load(&bundle.id).await.is_some() {
+            None
         } else {
-            bundle.id.clone()
+            match SessionLock::try_take(&self.working_dir, &bundle.id, Utc::now(), None) {
+                Err(NotLocked::InUse(_)) => None,
+                taken => Some(taken.ok()),
+            }
+        };
+        let (target_id, _lock) = match own {
+            Some(lock) => (bundle.id.clone(), lock),
+            None => (ids::new_id(), None),
         };
 
         let messages: Vec<Message> = bundle

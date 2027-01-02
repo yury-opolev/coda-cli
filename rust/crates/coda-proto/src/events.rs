@@ -203,7 +203,8 @@ pub enum Event {
     Usage(crate::state::UsagePair),
     Error { message: String },
     LimitReached { kind: String, message: String },
-    /// One line for the person. `kind` is `permissionRuleRefused` or `permissionRuleInvalid`.
+    /// One line for the person. `kind` is `permissionRuleRefused`, `permissionRuleInvalid` or
+    /// `sessionNotLocked`.
     Notice { kind: String, message: String },
     StreamProgress {
         /// `"first-token"`, `"progress"` or `"complete"`.

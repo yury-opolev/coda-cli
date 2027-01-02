@@ -33,7 +33,7 @@ fn harness() -> Harness {
 /// A booter that never finishes on its own: it waits for the stop signal and
 /// reports it, as a real boot does.
 fn stoppable_booter() -> Booter {
-    Arc::new(|_, _, _, stop| async move { Err(BootError::Stopped(stop.await)) }.boxed())
+    Arc::new(|_, _, _, stop, _| async move { Err(BootError::Stopped(stop.await)) }.boxed())
 }
 
 async fn next_event(events: &mut mpsc::UnboundedReceiver<RestartEvent>, within: Duration) -> RestartEvent {
@@ -187,6 +187,7 @@ pub(super) async fn fake_booted(command: coda_client::EngineCommand, effort: boo
             capabilities: None,
             restored: None,
             session_name: None,
+            forked_from: None,
         },
         session_id: "s1".into(),
         forked_from: None,
@@ -218,7 +219,7 @@ fn booter_answering(
     wire: Arc<Mutex<Option<Wire>>>,
     effort: bool,
 ) -> Booter {
-    Arc::new(move |_, _, mut observer, _stop| {
+    Arc::new(move |_, _, mut observer, _stop, _| {
         let command = command.clone();
         let wire = Arc::clone(&wire);
         async move {
@@ -527,7 +528,7 @@ async fn a_failed_resume_says_what_failed_and_that_nothing_changed() {
     app.apply(UiEvent::Submitted { text: "keep me".into() });
     app.apply(UiEvent::TurnFinished { interrupted: false, error: None });
     app.restart_boot =
-        Arc::new(|_, _, _, _| async { Err(BootError::NotFound("gone".into())) }.boxed());
+        Arc::new(|_, _, _, _, _| async { Err(BootError::NotFound("gone".into())) }.boxed());
     app.resume_to_session("gone".into()).await;
     drive_to_finish(app, &mut events, Duration::from_secs(5)).await;
     let errors = notices_at(app, NoticeLevel::Error).join("\n");
@@ -572,7 +573,7 @@ async fn a_cancel_racing_a_late_boot_failure_is_reported_as_a_cancel() {
     app.apply(UiEvent::TurnFinished { interrupted: false, error: None });
     // A boot that ignores the stop signal and fails late, like one finishing
     // just as the key is pressed.
-    app.restart_boot = Arc::new(|_, _, _, _| {
+    app.restart_boot = Arc::new(|_, _, _, _, _| {
         async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             Err(BootError::NoSessions)
@@ -651,7 +652,7 @@ async fn a_panicking_restart_ends_with_an_error_and_nothing_changes() {
     let mut events = app.restarts.take_events();
     app.apply(UiEvent::Submitted { text: "keep me".into() });
     app.apply(UiEvent::TurnFinished { interrupted: false, error: None });
-    app.restart_boot = Arc::new(|_, _, _, _| async { panic!("boom") }.boxed());
+    app.restart_boot = Arc::new(|_, _, _, _, _| async { panic!("boom") }.boxed());
     assert!(app.start_restart(RestartKind::Reload, "s1".into()));
     drive_to_finish(app, &mut events, Duration::from_secs(5)).await;
     assert!(app.restart.is_none(), "the modal is gone");
@@ -779,7 +780,7 @@ async fn exiting_bounds_the_wait_for_a_restart_that_ignores_its_cancel() {
     let mut harness = harness();
     let app = &mut harness.app;
     app.shutdown_grace = Duration::from_secs(30);
-    app.restart_boot = Arc::new(|_, _, _, _| std::future::pending().boxed());
+    app.restart_boot = Arc::new(|_, _, _, _, _| std::future::pending().boxed());
     assert!(app.start_restart(RestartKind::Reload, "s1".into()));
     let exit = tokio::time::timeout(Duration::from_secs(10), app.finish(Ok(()), std::time::Instant::now()))
         .await
