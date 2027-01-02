@@ -161,7 +161,7 @@ impl App {
     /// screen still says the turn is running, but the engine has already
     /// ended it, so a message would be steered into a turn that is over.
     pub(in crate::app) fn user_actions_ready(&self) -> bool {
-        self.settle_op.is_none() && self.pending_finish.is_none()
+        self.settle_op.is_none() && self.pending_finish.is_none() && !self.is_taking_back
     }
 
     /// Whether an engine-bound user action must be held rather than run:

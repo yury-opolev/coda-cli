@@ -526,6 +526,32 @@ its in-memory state: `session/prepareRestart` drains it into a restart file that
 engine applies on `initialize { sessionId, restore: true }` (or `coda serve --restore
 --session <id>`) — see [Planned restart](docs/serve-protocol.md#planned-restart-rust).
 
+### A session is open in one window only
+
+The same session can be open only once on a computer, because each window writes the whole conversation. Opening it
+a second time is refused, nothing is read or changed, and the window that has it goes on:
+
+```
+This session is already open in another window (process 4711, since 08:12). To work on a separate copy, run coda --fork <id>.
+```
+
+This holds for `coda --resume`, `coda --continue` (Coda takes no older session instead), `/resume`, `coda run` and
+`coda serve`. New sessions, forks and the list of the sessions are always free, and so are other sessions of the same
+folder. A session that was closed a moment ago is free within about three seconds, also after a crash.
+
+If Coda says that a session is open and there is no window with it, look up the number in the message in the Task Manager
+(Windows) or with `ps -p <number>`, check that the process is Coda, and end it. Do not delete the `.coda-lock` file for
+that: without a process it blocks nothing, and with one the deletion is refused (Windows) or lets a second window in
+(other systems).
+
+The number is missing when Coda is not sure that it is right. When the engine of a window hangs, `/resume <id>` in that
+window ends it after some seconds and starts a new one. If a turn is running, type `/interrupt` first and wait five
+seconds. When nothing of the conversation was saved yet, close Coda and start it again.
+
+Where the file system has no locks, Coda opens the session as before and tells you once. When Coda cannot find out
+whether a session is open, it refuses too and names the file that is in the way. An older Coda and another
+computer do not know the lock: do not use the same session there at the same time.
+
 ### Remote control: go on from your phone
 
 A session in the terminal can also be a chat in
@@ -622,18 +648,18 @@ Connected to push-messenger again. Session requests: automatic. Run /remote-cont
 - **When it does not work,** one line says why. No browser opens, and Coda asks nothing. The next time you resume the
   session, Coda tries again. When only the network is away, it goes on trying. It tells
   you so after eight seconds, because the server often needs a moment.
-- **The same session in two windows:** the first one keeps the chat. The second one goes on trying for about two minutes
-  and tells you once. When you close the first one meanwhile, the second one gets the chat. Else it says at the end
-  that the session is already open in another terminal.
-- **`/remote-control off` ends the connection of its own window.** A window of the same session that waits stops trying
-  too, and one line says so. The same holds after `/remote-clean`, and when you set up another server. A window that is
-  connected already stays connected: type `off` there.
-- **No work of the first window is lost to the chat.** When the session went on there, the second window has an older
-  history and does not connect. One line gives you the command: `/resume <id>` loads the session again. Coda looks at
-  this at each connection and before each text of the chat that starts a turn. When the session went on elsewhere, that
-  text is not run, and the window disconnects. When Coda cannot find it out, it takes nothing from the chat and looks
-  again for about a minute. It does not stop you from typing in an older window: the
-  next turn there still replaces what the other window added.
+- **When push-messenger still has the session in use,** Coda goes on trying for about two minutes and tells you once.
+  This happens after a crash, and when an older Coda has the session open: a [second window](#a-session-is-open-in-one-window-only)
+  of this version cannot.
+- **`/remote-control off` ends the connection of its own window.** A window that still waits for the chat stops trying
+  too when the session was disconnected elsewhere, and one line says so. The same holds after `/remote-clean`, and when
+  you set up another server.
+- **No work that was done elsewhere is lost to the chat.** An older Coda, or one on another computer, can go on with the
+  session. Then this window has an older history and does not connect. One line gives you the command: `/resume <id>`
+  loads the session again. Coda looks at this at each connection and before each text of the chat that starts a turn.
+  When the session went on elsewhere, that text is not run, and the window disconnects. When Coda cannot find it out, it
+  takes nothing from the chat and looks again for about a minute. It does not stop you from typing: the next turn here
+  still replaces what was added elsewhere.
 - **After a crash** push-messenger can hold the session for up to 90 seconds. Coda goes on trying in the same way and
   then connects, also after `/remote-control`. The time without a network does not count. `/remote-control off`, another
   session and closing Coda end that at once.
@@ -1556,6 +1582,7 @@ project files if they exist (it never writes to them).
 | Project settings | `<project>/.coda/settings.json` | overrides user settings. Of its permission rules only `deny` counts |
 | Credentials | `~/.coda/credentials/` | DPAPI-encrypted (Windows) / AES-GCM (other OS) |
 | Session transcripts | `<project>/.coda/sessions/<id>.json` | for `/resume` |
+| Session locks | `<project>/.coda/sessions/<id>.coda-lock` | Rust only: [one window for each session](#a-session-is-open-in-one-window-only). The file stays, and means nothing without a process that holds it |
 | Scheduled tasks | `<project>/.coda/scheduled_tasks.json` | C# engine only: persisted definitions, resume on next startup. The Rust engine keeps schedules **in memory only** and writes nothing here. |
 | Plugins | `~/.coda/`, `<project>/.coda/plugins/` | |
 | Skills | `~/.coda/skills/`, `<project>/.coda/skills/` (+ read-only `~/.claude/skills/`) | `SKILL.md` per skill |

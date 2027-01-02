@@ -37,6 +37,9 @@ pub(super) fn request(app: &mut App) {
     if !app.engine_connected {
         return;
     }
+    if app.state.is_busy() {
+        app.interrupt_asked.get_or_insert_with(std::time::Instant::now);
+    }
     // Coalesce. Holding the control down, or pressing it again while the first
     // request is unanswered, must not queue a second cancellation that could
     // outlive this turn and land on the next one. For the same reason it names
@@ -73,6 +76,7 @@ pub(super) fn settle(
     let outcome = result
         .map_err(|_| ClientError::ConnectionClosed)
         .and_then(|r| r.map_err(ClientError::Rpc));
+    app.interrupt_asked = None;
 
     match outcome {
         // Acknowledged. The turn is not necessarily over — the engine has

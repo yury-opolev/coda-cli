@@ -204,6 +204,11 @@ impl Engine {
             .collect()
     }
 
+    /// The engine's process, while it runs.
+    pub fn process_id(&self) -> Option<u32> {
+        self.child.id()
+    }
+
     /// Returns the exit status if the engine has already terminated.
     pub fn try_exit_status(&mut self) -> Option<std::process::ExitStatus> {
         self.child.try_wait().ok().flatten()

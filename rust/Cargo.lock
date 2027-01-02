@@ -636,6 +636,7 @@ dependencies = [
  "coda-proto",
  "coda-test-home",
  "coda-tool",
+ "fs2",
  "futures",
  "libc",
  "pretty_assertions",

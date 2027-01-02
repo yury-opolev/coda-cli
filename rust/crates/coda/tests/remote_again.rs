@@ -20,7 +20,7 @@ const SERVER: &str = "https://chat.example.com";
 const AGAIN: &str = "Connected to push-messenger again. Session requests: automatic. Run /remote-control off to disconnect.";
 const OFF: &str = "Approvals are off in this session. Whoever controls your push-messenger account can run commands on \
                    this computer.";
-const HELD: &str = "push-messenger still has this session in use: it is open in another terminal, or its last run is not \
+const HELD: &str = "push-messenger still has this session in use: it is open elsewhere, or its last run is not \
                     released yet. Coda goes on trying for about two minutes.";
 
 const BRIDGE: &str = r#"
@@ -67,7 +67,7 @@ fn console_helper() {
 
 const GONE: &str = "This session was disconnected from push-messenger meanwhile, or the server was changed, so it does not \
                     connect again.";
-const WENT_ON: &str = "This session went on in another terminal, and this window does not have that part. So it is not \
+const WENT_ON: &str = "This session went on elsewhere, and this window does not have that part. So it is not \
                        connected here. Load it with /resume";
 
 struct World {
@@ -151,8 +151,9 @@ impl Coda {
     }
 }
 
-/// Window 1 has the chat of the session, and window 2 waits for it.
-fn two_windows(world: &World) -> (Coda, Coda, String) {
+/// A session that waits for its place in the chat: a program that does not know the lock of a session has it,
+/// as an older Coda does.
+fn waits(world: &World) -> (Coda, std::fs::File, String) {
     let first = world.coda("");
     first.says("hello");
     first.shows("FIXTURE-REPLY");
@@ -163,13 +164,25 @@ fn two_windows(world: &World) -> (Coda, Coda, String) {
         std::thread::sleep(Duration::from_millis(50));
     }
     let [session] = world.kept().try_into().unwrap();
-    let second = world.coda(&format!("--resume {session}"));
-    second.shows(HELD);
-    (first, second, session)
+    first.closes();
+    let hellos = std::fs::read_to_string(world.bridge.path().join("hellos.txt")).unwrap();
+    let place = world.bridge.path().join(format!("{}.place", hellos.lines().last().unwrap().trim_start_matches('\u{feff}')));
+    let place = loop {
+        use std::os::windows::fs::OpenOptionsExt;
+        // The bridge of the first window needs a moment to end.
+        match std::fs::OpenOptions::new().read(true).share_mode(0).open(&place) {
+            Ok(place) => break place,
+            Err(error) => assert!(Instant::now() < deadline + Duration::from_secs(20), "{error}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let window = world.coda(&format!("--resume {session}"));
+    window.shows(HELD);
+    (window, place, session)
 }
 
 #[test]
-fn off_in_one_window_holds_for_the_one_that_waits_and_no_work_of_the_first_is_lost() {
+fn what_an_older_coda_does_meanwhile_counts_for_the_window_that_waits() {
     if std::env::var(HELPER_ENV).is_ok() {
         return;
     }
@@ -177,29 +190,31 @@ fn off_in_one_window_holds_for_the_one_that_waits_and_no_work_of_the_first_is_lo
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
     let provider = runtime.block_on(support::scripted_provider(vec![support::text_turn("FIXTURE-REPLY"); 50]));
 
+    // It disconnects the session.
     let world = World::new(provider.endpoint.clone());
-    let (first, second, _) = two_windows(&world);
-    first.says("/remote-control off");
-    first.shows("Remote control is off. This session goes on here");
-    second.shows(GONE);
+    let (window, place, _) = waits(&world);
+    std::fs::write(world.profile().join("remote-sessions.json"), "{}").unwrap();
+    drop(place);
+    window.shows(GONE);
     assert!(world.kept().is_empty());
     let hellos = world.hellos();
     std::thread::sleep(Duration::from_secs(12));
     assert_eq!(world.hellos(), hellos, "nobody tries any more");
-    drop((first, second));
+    drop(window);
 
+    // It goes on with the session.
     let world = World::new(provider.endpoint.clone());
-    let (first, second, session) = two_windows(&world);
-    first.says("MORE-WORK");
-    std::thread::sleep(Duration::from_secs(2));
-    first.shows("ready");
-    first.closes();
-    second.shows(WENT_ON);
-    second.says(&format!("/resume {session}"));
-    let text = second.shows(AGAIN);
-    assert!(text.contains("MORE-WORK"), "{text}");
-    drop(second);
+    let (window, place, session) = waits(&world);
     let file = world.sandbox.cwd.path().join(".coda").join("sessions").join(format!("{session}.json"));
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("\"hello\""), "{saved}");
+    std::fs::write(&file, saved.replace("\"hello\"", "\"MORE-WORK\"")).unwrap();
+    drop(place);
+    window.shows(WENT_ON);
+    window.says(&format!("/resume {session}"));
+    let text = window.shows(AGAIN);
+    assert!(text.contains("MORE-WORK"), "{text}");
+    drop(window);
     assert!(std::fs::read_to_string(file).unwrap().contains("MORE-WORK"));
 }
 
@@ -238,12 +253,8 @@ fn only_a_resumed_session_connects_again_and_only_until_off() {
     let yolo = world.coda(&format!("--resume {session} --yolo"));
     yolo.shows(&format!("{AGAIN} {OFF}"));
 
-    // The same session in a second window: the first one keeps the chat.
-    let second = world.coda(&format!("--resume {session}"));
-    second.shows(HELD);
-    assert!(yolo.shows("remote: online").contains(AGAIN));
-    // The first one closes while the second one waits: now the second one gets the chat.
     yolo.closes();
+    let second = world.coda(&format!("--resume {session}"));
     second.shows(AGAIN);
     drop(second);
 

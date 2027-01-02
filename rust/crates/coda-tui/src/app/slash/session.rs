@@ -203,6 +203,7 @@ impl App {
         }
 
         let result = tokio::task::spawn_blocking(move || -> std::io::Result<std::path::PathBuf> {
+            let is_named = arg.as_ref().is_some_and(|path| !path.is_empty());
             let path = match arg {
                 Some(ref provided) if !provided.is_empty() => {
                     let p = std::path::Path::new(provided);
@@ -231,7 +232,13 @@ impl App {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&path, markdown.as_bytes())?;
+            if is_named {
+                std::fs::write(&path, markdown.as_bytes())?;
+            } else {
+                // A project can bring links under names that can be guessed.
+                use std::io::Write;
+                std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?.write_all(markdown.as_bytes())?;
+            }
             Ok(path)
         })
         .await;

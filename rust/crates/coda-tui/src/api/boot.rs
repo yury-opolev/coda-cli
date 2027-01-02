@@ -15,8 +15,9 @@
 //!    which is what makes "pick a session before a session exists" possible
 //!    without a filesystem read;
 //! 3. **`initialize { sessionId }`** — resuming is part of the handshake
-//!    because the engine seeds its history while initialising;
-//! 4. **`session/fork`** — only when forking was asked for.
+//!    because the engine seeds its history while initialising. `fork` makes it a
+//!    copy, and then the original is only read;
+//! 4. **`session/fork`** — only when an engine of before did not know `fork`.
 //!
 //! No step reads a transcript, constructs a `.coda/sessions` path, or links
 //! the agent runtime. `tests/conventions.rs` enforces that, including the
@@ -43,6 +44,10 @@ pub enum BootError {
     Spawn(ClientError),
     /// An explicit id was given and the engine has no such session.
     NotFound(String),
+    /// Another engine has the session active. The text is the engine's own.
+    InUse(String),
+    /// The engine that is to be replaced has the session and hangs, and it is not for this client to end it.
+    NoAnswer,
     /// `--resume`/`--fork` was asked for and this workspace has no sessions.
     ///
     /// Deliberately *not* raised for `--continue`: "carry on from where I
@@ -73,6 +78,11 @@ pub const PHASE_STARTING: &str = "starting engine";
 pub const PHASE_LOADING: &str = "loading plugins and MCP servers";
 /// The phase reported while the session is resolved and the handshake runs.
 pub const PHASE_OPENING: &str = "opening session";
+
+/// Longer than the engine itself waits for the end of a turn.
+const HAND_OVER_WAIT: Duration = Duration::from_secs(12);
+/// The person waits for the end of the restart meanwhile.
+const TAKE_BACK_WAIT: Duration = Duration::from_secs(2);
 
 /// How many still-starting MCP servers a status names before summarising.
 const NAMED_SERVERS: usize = 3;
@@ -131,6 +141,10 @@ impl std::fmt::Display for BootError {
                 "No session '{}' in this directory.",
                 coda_render::text::sanitize(id)
             ),
+            BootError::NoAnswer => {
+                write!(f, "the engine of this window does not answer, and it has the session")
+            }
+            BootError::InUse(text) => write!(f, "{}", coda_render::text::sanitize(text)),
             BootError::NoSessions => write!(f, "No sessions in this directory yet."),
             BootError::Rpc(error) => write!(f, "the engine rejected the handshake: {error}"),
             BootError::Stopped(StopReason::Cancelled) => {
@@ -166,6 +180,50 @@ pub struct Booted {
     pub notices: Vec<String>,
 }
 
+/// The engine that a new one replaces. When it has the session that the new one opens, it hands it over.
+#[derive(Clone)]
+pub struct Predecessor {
+    pub connection: Connection,
+    pub session_id: Option<String>,
+    /// Ends it when it hangs, if it belongs to this client. `false`: it does not.
+    pub ends: Option<Ends>,
+}
+
+pub type Ends = std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
+
+impl Predecessor {
+    /// The key for `initialize`. One that is gone, or does not know sessions that are active only once, gives
+    /// none: then the new engine finds out by itself whether the session is free. One that hangs would keep the
+    /// session for ever, and the person would be locked out by the own window.
+    async fn hands_over(&self) -> Result<Option<String>, BootError> {
+        let asked = self.connection.request(method::HAND_OVER, None);
+        match tokio::time::timeout(HAND_OVER_WAIT, asked).await {
+            Ok(Ok(answer)) => Ok(answer["key"].as_str().map(str::to_owned)),
+            Ok(Err(error @ ClientError::Rpc(_))) if !is_unknown(&error) => Err(BootError::Rpc(error)),
+            Ok(Err(_)) => Ok(None),
+            Err(_) if self.ends_if_ours().await => Ok(None),
+            Err(_) => Err(BootError::NoAnswer),
+        }
+    }
+
+    pub async fn ends_if_ours(&self) -> bool {
+        match &self.ends {
+            Some(ends) => ends().await,
+            None => false,
+        }
+    }
+
+    /// The new engine did not come: the old one goes on with its session.
+    pub async fn takes_back(&self) {
+        let asked = self.connection.request(method::TAKE_BACK, None);
+        let _ = tokio::time::timeout(TAKE_BACK_WAIT, asked).await;
+    }
+}
+
+fn is_unknown(error: &ClientError) -> bool {
+    matches!(error, ClientError::Rpc(rpc) if rpc.code == coda_proto::error_codes::METHOD_NOT_FOUND)
+}
+
 /// Runs the bootstrap for `intent`.
 ///
 /// `client_info` is the front-end's own name (`coda-tui`, `coda-run`), which
@@ -196,6 +254,18 @@ pub async fn boot_observed(
     observer: &mut (dyn FnMut(Status) + Send),
     stop: impl Future<Output = StopReason>,
 ) -> Result<Booted, BootError> {
+    boot_replacing(command, intent, client_info, observer, stop, None).await
+}
+
+/// [`boot_observed`] for an engine that replaces another one of this client.
+pub async fn boot_replacing(
+    command: EngineCommand,
+    intent: &SessionIntent,
+    client_info: &'static str,
+    observer: &mut (dyn FnMut(Status) + Send),
+    stop: impl Future<Output = StopReason>,
+    predecessor: Option<&Predecessor>,
+) -> Result<Booted, BootError> {
     observer(Status::new(PHASE_STARTING));
     let command = command.env(STARTUP_PROGRESS_ENV, "1");
     let (engine, inbound) = Engine::spawn(command).map_err(BootError::Spawn)?;
@@ -205,7 +275,17 @@ pub async fn boot_observed(
     let outcome = {
         // Scoped so the in-flight resolve, which borrows the connection, is
         // dropped before a stopped engine is shut down.
-        let resolve = resolve_and_initialize(&connection, intent, client_info);
+        let resolve = async {
+            let key = match (predecessor, intent) {
+                (Some(old), SessionIntent::Resume(id)) if old.session_id.as_ref() == Some(id) => {
+                    // Its answer means that the new engine is up. Only then the old one has to stand back.
+                    connection.request(method::GET_STATE, None).await.map_err(BootError::Rpc)?;
+                    old.hands_over().await?
+                }
+                _ => None,
+            };
+            resolve_with_key(&connection, intent, client_info, key).await
+        };
         tokio::pin!(resolve, stop);
         loop {
             tokio::select! {
@@ -284,6 +364,15 @@ pub async fn resolve_and_initialize(
     intent: &SessionIntent,
     client_info: &str,
 ) -> Result<Opened, BootError> {
+    resolve_with_key(connection, intent, client_info, None).await
+}
+
+async fn resolve_with_key(
+    connection: &Connection,
+    intent: &SessionIntent,
+    client_info: &str,
+    hand_over_key: Option<String>,
+) -> Result<Opened, BootError> {
     let mut notices = Vec::new();
 
     // Step 2: read-only discovery, only when the intent actually needs it.
@@ -324,6 +413,8 @@ pub async fn resolve_and_initialize(
     let mut params = messages::InitializeParams::new(client_info)
         .with_client_capabilities(client_capabilities());
     params.session_id = resolved.clone();
+    params.hand_over_key = hand_over_key;
+    params.fork = matches!(intent, SessionIntent::Fork(_)).then_some(true);
     let params = serde_json::to_value(params).unwrap_or_default();
     let initialize: InitializeResult =
         match connection.request(method::INITIALIZE, Some(params)).await {
@@ -336,17 +427,20 @@ pub async fn resolve_and_initialize(
                     {
                         BootError::NotFound(id.clone())
                     }
+                    (ClientError::Rpc(rpc), _) if rpc.code == messages::error_code::SESSION_IN_USE => {
+                        BootError::InUse(rpc.message.clone())
+                    }
                     _ => BootError::Rpc(error),
                 })
             }
         };
 
     let mut session_id = initialize.session_id.clone();
-    let mut forked_from = None;
+    let mut forked_from = initialize.forked_from.clone();
 
-    // Step 4: fork, through the engine's own RPC. The original stays frozen
-    // and the engine — not this client — writes the copy.
-    if matches!(intent, SessionIntent::Fork(_)) {
+    // Step 4: an engine of before opened the original, so it is asked for the copy now. The engine — not
+    // this client — writes it.
+    if matches!(intent, SessionIntent::Fork(_)) && forked_from.is_none() {
         let value = connection
             .request(method::FORK, Some(serde_json::json!({})))
             .await

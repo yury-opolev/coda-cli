@@ -13,7 +13,7 @@ use coda_llm::{Content, Message};
 use serde::{Deserialize, Serialize};
 
 use crate::session::message_json::{deserialize_messages, serialize_messages};
-use crate::session::private_file::write_private_atomic;
+use crate::session::private_file::{own_folder, write_private_atomic};
 use crate::steering::{InboxItemKind, SteeringEntry, SteeringImage};
 use crate::tasks::{TaskKind, TaskManager, TaskRunStatus};
 use crate::tool::ScheduleOrigin;
@@ -233,6 +233,7 @@ impl SubagentCheckpoint {
         }
         let path = dir.join(format!("{}.json", self.task_id));
         let (bytes, truncated) = self.to_json_capped(CHECKPOINT_SIZE_CAP);
+        own_folder(dir)?;
         write_private_atomic(&path, &bytes).await?;
         Ok((path, truncated))
     }

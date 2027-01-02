@@ -53,6 +53,24 @@ impl RpcError {
     pub fn session_not_found() -> Self {
         Self { code: -32002, message: "Session not found".into(), data: None }
     }
+    /// Another engine has the session active, or it cannot be found out.
+    pub fn session_in_use(session_id: &str, refused: &coda_agent::session::NotLocked) -> Self {
+        let (kind, holder) = match refused {
+            coda_agent::session::NotLocked::InUse(holder) => ("sessionInUse", holder.clone()),
+            _ => ("sessionLockUnclear", Default::default()),
+        };
+        let data = coda_proto::messages::SessionInUseData {
+            kind: kind.into(),
+            session_id: session_id.to_owned(),
+            process_id: holder.process_id,
+            since: holder.since.map(|since| since.to_rfc3339()),
+        };
+        Self {
+            code: coda_proto::messages::error_code::SESSION_IN_USE,
+            message: refused.refusal(session_id),
+            data: serde_json::to_value(data).ok(),
+        }
+    }
     /// `skills/trust` is always refused in serve mode.
     pub fn skills_trust_refused() -> Self {
         Self { code: -32600, message: "skills/trust is not permitted in serve mode".into(), data: None }
@@ -186,6 +204,12 @@ pub struct InitParams {
     /// first turn. Shape-checked by `dispatch`; limits by the host.
     #[serde(default)]
     pub system_context: Option<Vec<coda_proto::requests::SystemContextEntry>>,
+    /// Opens a copy of `session_id`, which is only read.
+    #[serde(default)]
+    pub fork: Option<bool>,
+    /// From `session/handOver` of the engine that this one replaces.
+    #[serde(default)]
+    pub hand_over_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -510,6 +534,14 @@ pub trait ServeBackend: Send + Sync {
     async fn session_check_saved(&self) -> Result<Value, RpcError> {
         Err(RpcError::method_not_found("session/checkSaved"))
     }
+    /// Lets the engine that replaces this one have the session. Defaults to "method not found" so older
+    /// backends stay valid.
+    async fn session_hand_over(&self) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("session/handOver"))
+    }
+    async fn session_take_back(&self) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("session/takeBack"))
+    }
     async fn model_reasoning_capability(&self) -> Result<Value, RpcError>;
     /// The active model's context tiers and its requested/effective tier.
     /// Defaults to "method not found" so backends predating tiers stay valid.
@@ -767,6 +799,8 @@ pub async fn dispatch(
         "session/setSystemContext" => backend.session_set_system_context(required(params)?).await,
         "session/setName" => backend.session_set_name(required(params)?).await,
         "session/checkSaved" => backend.session_check_saved().await,
+        "session/handOver" => backend.session_hand_over().await,
+        "session/takeBack" => backend.session_take_back().await,
         "model/reasoningCapability" => backend.model_reasoning_capability().await,
         "model/contextCapability" => backend.model_context_capability().await,
         "session/setContextTier" => backend.session_set_context_tier(optional(params)).await,
@@ -924,6 +958,12 @@ mod tests {
             _p: coda_proto::requests::SetSystemContextParams,
         ) -> Result<Value, RpcError> {
             Ok(json!({ "ok": true, "keys": [] }))
+        }
+        async fn session_hand_over(&self) -> Result<Value, RpcError> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn session_take_back(&self) -> Result<Value, RpcError> {
+            Ok(json!({ "ok": true }))
         }
         async fn session_check_saved(&self) -> Result<Value, RpcError> {
             Ok(json!({ "changedElsewhere": false }))

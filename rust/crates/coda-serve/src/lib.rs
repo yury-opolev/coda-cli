@@ -43,6 +43,7 @@ pub mod recovery_executor;
 pub mod restart;
 mod rules;
 pub mod session;
+pub mod session_lease;
 pub mod settings;
 pub mod sink;
 pub mod skills;

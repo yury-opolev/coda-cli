@@ -195,6 +195,10 @@ pub struct App {
     ///
     /// Held so the engine's answer is observed rather than assumed: see
     /// [`App::interrupt`].
+    /// Since when a stop has had no answer.
+    interrupt_asked: Option<std::time::Instant>,
+    /// A replacement that was not adopted is ending, and the present engine does not have its session back yet.
+    is_taking_back: bool,
     interrupt_ack: Option<oneshot::Receiver<Result<Value, coda_proto::ResponseError>>>,
     /// The event fence: what this client has already seen (§2.5).
     pub(crate) view: crate::api::ServeView,
@@ -674,6 +678,7 @@ impl App {
     // -- Engine -------------------------------------------------------------
 
     fn on_turn_finished(&mut self, outcome: TurnOutcome) {
+        self.interrupt_asked = None;
         match outcome.result {
             Ok(value) => {
                 let result: messages::PromptResult =

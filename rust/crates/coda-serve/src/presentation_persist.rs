@@ -19,6 +19,7 @@ use coda_agent::{SessionTranscriptStore, StoredUsage};
 use coda_llm::Message;
 use tokio::sync::{Mutex, Notify};
 
+use crate::session_lease::SessionLease;
 use crate::state::EngineState;
 
 #[derive(Clone)]
@@ -33,6 +34,7 @@ pub struct PresentationPersister {
     working_dir: PathBuf,
     state: Weak<EngineState>,
     system_context: SystemContextHandle,
+    lease: Arc<SessionLease>,
     writer: Mutex<()>,
     /// A session and its name that is not in the transcript yet: there is none before the first
     /// prompt. The next save writes it.
@@ -50,11 +52,13 @@ impl PresentationPersister {
         working_dir: impl Into<PathBuf>,
         state: &Arc<EngineState>,
         system_context: SystemContextHandle,
+        lease: Arc<SessionLease>,
     ) -> Arc<Self> {
         let persister = Arc::new(Self {
             working_dir: working_dir.into(),
             state: Arc::downgrade(state),
             system_context,
+            lease,
             writer: Mutex::new(()),
             unsaved_name: Default::default(),
             known: Default::default(),
@@ -112,7 +116,15 @@ impl PresentationPersister {
             return;
         }
         let store = SessionTranscriptStore::new(&self.working_dir);
-        match store.save_presentation(&checkpoint.session_id, &checkpoint.value).await {
+        // Without a transcript nothing is written, so a new session needs no lock for it.
+        if !store.has_session(&checkpoint.session_id) {
+            return;
+        }
+        let saved = match self.lease.may_write(&checkpoint.session_id) {
+            Ok(()) => store.save_presentation(&checkpoint.session_id, &checkpoint.value).await,
+            Err(error) => Err(error),
+        };
+        match saved {
             Ok(true) => state.mark_presentation_durable(&checkpoint),
             Ok(false) => {}
             Err(error) => {
@@ -131,6 +143,9 @@ impl PresentationPersister {
         usage: Option<&StoredUsage>,
     ) -> std::io::Result<()> {
         let _writer = self.writer.lock().await;
+        if !messages.is_empty() {
+            self.lease.may_write(session_id)?;
+        }
         let store = SessionTranscriptStore::new(&self.working_dir);
         let state = self.state.upgrade();
         let checkpoint = state
@@ -192,7 +207,11 @@ impl PresentationPersister {
     /// an error the session has the name that it had.
     pub async fn set_name(&self, session_id: &str, name: &str) -> std::io::Result<()> {
         let _writer = self.writer.lock().await;
-        let is_saved = SessionTranscriptStore::new(&self.working_dir).save_name(session_id, name).await?;
+        let store = SessionTranscriptStore::new(&self.working_dir);
+        if store.has_session(session_id) {
+            self.lease.may_write(session_id)?;
+        }
+        let is_saved = store.save_name(session_id, name).await?;
         *self.unsaved() = (!is_saved).then(|| (session_id.to_owned(), name.to_owned()));
         Ok(())
     }
@@ -227,7 +246,12 @@ impl PresentationPersister {
     pub async fn persist_system_context(&self, session_id: &str) -> std::io::Result<()> {
         let _writer = self.writer.lock().await;
         let context = self.system_context.lasting();
-        SessionTranscriptStore::new(&self.working_dir)
+        let store = SessionTranscriptStore::new(&self.working_dir);
+        if !store.has_session(session_id) {
+            return Ok(());
+        }
+        self.lease.may_write(session_id)?;
+        store
             .save_system_context(session_id, &context)
             .await
             .map(|_| ())

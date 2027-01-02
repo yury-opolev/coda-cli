@@ -28,18 +28,27 @@ pub async fn fork(
     system_prompt_override: Option<&str>,
 ) -> String {
     let new_id = ids::new_id();
+    fork_to(&new_id, working_dir, source_id, messages, system_prompt_override).await;
+    new_id
+}
 
+/// [`fork`] under an id that the caller has already, so that it can have the copy before it is written.
+pub async fn fork_to(
+    new_id: &str,
+    working_dir: &str,
+    source_id: Option<&str>,
+    messages: &[Message],
+    system_prompt_override: Option<&str>,
+) {
     // Best-effort transcript write.
     let transcript_store = SessionTranscriptStore::new(working_dir);
-    let _ = transcript_store.save(&new_id, messages, system_prompt_override).await;
+    let _ = transcript_store.save(new_id, messages, system_prompt_override).await;
 
     // Best-effort audit copy.
     if let Some(src) = source_id {
         let audit_store = SessionAuditStore::new(working_dir);
-        audit_store.copy(src, &new_id);
+        audit_store.copy(src, new_id);
     }
-
-    new_id
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

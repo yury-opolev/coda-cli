@@ -667,7 +667,7 @@ async fn a_clean_that_fails_says_what_does_not_come_back() {
 }
 
 const AWAY: &str = "push-messenger cannot be reached now, so this session is not connected again yet. Coda goes on trying.";
-const HELD: &str = "push-messenger still has this session in use: it is open in another terminal, or its last run is not \
+const HELD: &str = "push-messenger still has this session in use: it is open elsewhere, or its last run is not \
                     released yet. Coda goes on trying for about two minutes.";
 
 async fn is_offline(app: &mut App) {
@@ -779,7 +779,7 @@ async fn a_place_that_is_held_is_tried_until_it_must_be_free() {
     app.remote.comes_back.as_mut().unwrap().refused_since = Instant::now().checked_sub(Duration::from_secs(101));
     ends(app, Some("session_in_use")).await;
     app.remote_step().await;
-    let end = format!("{NOT_AGAIN} This session is already open in another terminal.");
+    let end = format!("{NOT_AGAIN} This session is still in use on push-messenger: it is open elsewhere, or its last run is not released yet.");
     assert_eq!(notices(app), [HELD.to_owned(), end]);
     assert!(app.remote_status().is_none() && app.remote.again.is_none() && is_kept(app, "s1"));
 }
@@ -797,7 +797,7 @@ async fn a_place_that_becomes_free_connects_the_session() {
     assert_eq!(notices(app), [HELD, AGAIN]);
     // Later the place is lost to nobody: this is a connection like each other one.
     ends(app, Some("session_in_use")).await;
-    assert_eq!(notices(app).last().unwrap(), "This session is already open in another terminal.");
+    assert_eq!(notices(app).last().unwrap(), "This session is still in use on push-messenger: it is open elsewhere, or its last run is not released yet.");
     assert!(app.remote.again.is_none());
 }
 
@@ -837,7 +837,7 @@ const GONE: &str = "This session was disconnected from push-messenger meanwhile,
                     connect again. Run /remote-control to connect it.";
 
 fn went_on(what: &str) -> String {
-    format!("This session went on in another terminal, and this window does not have that part. So it is not connected here. Load it with /resume s1{what}")
+    format!("This session went on elsewhere, and this window does not have that part. So it is not connected here. Load it with /resume s1{what}")
 }
 
 /// What another window does to the list.
@@ -999,7 +999,7 @@ async fn a_command_waits_for_the_place_too_and_keeps_what_was_asked() {
     app.cmd_remote_control("").await;
     app.remote.comes_back.as_mut().unwrap().refused_since = Instant::now().checked_sub(Duration::from_secs(101));
     ends(app, Some("session_in_use")).await;
-    assert_eq!(notices(app), ["This session is already open in another terminal."]);
+    assert_eq!(notices(app), ["This session is still in use on push-messenger: it is open elsewhere, or its last run is not released yet."]);
     assert!(app.remote.again.is_none() && !is_kept(app, "s1"));
 }
 
@@ -1051,7 +1051,7 @@ async fn off_is_written_before_another_window_can_have_the_chat() {
     assert!(!is_kept(&chat.harness.app, "s1") && chat.harness.app.remote.active.is_none());
 }
 
-const UNKNOWN: &str = "Coda could not find out whether this session went on in another terminal. Run /remote-control to try again.";
+const UNKNOWN: &str = "Coda could not find out whether this session went on elsewhere. Run /remote-control to try again.";
 
 /// An engine whose answer about the file is `what`: "no", "yes", or none.
 fn with_answers(mode: &'static str) -> (Start, Arc<Mutex<&'static str>>) {

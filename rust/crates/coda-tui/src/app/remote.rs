@@ -86,7 +86,7 @@ enum Happened {
     Looked(again::Looked),
     /// A change of the list of the sessions that connect again.
     Saved { change: Change, result: Result<bool, String> },
-    /// Whether another window went on with the session.
+    /// Whether the session went on elsewhere.
     Checked { check: u64, result: Result<bool, String> },
     /// Whether the engine took the tools.
     Tools(Result<McpAttachResult, String>),

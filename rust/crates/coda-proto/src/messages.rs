@@ -44,6 +44,10 @@ pub mod method {
     pub const SET_NAME: &str = "session/setName";
     /// Whether another engine saved the session since this one read or saved it.
     pub const CHECK_SAVED: &str = "session/checkSaved";
+    /// Lets the engine that replaces this one have the session.
+    pub const HAND_OVER: &str = "session/handOver";
+    /// The other engine did not come: this one goes on with the session.
+    pub const TAKE_BACK: &str = "session/takeBack";
     pub const REASONING_CAPABILITY: &str = "model/reasoningCapability";
     /// The active model's context tiers and the requested/effective tier.
     pub const CONTEXT_CAPABILITY: &str = "model/contextCapability";
@@ -193,6 +197,10 @@ pub mod error_code {
     /// newer than this engine supports. Initialization is not claimed, so
     /// the client may retry without `restore`.
     pub const RESTART_FILE_UNSUPPORTED: i64 = -32017;
+    /// Another engine has the session active. `data` is a
+    /// [`SessionInUseData`](crate::messages::SessionInUseData). Nothing was loaded or written, and
+    /// initialization is not claimed: the client may try again.
+    pub const SESSION_IN_USE: i64 = -32018;
 }
 
 // ---------------------------------------------------------------------------
@@ -282,6 +290,29 @@ pub struct InitializeParams {
     /// [`SYSTEM_CONTEXT_CAPABILITY`] capability (older engines ignore it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_context: Option<Vec<crate::requests::SystemContextEntry>>,
+    /// Opens a copy of `sessionId` under a new id. The original is only read, so it can be active in another
+    /// engine. Needs the [`SESSION_LOCK_CAPABILITY`] capability: an older engine opens the original.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork: Option<bool>,
+    /// The key from `session/handOver` of the engine that this one replaces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hand_over_key: Option<String>,
+}
+
+/// `error.data` of [`error_code::SESSION_IN_USE`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SessionInUseData {
+    /// `sessionInUse`, or `sessionLockUnclear` when it cannot be found out.
+    pub kind: String,
+    pub session_id: String,
+    /// The process that has the session, when it is known. Information for a person only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_id: Option<u32>,
+    /// RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
 }
 
 impl InitializeParams {
@@ -294,6 +325,8 @@ impl InitializeParams {
             client_capabilities: None,
             restore: None,
             system_context: None,
+            fork: None,
+            hand_over_key: None,
         }
     }
 
@@ -340,6 +373,9 @@ pub struct InitializeResult {
     /// The name of the resumed session, when it has one.
     #[serde(default)]
     pub session_name: Option<String>,
+    /// The session that `initialize.fork` copied.
+    #[serde(default)]
+    pub forked_from: Option<String>,
 }
 
 /// `initialize.restore`: `true` (restore and let suspended subagents
@@ -478,6 +514,9 @@ pub struct InitializeResponse {
     /// The name of the resumed session, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
+    /// The session that `initialize.fork` copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<String>,
 }
 
 /// Shared `{ "ok": true }` shape used by interrupt and shutdown.
@@ -609,6 +648,10 @@ pub const STEERING_IMAGES_CAPABILITY: &str = "steering.images";
 /// Capability key (in `initialize`'s `capabilities`) for
 /// `session/setSystemContext` and `initialize.systemContext`.
 pub const SYSTEM_CONTEXT_CAPABILITY: &str = "session.systemContext";
+
+/// Capability key (in `initialize`'s `capabilities`): a session is active in one engine only
+/// ([`error_code::SESSION_IN_USE`]), with `initialize.fork`, `session/handOver` and `session/takeBack`.
+pub const SESSION_LOCK_CAPABILITY: &str = "session.lock";
 
 /// Capability key (in `initialize`'s `capabilities`) for `session/setName`.
 pub const SESSION_NAME_CAPABILITY: &str = "session.name";
@@ -1584,6 +1627,7 @@ mod tests {
             capabilities: Default::default(),
             restored: Some(restored),
             session_name: None,
+            forked_from: None,
         };
         let value = serde_json::to_value(&response).unwrap();
         let restored = &value["restored"];

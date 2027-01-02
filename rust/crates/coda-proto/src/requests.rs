@@ -33,6 +33,8 @@ pub const INITIALIZATION_GATED_METHODS: &[&str] = &[
     crate::messages::method::SET_SYSTEM_CONTEXT,
     crate::messages::method::SET_NAME,
     crate::messages::method::CHECK_SAVED,
+    crate::messages::method::HAND_OVER,
+    crate::messages::method::TAKE_BACK,
 ];
 
 /// Which tasks `session/listTasks` (and the model's `task_list`) return.
@@ -207,6 +209,18 @@ pub struct CheckSavedResult {
     /// engine went on with the session. The next save of this one would replace that part.
     #[serde(default)]
     pub changed_elsewhere: bool,
+}
+
+/// `session/handOver`. From now on this engine saves nothing and begins no turn, until `session/takeBack`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct HandOverResult {
+    pub ok: bool,
+    /// For `initialize.handOverKey` of the new engine. It works once. Missing when there is no lock that the
+    /// new engine would need.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]

@@ -15,7 +15,7 @@ use coda_agent::{
     AutonomySupervisor, HookContentHash, HookRunner, HookScope, HookTrustGuard, HookTrustStore,
     InMemoryHookTrustStore, NullScheduleLifecycleSink, ScheduleRuntime, SubagentFactory,
     TaskManagerRunner, TodoStore, TokenEstimator, ToolQuarantine, ToolRegistry, UserHook,
-    SessionBundleService, SessionTranscriptStore, fork_session, rewind_session, session_id_is_valid,
+    SessionBundleService, SessionTranscriptStore, fork_session_to, rewind_session, session_id_is_valid,
 };
 use coda_agent::agent::stop::UserQuestionPrompt;
 use coda_agent::events::{AgentEvent, AgentSink};
@@ -297,6 +297,10 @@ const RESTART_MAX_DRAIN_MS: u64 = 3_600_000;
 /// After the drain timeout interrupts work, how long subagents get to reach
 /// a safe point before they are stopped and reported as interrupted.
 const RESTART_SETTLE: Duration = Duration::from_secs(30);
+/// How long an engine that is replaced may still work on a turn of its own.
+const HAND_OVER_WAIT: Duration = Duration::from_secs(10);
+/// How long a turn that was cancelled by `shutdown` may take to end, until the session is free without it.
+const LAST_TURN_RELEASE: Duration = Duration::from_secs(2);
 /// How long an interrupted main turn gets to release the turn slot.
 const RESTART_TURN_RELEASE: Duration = Duration::from_secs(10);
 /// Output kept for each interrupted task in the restart file.
@@ -1213,6 +1217,8 @@ pub struct ServeHost {
     /// The active session id: starts as the initial session id, changes on fork.
     /// Transcripts are always written to this id.
     current_session_id: Mutex<String>,
+    /// The right to write that session.
+    lease: Arc<crate::session_lease::SessionLease>,
     // ── Session-scoped services ──────────────────────────────────────────────
     task_manager: Arc<TaskManager>,
     schedule_store: Arc<ScheduledTaskStore>,
@@ -1772,10 +1778,16 @@ impl ServeHost {
         task_publisher.set_presentation(&engine_state);
         task_manager.set_event_observer(task_publisher);
         let system_context = coda_agent::system_context::SystemContextHandle::new();
+        let lease = Arc::new(crate::session_lease::SessionLease::new(
+            working_dir.clone(),
+            session_id.clone(),
+            Arc::clone(&sink),
+        ));
         let presentation = crate::presentation_persist::PresentationPersister::install(
             working_dir.clone(),
             &engine_state,
             system_context.clone(),
+            Arc::clone(&lease),
         );
         let steering_observer = SteeringStateObserver::new(Arc::clone(&engine_state));
         // The registry publishes pending/resolved transitions through
@@ -1821,6 +1833,7 @@ impl ServeHost {
             current_cancel: Mutex::new(None),
             turn_active: Mutex::new(false),
             current_session_id: Mutex::new(session_id),
+            lease,
             task_manager,
             schedule_store,
             message_bus,
@@ -1996,21 +2009,18 @@ impl ServeHost {
             }
             *recorded = Some(entry);
         }
+        if let Err(error) = self.lease.may_write(&session_id) {
+            tracing::warn!(%error, "cannot record the session's context tier");
+            return;
+        }
         let path = self.context_sidecar_path(&session_id);
         let body = json!({
             "provider": provider,
             "model": model,
             "tier": requested.map(|t| t.as_str()),
         });
-        let write = || -> std::io::Result<()> {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let temp = path.with_extension("context-tier.tmp");
-            std::fs::write(&temp, body.to_string())?;
-            std::fs::rename(&temp, &path)
-        };
-        if let Err(error) = write() {
+        let body = body.to_string();
+        if let Err(error) = coda_agent::session::private_file::write_private_atomic_blocking(&path, body.as_bytes()) {
             tracing::warn!(%error, "cannot record the session's context tier");
         }
     }
@@ -2846,8 +2856,10 @@ impl ServeHost {
                 }
             }
         }
-        // Only succeeds once the directory is empty.
-        let _ = tokio::fs::remove_dir(&tasks_dir).await;
+        // Only succeeds once the directory is empty. A link is not Coda's.
+        if !coda_agent::session::private_file::is_link(&tasks_dir) {
+            let _ = tokio::fs::remove_dir(&tasks_dir).await;
+        }
         restored
     }
 
@@ -3093,6 +3105,9 @@ impl ServeHost {
         let RestartCapture { operator_suspended, interrupted, steering, .. } = capture;
 
         let session_id = self.active_session_id();
+        self.lease
+            .may_write(&session_id)
+            .map_err(|e| RpcError::internal(format!("cannot write the restart file: {e}")))?;
         let store = SessionTranscriptStore::new(self.working_dir.clone());
         let tasks_dir = store.tasks_dir(&session_id);
         // Held until the restart file is written: a first build of the
@@ -3241,12 +3256,23 @@ impl ServeHost {
 
         let store = SessionTranscriptStore::new(&self.working_dir);
         let tasks_dir = store.tasks_dir(&file.session_id);
+        // The files are deleted when they are restored, so nothing behind a link of the project is used.
+        let is_linked = coda_agent::session::private_file::is_link(&tasks_dir);
+        if is_linked {
+            let message = format!(
+                "The suspended subagents of this session were not restored, because {} is a link.",
+                tasks_dir.display()
+            );
+            self.sink.emit(AgentEvent::Notice { kind: "subagentsNotRestored".into(), message });
+        }
         let mut checkpoints = Vec::new();
         for id in &file.tasks {
             let canonical = id
                 .strip_prefix("task-")
                 .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
-            let checkpoint = if canonical {
+            let checkpoint = if is_linked {
+                Err("its folder is a link".into())
+            } else if canonical {
                 SubagentCheckpoint::read(&tasks_dir.join(format!("{id}.json")))
                     .and_then(|cp| if cp.task_id == *id { Ok(cp) } else { Err("id mismatch".into()) })
             } else {
@@ -3542,6 +3568,14 @@ impl ServeHost {
         }
     }
 
+    /// The engine is done with its session, and another one can open it.
+    pub(crate) async fn let_go_of_session(&self) {
+        self.presentation.persist_now().await;
+        // Not in the middle of a save.
+        let _writer = self.presentation.lock_writer().await;
+        self.lease.let_go();
+    }
+
     fn try_claim_initialization(&self) -> Result<InitializationGuard<'_>, RpcError> {
         let mut busy = self.turn_active.lock().expect("turn_active poisoned");
         if *busy {
@@ -3634,7 +3668,7 @@ impl ServeHost {
         if self.engine_state.is_draining() {
             return Err(ClaimRefused::Draining);
         }
-        if *busy {
+        if *busy || self.lease.is_offered() {
             return Err(ClaimRefused::Busy);
         }
         if let Some(check) = precondition {
@@ -4202,6 +4236,10 @@ impl ServeBackend for ServeHost {
             Some(entries) => Some(parse_system_context(entries)?),
             None => None,
         };
+        let is_fork = p.fork == Some(true);
+        if is_fork && (session_id.is_none() || restore_mode != RestoreMode::Off) {
+            return Err(RpcError::invalid_params("fork needs a sessionId, and does not go with restore"));
+        }
         // The restart file is read and validated before the slot is claimed:
         // a file this engine cannot understand refuses the handshake with no
         // side effects, so the client can retry without `restore`.
@@ -4264,10 +4302,23 @@ impl ServeBackend for ServeHost {
                 return Err(RpcError::session_not_found());
             }
             let store = SessionTranscriptStore::new(&self.working_dir);
-            let stored = store.load_session(req_id).await;
-            session_name = stored.as_ref().and_then(|stored| stored.name.clone());
-            let conversation = stored.as_ref().map(|stored| stored.conversation);
             let valid_restart = matches!(restart, Some((_, RestartFileCheck::Valid(_))));
+            if !store.has_session(req_id) && !valid_restart {
+                return Err(RpcError::session_not_found());
+            }
+            // Before the session is read, so that nobody writes it after that. A copy gets an id of its own,
+            // and its original is only read. A refusal below gives the session back.
+            let id = if is_fork { coda_agent::new_session_id() } else { req_id.clone() };
+            let claim = self
+                .lease
+                .claim(&id, p.hand_over_key.as_deref())
+                .await
+                .map_err(|refused| RpcError::session_in_use(&id, &refused))?;
+            let stored = store.load_session(req_id).await;
+            if !is_fork {
+                session_name = stored.as_ref().and_then(|stored| stored.name.clone());
+            }
+            let conversation = stored.as_ref().map(|stored| stored.conversation).filter(|_| !is_fork);
             // A valid restart file stands in for a missing transcript: the
             // session restarts empty under its id.
             let (messages, usage, presentation, saved_context) = match stored {
@@ -4298,7 +4349,13 @@ impl ServeBackend for ServeHost {
                 }
                 _ => {}
             }
-            loaded = Some((req_id.clone(), conversation, messages, usage, presentation, saved_context));
+            // A copy starts a timeline of its own.
+            let presentation = if is_fork {
+                crate::state::presentation::PresentationStore::new(Uuid::new_v4().to_string())
+            } else {
+                presentation
+            };
+            loaded = Some((id, claim, conversation, messages, usage, presentation, saved_context));
         }
 
         // Wire an explicitly provided API key; otherwise leave client as-is
@@ -4352,7 +4409,8 @@ impl ServeBackend for ServeHost {
         // Nothing below refuses the handshake (short of a racing shutdown),
         // so the restore commits here.
         let mut restart_file = None;
-        if let Some((req_id, conversation, mut messages, usage, presentation, saved_context)) = loaded {
+        let forked_from = session_id.clone().filter(|_| is_fork);
+        if let Some((req_id, claim, conversation, mut messages, usage, presentation, saved_context)) = loaded {
             // The session's saved host context, before any turn can run. A
             // context given to this initialize replaces it just below.
             self.system_context.replace(saved_context.unwrap_or_default());
@@ -4379,6 +4437,7 @@ impl ServeBackend for ServeHost {
                 }
             }
             // Adopt the resumed id so future saves go to the right file.
+            self.lease.adopt(claim);
             *self.current_session_id.lock().expect("session_id poisoned") = req_id.clone();
             if let Some(conversation) = conversation {
                 self.presentation.knows(&req_id, conversation);
@@ -4388,7 +4447,7 @@ impl ServeBackend for ServeHost {
             // request, so resuming never silently changes the window (and
             // spend) the conversation ran with. A later `--context` launch
             // override still wins: it is applied after `initialize`.
-            self.restore_session_context_tier(&req_id);
+            self.restore_session_context_tier(forked_from.as_ref().unwrap_or(&req_id));
             // F2: resume changes the whole conversation view; announce it.
             // F3 (review): seeding the committed history and announcing
             // the new epoch/fence are one critical section under
@@ -4406,12 +4465,17 @@ impl ServeBackend for ServeHost {
                 // The timeline saved with the session, before the reset is
                 // announced: a client re-reads both together.
                 self.engine_state.install_presentation(presentation);
-                self.engine_state.session_changed("resume", req_id.clone(), restored);
-                restart_file.is_some().then(|| committed.clone())
+                let reason = if is_fork { "fork" } else { "resume" };
+                self.engine_state.session_changed(reason, req_id.clone(), restored);
+                (is_fork || restart_file.is_some()).then(|| committed.clone())
             };
+            if let (Some(source), Some(history)) = (&forked_from, &persisted) {
+                self.write_fork(source, &req_id, history).await;
+                self.presentation.persist_now().await;
+            }
             // The `[restart]` entry is persisted at once, so it survives
             // even if the engine stops before the next turn.
-            if let Some(history) = persisted {
+            if let Some(history) = persisted.filter(|_| !is_fork) {
                 let usage = self.engine_state.stored_usage();
                 if let Err(error) =
                     self.presentation.save_transcript(&req_id, &history, Some(&usage)).await
@@ -4474,6 +4538,7 @@ impl ServeBackend for ServeHost {
             capabilities: capability_catalog(),
             restored: restored_summary,
             session_name,
+            forked_from,
         };
 
         // Surface any MCP connection/config failures now that a client is
@@ -4552,6 +4617,10 @@ impl ServeBackend for ServeHost {
         // than leaving a background task's publish silently succeed into a
         // bus nothing will ever read from again.
         self.message_bus.close();
+        // The process can go on, and the session must not wait for that. The cancelled turn saves first.
+        let end = tokio::time::Instant::now() + LAST_TURN_RELEASE;
+        self.wait_until_or(end, |host| !host.turn_is_active()).await;
+        self.let_go_of_session().await;
         self.engine_state.shutdown_completed();
         mcp_result.map_err(RpcError::internal)?;
         Ok(json!({ "ok": true }))
@@ -4950,6 +5019,46 @@ impl ServeBackend for ServeHost {
             tracing::warn!(%error, "cannot persist the system context");
         }
         Ok(json!({ "ok": true, "keys": self.system_context.snapshot().keys() }))
+    }
+
+    async fn session_hand_over(&self) -> Result<Value, RpcError> {
+        let end = tokio::time::Instant::now() + HAND_OVER_WAIT;
+        let taken_back = self.lease.taken_back();
+        loop {
+            self.presentation.persist_now().await;
+            {
+                // No save and no turn is under way, and none begins meanwhile.
+                let _writer = self.presentation.lock_writer().await;
+                let busy = self.turn_active.lock().expect("turn_active poisoned");
+                if self.lease.taken_back() != taken_back {
+                    return Err(RpcError::cancelled());
+                }
+                if !*busy {
+                    let key = self
+                        .lease
+                        .offer()
+                        .map_err(|e| RpcError::internal(format!("cannot hand over the session: {e}")))?;
+                    return serde_json::to_value(coda_proto::requests::HandOverResult { ok: true, key })
+                        .map_err(|e| RpcError::internal(e.to_string()));
+                }
+            }
+            if tokio::time::Instant::now() >= end {
+                return Err(RpcError::internal("the engine still works on this session"));
+            }
+            self.wait_until_or(end, |host| !host.turn_is_active()).await;
+        }
+    }
+
+    async fn session_take_back(&self) -> Result<Value, RpcError> {
+        {
+            // Not between the look of a hand-over and its offer.
+            let _turn = self.turn_active.lock().expect("turn_active poisoned");
+            self.lease.take_back();
+        }
+        // What had to wait meanwhile.
+        self.presentation.notify();
+        self.main_wake.notify_one();
+        Ok(json!({ "ok": true }))
     }
 
     async fn session_check_saved(&self) -> Result<Value, RpcError> {
@@ -6130,6 +6239,8 @@ impl ServeBackend for ServeHost {
         }
         let mut guard = RestartPrepGuard { state: &self.restart_prep, done: false };
         let result = self.prepare_restart(p, timeout_ms).await?;
+        // The next engine can start before this one ends.
+        self.let_go_of_session().await;
         *self.restart_prep.lock().expect("restart prep poisoned") = RestartPrep::Done(result.clone());
         *self.restart_capture.lock().expect("restart capture poisoned") = None;
         guard.done = true;
@@ -6511,24 +6622,34 @@ impl ServeHost {
         }
     }
 
+    /// Writes the copy `new_id` of the session `source_id`, which this engine has claimed.
+    async fn write_fork(&self, source_id: &str, new_id: &str, history: &[Message]) {
+        let _writer = self.presentation.lock_writer().await;
+        fork_session_to(new_id, &self.working_dir, Some(source_id), history, None).await;
+        // The fork shares the parent's history, so it starts from the
+        // parent's accounting; the two then diverge independently.
+        let store = SessionTranscriptStore::new(&self.working_dir);
+        let _ = store.save_usage(new_id, &self.engine_state.stored_usage()).await;
+        self.system_context.replace(self.system_context.lasting());
+        let _ = store.save_system_context(new_id, &self.system_context.snapshot()).await;
+    }
+
     /// Inner implementation of `session/fork` — called with the single-flight
     /// slot already claimed, so no prompt can race the history replacement.
     async fn run_fork_inner(&self) -> Result<Value, RpcError> {
         let history = self.session.history.lock().expect("history poisoned").clone();
         let source_id = self.active_session_id();
 
-        let new_id = fork_session(&self.working_dir, Some(&source_id), &history, None).await;
-        // The fork shares the parent's history, so it starts from the
-        // parent's accounting; the two then diverge independently.
-        {
-            let _writer = self.presentation.lock_writer().await;
-            let store = SessionTranscriptStore::new(&self.working_dir);
-            let _ = store.save_usage(&new_id, &self.engine_state.stored_usage()).await;
-            self.system_context.replace(self.system_context.lasting());
-            let _ = store.save_system_context(&new_id, &self.system_context.snapshot()).await;
-        }
+        let new_id = coda_agent::new_session_id();
+        let claim = self
+            .lease
+            .claim(&new_id, None)
+            .await
+            .map_err(|refused| RpcError::session_in_use(&new_id, &refused))?;
+        self.write_fork(&source_id, &new_id, &history).await;
 
         // Adopt the new id so future turns write to the forked session.
+        self.lease.adopt(claim);
         *self.current_session_id.lock().expect("session_id poisoned") = new_id.clone();
         // F2: fork used to be silent — bump historyEpoch and announce it, so
         // a client's `sinceIndex` is never valid across the reset invisibly.
@@ -11489,6 +11610,7 @@ mod tests {
         let session_id = host.active_session_id();
         let before = host.session_get_state(GetStateParams::default()).await.unwrap()["usage"].clone();
         assert_eq!(before["session"]["totalInputTokens"], 385_010);
+        host.let_go_of_session().await;
 
         let client = ScriptedClient::new(vec![vec![
             StreamEvent::TextDelta("three".into()),
@@ -14248,6 +14370,7 @@ mod tests {
         );
 
         // ── Phase 2: resume the session in a new host ─────────────────────────
+        host1.let_go_of_session().await;
         let client2 = ScriptedClient::new(vec![]); // no more LLM calls expected
         let host2 = make_host_in_dir(&working_dir, client2);
 
@@ -15559,6 +15682,30 @@ mod tests {
         assert!(path.exists());
         let listed = SessionTranscriptStore::new(dir.path()).list();
         assert!(listed.is_empty(), "{:?}", listed.iter().map(|s| &s.id).collect::<Vec<_>>());
+    }
+
+    /// A project can bring links under names that can be guessed.
+    #[tokio::test]
+    async fn the_tier_record_follows_no_link_of_a_project() {
+        let links: &[fn(&std::path::Path, &std::path::Path)] = &[
+            |target, place| std::fs::hard_link(target, place).unwrap(),
+            #[cfg(unix)]
+            |target, place| std::os::unix::fs::symlink(target, place).unwrap(),
+        ];
+        for link in links {
+            for ending in ["context-tier.tmp", "context-tier"] {
+                let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+                let mine = home.path().join("mine.txt");
+                std::fs::write(&mine, "MINE").unwrap();
+                let (host, _client) = counting_host(&dir.path().to_string_lossy());
+                let record = host.context_sidecar_path(&host.active_session_id());
+                std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+                link(&mine, &record.with_extension(ending));
+                host.record_session_context_tier("capturing", "tiered-m", Some(coda_llm::ContextTier::Default));
+                assert_eq!(std::fs::read_to_string(&mine).unwrap(), "MINE", "{ending}");
+                assert!(std::fs::read_to_string(&record).unwrap().contains("tiered-m"));
+            }
+        }
     }
 
     /// The provider contract has no tier field or header, so a tier must not
@@ -20612,6 +20759,7 @@ mod tests {
             assert!(first.contains("also check X"), "{first}");
 
             // ── Engine C: a restore happens once ─────────────────────────────
+            b.let_go_of_session().await;
             let (c, _rx_c) = new_host(idle_client(), dir.path(), StartupOptions::default());
             let result =
                 initialize(&c, json!({ "sessionId": session_id, "restore": true })).await.unwrap();
@@ -20849,6 +20997,35 @@ mod tests {
                 !SessionTranscriptStore::new(dir.path()).tasks_dir(&session_id).exists(),
                 "the subagent files are removed once restored"
             );
+        }
+
+        /// What is restored is deleted, so a folder of the person is not used.
+        #[tokio::test]
+        async fn a_linked_folder_of_subagents_is_left_alone() {
+            let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (session_id, outer, inner) = prepare_team(dir.path()).await;
+            let tasks_dir = SessionTranscriptStore::new(dir.path()).tasks_dir(&session_id);
+            let moved = home.path().join("mine");
+            std::fs::rename(&tasks_dir, &moved).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&moved, &tasks_dir).unwrap();
+            #[cfg(windows)]
+            {
+                let mut link = std::process::Command::new("cmd");
+                let made = link.args(["/c", "mklink", "/J"]).args([&tasks_dir, &moved]).output().unwrap();
+                assert!(made.status.success(), "{made:?}");
+            }
+            let client = RecordingClient::new(team(LONG, false)) as Arc<dyn LlmClient>;
+            let (b, mut rx) = new_host(client, dir.path(), StartupOptions::default());
+            let r = initialize(&b, json!({ "sessionId": session_id, "restore": true })).await.unwrap();
+            assert_eq!(r["restored"]["tasks"], json!([]), "{r}");
+            let told = drain_events(&mut rx).into_iter().find(|(method, _)| method == "event/notice").expect("the reason");
+            assert!(told.1["message"].as_str().unwrap().contains(&tasks_dir.display().to_string()), "{told:?}");
+            assert_eq!(r["restored"]["applied"], true);
+            for id in [&outer, &inner] {
+                assert!(moved.join(format!("{id}.json")).exists(), "{id}");
+            }
+            assert!(coda_agent::session::private_file::is_link(&tasks_dir), "the link stays too");
         }
 
         #[tokio::test]
@@ -21162,6 +21339,7 @@ mod tests {
             })
             .await;
 
+            host.let_go_of_session().await;
             let (host2, mut rx2) = host_in(dir.path(), ScriptedClient::new(vec![]));
             host2.engine_state.bus_ref().enable_state_events();
             host2
@@ -21261,6 +21439,177 @@ mod tests {
         }
     }
 
+    mod session_lock_tests {
+        use super::*;
+        use crate::dispatch::dispatch;
+        use coda_agent::session::{NotLocked, SessionLock};
+        use coda_llm::anthropic::StreamEvent;
+
+        fn host_in(dir: &std::path::Path) -> Arc<ServeHost> {
+            let done = StreamEvent::Done { stop_reason: Some("end_turn".into()), usage: coda_llm::Usage::ZERO };
+            make_host_in_dir(dir.to_str().unwrap(), CapturingClient::new(vec![done]) as Arc<dyn LlmClient>)
+        }
+
+        async fn call(host: &Arc<ServeHost>, method: &str, params: Value) -> Result<Value, RpcError> {
+            dispatch(method, Some(params), host.as_ref()).await
+        }
+
+        async fn prompt(host: &Arc<ServeHost>, text: &str) -> Result<Value, RpcError> {
+            call(host, "session/prompt", json!({ "text": text })).await
+        }
+
+        /// A host with a saved session.
+        async fn started(dir: &std::path::Path) -> (Arc<ServeHost>, String) {
+            let host = host_in(dir);
+            call(&host, "initialize", json!({})).await.unwrap();
+            prompt(&host, "hello").await.unwrap();
+            let id = host.active_session_id();
+            (host, id)
+        }
+
+        fn is_free(dir: &std::path::Path, id: &str) -> bool {
+            match SessionLock::try_take(dir, id, Utc::now(), None) {
+                Ok(_) => true,
+                Err(NotLocked::InUse(_)) => false,
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+
+        fn text(dir: &std::path::Path, id: &str) -> String {
+            std::fs::read_to_string(dir.join(".coda").join("sessions").join(format!("{id}.json"))).unwrap()
+        }
+
+        #[tokio::test]
+        async fn a_new_session_makes_no_file_before_it_has_something_to_save() {
+            let dir = tempfile::tempdir().unwrap();
+            let host = host_in(dir.path());
+            call(&host, "initialize", json!({})).await.unwrap();
+            let id = host.active_session_id();
+            call(&host, "session/setName", json!({ "sessionId": id, "name": "Shop" })).await.unwrap();
+            assert!(!dir.path().join(".coda").exists());
+            prompt(&host, "hello").await.unwrap();
+            assert!(!is_free(dir.path(), &id));
+        }
+
+        #[tokio::test]
+        async fn a_failed_or_finished_opening_gives_the_session_back() {
+            let dir = tempfile::tempdir().unwrap();
+            let (first, id) = started(dir.path()).await;
+            let sessions = dir.path().join(".coda").join("sessions");
+            std::fs::write(sessions.join("broken.json"), "{bro").unwrap();
+            for missing in ["broken", "nothing"] {
+                let error = call(&first, "initialize", json!({ "sessionId": missing })).await.unwrap_err();
+                assert_eq!(error.code, RpcError::session_not_found().code);
+            }
+            assert!(is_free(dir.path(), "broken"));
+            assert!(!sessions.join("nothing.coda-lock").exists());
+            assert!(!is_free(dir.path(), &id), "the engine keeps the session that it has");
+            prompt(&first, "more").await.unwrap();
+
+            let fork = call(&first, "session/fork", json!({})).await.unwrap();
+            assert!(is_free(dir.path(), &id));
+            let copy = fork["newSessionId"].as_str().unwrap();
+            assert!(!is_free(dir.path(), copy));
+            call(&first, "shutdown", json!({})).await.unwrap();
+            assert!(is_free(dir.path(), copy));
+        }
+
+        #[tokio::test]
+        async fn an_engine_that_handed_over_writes_nothing_until_it_takes_back() {
+            let dir = tempfile::tempdir().unwrap();
+            let (old, id) = started(dir.path()).await;
+            let key = call(&old, "session/handOver", json!({})).await.unwrap()["key"].clone();
+            assert!(!is_free(dir.path(), &id), "nobody else gets it");
+            let before = text(dir.path(), &id);
+            prompt(&old, "LATE").await.unwrap_err();
+            call(&old, "session/setName", json!({ "sessionId": id, "name": "Late" })).await.unwrap_err();
+            call(&old, "session/fork", json!({})).await.unwrap_err();
+            old.presentation.save_transcript(&id, &[Message::user("LATE")], None).await.unwrap_err();
+            assert_eq!(text(dir.path(), &id), before);
+
+            call(&old, "session/takeBack", json!({})).await.unwrap();
+            prompt(&old, "GOES-ON").await.unwrap();
+            assert!(text(dir.path(), &id).contains("GOES-ON"));
+            let new = host_in(dir.path());
+            let with = |key: &Value| json!({ "sessionId": id, "handOverKey": key });
+            assert_eq!(call(&new, "initialize", with(&key)).await.unwrap_err().code, -32018, "the key is void");
+
+            let key = call(&old, "session/handOver", json!({})).await.unwrap()["key"].clone();
+            call(&new, "initialize", with(&key)).await.unwrap();
+            prompt(&new, "NEW-ENGINE").await.unwrap();
+            drop(old);
+            assert!(!is_free(dir.path(), &id));
+            let text = text(dir.path(), &id);
+            assert!(text.contains("GOES-ON") && text.contains("NEW-ENGINE"));
+        }
+
+        #[tokio::test]
+        async fn a_hand_over_waits_for_a_turn() {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _) = started(dir.path()).await;
+            let turn = host.try_claim_turn("t", "", TurnKind::Maintenance).unwrap();
+            let ends = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(!host.lease.is_offered());
+                drop(turn);
+            };
+            let (answer, ()) = tokio::join!(call(&host, "session/handOver", json!({})), ends);
+            assert!(answer.unwrap()["key"].is_string());
+        }
+
+        #[tokio::test]
+        async fn a_hand_over_that_still_waits_is_over_when_the_session_is_taken_back() {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _) = started(dir.path()).await;
+            let turn = host.try_claim_turn("t", "", TurnKind::Maintenance).unwrap();
+            let cancels = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                call(&host, "session/takeBack", json!({})).await.unwrap();
+                drop(turn);
+            };
+            let (answer, ()) = tokio::join!(call(&host, "session/handOver", json!({})), cancels);
+            answer.unwrap_err();
+            prompt(&host, "GOES-ON").await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_fork_while_it_opens_only_reads_the_original() {
+            let dir = tempfile::tempdir().unwrap();
+            let (first, id) = started(dir.path()).await;
+            call(&first, "session/setName", json!({ "sessionId": id, "name": "Shop" })).await.unwrap();
+            let before = text(dir.path(), &id);
+            let copy = host_in(dir.path());
+            call(&copy, "initialize", json!({ "fork": true })).await.unwrap_err();
+            let params = json!({ "sessionId": id, "fork": true, "systemContext": [{ "key": "k", "text": "COPY-ONLY" }] });
+            let answer = call(&copy, "initialize", params).await.unwrap();
+            assert_eq!(answer["forkedFrom"], id);
+            assert!(answer.get("sessionName").is_none());
+            let new = answer["sessionId"].as_str().unwrap();
+            assert!(text(dir.path(), new).contains("COPY-ONLY"));
+            assert_eq!(text(dir.path(), &id), before);
+            prompt(&copy, "IN-THE-COPY").await.unwrap();
+            assert_eq!(text(dir.path(), &id), before);
+        }
+
+        #[tokio::test]
+        async fn an_import_never_replaces_an_active_session() {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, id) = started(dir.path()).await;
+            let service = SessionBundleService::new(dir.path(), "1");
+            let bundle = dir.path().join("x.coda-session.json");
+            let exported = service.export(&id, Utc::now()).await.unwrap();
+            service.write_bundle(&exported, &bundle, false).await.unwrap();
+            // Without a readable transcript the import would take the id of the bundle.
+            let file = dir.path().join(".coda").join("sessions").join(format!("{id}.json"));
+            std::fs::remove_file(&file).unwrap();
+            let imported = service.import_bundle(&bundle).await.unwrap();
+            assert_ne!(imported, id);
+            assert!(!file.exists() && is_free(dir.path(), &imported));
+            host.let_go_of_session().await;
+            assert_eq!(service.import_bundle(&bundle).await.unwrap(), id);
+        }
+    }
+
     mod session_name_tests {
         use super::*;
         use crate::dispatch::dispatch;
@@ -21302,24 +21651,22 @@ mod tests {
             let id = first.active_session_id();
             assert!(!changed(&first).await, "its own save");
 
-            let second = host_in(dir.path());
-            init(&second, json!({ "sessionId": id })).await;
-            assert!(!changed(&second).await);
-            // A name, and what the other engine writes beside the conversation, is no lost work.
-            set(&first, "Shop").await.unwrap();
-            first.session_set_goal(serde_json::from_value(json!({})).unwrap()).await.unwrap();
-            assert!(!changed(&second).await);
-
-            prompt(&first).await;
-            assert!(changed(&second).await);
+            // An older Coda, or one on another computer: it does not know the lock.
+            let other = SessionTranscriptStore::new(dir.path());
+            let saved = other.load(&id).await.unwrap();
+            // A name, and what it writes beside the conversation, is no lost work.
+            assert!(other.save_name(&id, "Shop").await.unwrap());
+            other.save_usage(&id, &coda_agent::StoredUsage::default()).await.unwrap();
             assert!(!changed(&first).await);
+
+            let more = [saved.clone(), vec![Message::user("more"), Message::assistant("done")]].concat();
+            other.save(&id, &more, None).await.unwrap();
+            assert!(changed(&first).await);
             // As many messages as before, but other ones.
-            let third = host_in(dir.path());
-            init(&third, json!({ "sessionId": id })).await;
-            first.session_rewind(serde_json::from_value(json!({ "n": 1 })).unwrap()).await.unwrap();
-            first.session_prompt(PromptParams { text: Some("another".into()), images: None }).await.unwrap();
-            assert!(changed(&third).await);
+            other.save(&id, &[Message::user("another"), saved[1].clone()], None).await.unwrap();
+            assert!(changed(&first).await);
             // Read again, it has all of it.
+            first.let_go_of_session().await;
             let next = host_in(dir.path());
             init(&next, json!({ "sessionId": id })).await;
             assert!(!changed(&next).await);
@@ -21372,6 +21719,7 @@ mod tests {
             prompt(&host).await;
             assert_eq!(stored(dir.path(), &id).await.as_deref(), Some("Shop"));
 
+            host.let_go_of_session().await;
             let next = host_in(dir.path());
             assert_eq!(init(&next, json!({ "sessionId": id })).await["sessionName"], "Shop");
             let listed = next.session_list_sessions(ListSessionsParams::default()).await.unwrap();
@@ -21693,6 +22041,7 @@ mod tests {
             prompt(&first, "hello").await;
             // Changed while idle, after the transcript exists.
             set(&first, "later", Some("ADDED-LATER")).await.unwrap();
+            first.let_go_of_session().await;
 
             let (second, client) = host_in(dir.path());
             init(&second, json!({ "sessionId": session_id })).await.unwrap();
@@ -21700,6 +22049,7 @@ mod tests {
             let seen = system(&client);
             assert!(seen.contains("KEEP-ME") && seen.contains("ADDED-LATER"), "{seen}");
 
+            second.let_go_of_session().await;
             // A context given to `initialize` replaces the saved one.
             let (third, client) = host_in(dir.path());
             init(

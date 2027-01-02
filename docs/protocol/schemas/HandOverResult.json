@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "properties": {
+    "ok": {
+      "type": "boolean"
+    },
+    "key": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "For `initialize.handOverKey` of the new engine. It works once. Missing when there is no lock that the\nnew engine would need."
+    }
+  },
+  "required": [
+    "ok"
+  ],
+  "description": "`session/handOver`. From now on this engine saves nothing and begins no turn, until `session/takeBack`.",
+  "title": "HandOverResult",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

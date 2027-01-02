@@ -107,7 +107,7 @@ pub use scheduling::{
 pub use session::{
     AuditToolCall, AuditTurn, BundleTurn, ImportError, SessionAuditStore, SessionBundle,
     SessionBundleService, SessionSummary, SessionTranscriptStore, StoredSession, StoredUsage,
-    fork as fork_session, new_session_id, rewind as rewind_session, session_id_is_valid,
+    fork as fork_session, fork_to as fork_session_to, new_session_id, rewind as rewind_session, session_id_is_valid,
 };
 pub use steering::{SteeringEntry, SteeringInbox};
 pub use subagents::{BuiltInAgents, SubagentDefinition, SubagentFactory, SubagentRequest, SubagentRegistry, PluginAgentLoader};

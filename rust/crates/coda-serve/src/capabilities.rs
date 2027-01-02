@@ -45,6 +45,9 @@ pub fn capability_catalog() -> HashMap<String, CapabilityEntry> {
     m.insert(coda_proto::messages::SYSTEM_CONTEXT_CAPABILITY.into(), CapabilityEntry::supported());
     // `session/setName`, and `sessionName` and `name` in what the engine answers.
     m.insert(coda_proto::messages::SESSION_NAME_CAPABILITY.into(), CapabilityEntry::supported());
+    // `initialize` refuses a session that another engine has, and takes `fork` and `handOverKey`;
+    // `session/handOver`, `session/takeBack`.
+    m.insert(coda_proto::messages::SESSION_LOCK_CAPABILITY.into(), CapabilityEntry::supported());
     m.insert("tools.stableIds".into(), CapabilityEntry::supported());
 
     // ── Stage D: wired and tested in this pass ────────────────────────────

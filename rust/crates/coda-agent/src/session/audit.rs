@@ -169,10 +169,7 @@ impl SessionAuditStore {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
             + "\n";
 
-        std::fs::create_dir_all(self.sessions_dir())?;
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-        f.write_all(line.as_bytes())
+        super::private_file::append_to_own(&path, line.as_bytes())
     }
 
     /// Copy the sidecar from `source_id` to `target_id`.  Best-effort: swallows
@@ -183,7 +180,8 @@ impl SessionAuditStore {
             return;
         }
         let src = self.file_path(source_id);
-        if !src.exists() {
+        // A link of a project would bring a file of the person into it.
+        if !std::fs::symlink_metadata(&src).is_ok_and(|entry| entry.is_file()) {
             return;
         }
         let dst = self.file_path(target_id);
@@ -349,6 +347,57 @@ mod tests {
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].turn_index, 0);
         assert_eq!(turns[1].turn_index, 1);
+    }
+
+    /// A project can bring the file of a session that is imported later.
+    #[tokio::test]
+    async fn a_link_in_place_of_the_file_is_not_followed() {
+        let links: &[fn(&Path, &Path)] = &[
+            |target, place| std::fs::hard_link(target, place).unwrap(),
+            #[cfg(unix)]
+            |target, place| std::os::unix::fs::symlink(target, place).unwrap(),
+        ];
+        for link in links {
+            let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let mine = home.path().join("mine.txt");
+            std::fs::write(&mine, "MINE").unwrap();
+            let store = SessionAuditStore::new(dir.path());
+            std::fs::create_dir_all(store.sessions_dir()).unwrap();
+            link(&mine, &store.file_path("abc"));
+            store.append_turn("abc", &make_turn(0, "p", "m")).await;
+            store.append_turn("abc", &make_turn(1, "p", "m")).await;
+            assert_eq!(std::fs::read_to_string(&mine).unwrap(), "MINE");
+            assert_eq!(store.load("abc").await.len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_only_file_keeps_its_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionAuditStore::new(dir.path());
+        store.append_turn("abc", &make_turn(0, "p", "m")).await;
+        let path = store.file_path("abc");
+        let before = std::fs::metadata(&path).unwrap().permissions();
+        let mut read_only = before.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&path, read_only).unwrap();
+        store.append_turn("abc", &make_turn(1, "p", "m")).await;
+        assert_eq!(store.load("abc").await.len(), 1);
+        std::fs::set_permissions(&path, before).unwrap();
+    }
+
+    /// A copy would put a file of the person into the project.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_not_copied() {
+        let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mine = home.path().join("mine.txt");
+        std::fs::write(&mine, "MINE").unwrap();
+        let store = SessionAuditStore::new(dir.path());
+        std::fs::create_dir_all(store.sessions_dir()).unwrap();
+        std::os::unix::fs::symlink(&mine, store.file_path("abc")).unwrap();
+        store.copy("abc", "def");
+        assert!(!store.file_path("def").exists());
     }
 
     #[tokio::test]
